@@ -1769,6 +1769,7 @@ pub fn unresponsive_text(error_type: &str, suspended: bool) -> String {
         "resting" => "Resting: no results lately".to_string(),
         "circuit open" => "Circuit open: skipped after repeated failures".to_string(),
         "circuit half-open" => "Circuit half-open: trial in progress".to_string(),
+        "engine panicked" => "Engine panicked".to_string(),
         _ => "Unexpected error".to_string(),
     };
     // A resting engine and an open circuit already say why they are out of
@@ -3073,6 +3074,10 @@ mod tests {
             "Suspended: Parsing error"
         );
         assert_eq!(unresponsive_text("timeout", false), "Timeout");
+        assert_eq!(
+            unresponsive_text("engine panicked", false),
+            "Engine panicked"
+        );
         assert_eq!(
             unresponsive_text("circuit open", true),
             "Circuit open: skipped after repeated failures"
