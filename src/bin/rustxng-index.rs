@@ -832,7 +832,8 @@ fn sitemap_urls(
         let Ok((is_index, urls)) = crawl::sitemap_locations(&bytes, SITEMAP_MAX_LOCATIONS) else {
             continue;
         };
-        for location in urls {
+        for entry in urls {
+            let location = entry.url;
             let Ok(url) = url::Url::parse(&location) else {
                 continue;
             };
@@ -1560,7 +1561,7 @@ fn fetch(
         .get_all("x-robots-tag")
         .iter()
         .filter_map(|value| value.to_str().ok())
-        .map(crawl::header_directives)
+        .map(|value| crawl::header_directives(value, crawl::PRODUCT))
         .fold(Directives::default(), |all, one| Directives {
             noindex: all.noindex || one.noindex,
             nofollow: all.nofollow || one.nofollow,
@@ -1609,7 +1610,7 @@ fn fetch(
     };
     let body = String::from_utf8_lossy(&bytes).into_owned();
     let html = Html::parse_document(&body);
-    let meta = crawl::meta_directives(&html);
+    let meta = crawl::meta_directives(&html, crawl::PRODUCT);
     directives.noindex |= meta.noindex;
     directives.nofollow |= meta.nofollow;
 

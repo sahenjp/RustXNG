@@ -36,6 +36,40 @@ pub(crate) fn body_limit_label(bytes: usize) -> String {
     format!("{} MiB", bytes / (1024 * 1024))
 }
 
+/// Decode a text body the way a browser would: the `charset` parameter of
+/// the Content-Type wins, a `<meta charset>` hint in the first KiB comes
+/// next, and UTF-8 is the fallback. Without this a Shift_JIS or EUC-JP
+/// page — still common on older sites — is read as mojibake.
+fn decode_text(body: &[u8], content_type: &str) -> String {
+    let label = content_type
+        .split(';')
+        .skip(1)
+        .filter_map(|param| param.trim().strip_prefix("charset="))
+        .next()
+        .map(|label| label.trim_matches(['"', '\'']));
+    let encoding = label
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+        .or_else(|| sniff_meta_charset(body))
+        .unwrap_or(encoding_rs::UTF_8);
+    // `decode` honours a BOM over the declared label and maps malformed
+    // sequences to U+FFFD, matching browser behaviour.
+    encoding.decode(body).0.into_owned()
+}
+
+/// The `<meta charset>` prescan a browser runs over the first KiB of
+/// markup; used only when the header carried no charset.
+fn sniff_meta_charset(body: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    let head = String::from_utf8_lossy(&body[..body.len().min(1024)]).to_ascii_lowercase();
+    let from = head.find("charset")?;
+    let after = head[from + "charset".len()..].trim_start();
+    let after = after.strip_prefix('=')?.trim_start_matches(['"', '\'']);
+    let label: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+        .collect();
+    encoding_rs::Encoding::for_label(label.as_bytes())
+}
+
 /// Classify a page-read error for the `raw_content_status` field. Returns
 /// one of `too_large`, `robots_blocked`, `render_failed`, `extract_failed`,
 /// `fetch_failed` or `unknown`.
@@ -74,8 +108,16 @@ const REMEMBERED_PAGES: usize = 8;
 /// Time for connecting, redirects and the whole body.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_REDIRECTS: usize = 5;
+/// The longest a `Retry-After` is allowed to hold one fetch, whatever the
+/// server asked for — bounded below `FETCH_TIMEOUT` so the retry still
+/// leaves room for its own answer.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(6);
 /// How long a site's robots.txt is remembered.
 const ROBOTS_TTL: Duration = Duration::from_secs(3600);
+/// Robots policies are remembered per origin; the cache is capped so a
+/// public scrape endpoint walked across many hosts cannot grow it without
+/// limit. A full cache of fresh entries simply stops remembering.
+const MAX_ROBOTS_HOSTS: usize = 512;
 /// robots.txt bytes read at most (RFC 9309 asks parsers to accept 500 KiB).
 const ROBOTS_MAX_BYTES: usize = 500 * 1024;
 
@@ -260,7 +302,16 @@ fn public_client_with_resolver(
     overrides: &[(String, SocketAddr)],
     resolver: Arc<dyn Resolve>,
 ) -> Result<(reqwest::Client, bool), String> {
-    let redirects = reqwest::redirect::Policy::custom(|attempt| {
+    public_client_with_redirects(outgoing, overrides, resolver, true)
+}
+
+fn public_client_with_redirects(
+    outgoing: &crate::settings::Outgoing,
+    overrides: &[(String, SocketAddr)],
+    resolver: Arc<dyn Resolve>,
+    automatic_redirects: bool,
+) -> Result<(reqwest::Client, bool), String> {
+    let checked_redirects = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= MAX_REDIRECTS {
             attempt.error("too many redirects")
         } else if is_fetchable(attempt.url()) {
@@ -269,6 +320,11 @@ fn public_client_with_resolver(
             attempt.error("redirect to a non-public address")
         }
     });
+    let redirects = if automatic_redirects {
+        checked_redirects
+    } else {
+        reqwest::redirect::Policy::none()
+    };
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(redirects)
@@ -354,8 +410,111 @@ enum PageBody {
         url: reqwest::Url,
         content: String,
         html_media_type: Option<&'static str>,
+        /// `X-Robots-Tag` response header values, joined; a crawler must see
+        /// them to honour a `nofollow` the markup never mentions.
+        x_robots_tag: Option<String>,
+        /// `Last-Modified` of the final response, for freshness callers.
+        last_modified: Option<String>,
+        /// `ETag` of the final response, for conditional re-fetch callers.
+        etag: Option<String>,
+        /// `Link:` response header values, joined — RFC 8288 pagination
+        /// (`rel=next`/`prev`) lives there, never in the markup.
+        link_header: Option<String>,
     },
-    Pdf(Vec<u8>),
+    Pdf {
+        bytes: Vec<u8>,
+        url: reqwest::Url,
+        last_modified: Option<String>,
+        etag: Option<String>,
+    },
+    /// A 304: no body, but the response may carry refreshed validators.
+    NotModified {
+        url: reqwest::Url,
+        last_modified: Option<String>,
+        etag: Option<String>,
+    },
+}
+
+/// A served page with its kind preserved for a caller that wants more than
+/// text: markup it parses itself, or PDF bytes it extracts.
+pub enum ServedBody {
+    Markup {
+        body: String,
+        x_robots_tag: Option<String>,
+        last_modified: Option<String>,
+        etag: Option<String>,
+        /// `Link:` response header values, joined (RFC 8288 pagination).
+        link_header: Option<String>,
+    },
+    Pdf {
+        bytes: Vec<u8>,
+        last_modified: Option<String>,
+        etag: Option<String>,
+    },
+    /// The validators the caller sent still hold: a 304 carries no body,
+    /// only (possibly refreshed) validators.
+    NotModified {
+        last_modified: Option<String>,
+        etag: Option<String>,
+    },
+}
+
+/// Validators for a conditional re-fetch (`If-Modified-Since` +
+/// `If-None-Match`), from a previous answer's `last_modified`/`etag`.
+#[derive(Debug, Clone, Default)]
+pub struct ConditionalHeaders {
+    pub if_modified_since: Option<String>,
+    pub if_none_match: Option<String>,
+}
+
+impl ConditionalHeaders {
+    /// No conditional headers — the common case.
+    pub const NONE: ConditionalHeaders = ConditionalHeaders {
+        if_modified_since: None,
+        if_none_match: None,
+    };
+
+    /// Whether no validators were supplied — an unconditional fetch must
+    /// not take a 304 at face value.
+    pub fn is_unconditional(&self) -> bool {
+        self.if_modified_since.is_none() && self.if_none_match.is_none()
+    }
+
+    /// Validate header values from an API caller: bounded, non-empty and
+    /// free of control characters — a CR/LF would smuggle extra headers.
+    pub fn parse(
+        if_modified_since: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> Result<Self, String> {
+        fn checked(name: &str, value: Option<&str>) -> Result<Option<String>, String> {
+            let Some(value) = value else { return Ok(None) };
+            let value = value.trim();
+            if value.is_empty() {
+                return Err(format!("{name} must not be empty"));
+            }
+            if value.len() > 256 {
+                return Err(format!("{name} must be at most 256 bytes"));
+            }
+            if value.chars().any(|c| c.is_control()) {
+                return Err(format!("{name} must not contain control characters"));
+            }
+            Ok(Some(value.to_string()))
+        }
+        Ok(Self {
+            if_modified_since: checked("if_modified_since", if_modified_since)?,
+            if_none_match: checked("if_none_match", if_none_match)?,
+        })
+    }
+
+    fn apply(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(value) = &self.if_modified_since {
+            request = request.header(reqwest::header::IF_MODIFIED_SINCE, value);
+        }
+        if let Some(value) = &self.if_none_match {
+            request = request.header(reqwest::header::IF_NONE_MATCH, value);
+        }
+        request
+    }
 }
 
 /// Extracted page text and whether the readable source exceeded the limit.
@@ -368,11 +527,14 @@ type RobotsCache = HashMap<String, (Instant, Arc<crate::robots::Robots>)>;
 #[derive(Clone)]
 pub struct PageReader {
     client: reqwest::Client,
+    /// Page requests follow redirects manually so every hop can be checked
+    /// against robots.txt and, for /crawl, the seed origin.
+    page_client: reqwest::Client,
     permits: Arc<tokio::sync::Semaphore>,
     pages: Arc<Mutex<VecDeque<CachedPage>>>,
     proxy_blocked: bool,
     cache_ttl: Option<Duration>,
-    /// robots.txt per site (`host:port`), kept for an hour.
+    /// robots.txt per origin (scheme, host and port), kept for an hour.
     robots: Arc<Mutex<RobotsCache>>,
     /// Optional external backend, such as a provider API. `None` keeps the
     /// direct fetcher.
@@ -391,6 +553,7 @@ impl PageReader {
 
     #[cfg(test)]
     pub(crate) fn with_test_client(mut self, client: reqwest::Client) -> Self {
+        self.page_client = client.clone();
         self.client = client;
         self.proxy_blocked = false;
         self
@@ -404,8 +567,11 @@ impl PageReader {
         overrides: &[(String, SocketAddr)],
     ) -> Result<Self, String> {
         let (client, proxy_blocked) = public_client(outgoing, overrides)?;
+        let (page_client, _) =
+            public_client_with_redirects(outgoing, overrides, Arc::new(SystemResolver), false)?;
         Ok(Self {
             client,
+            page_client,
             proxy_blocked,
             cache_ttl: None,
             renderer_command: Arc::from([]),
@@ -505,20 +671,21 @@ impl PageReader {
             self.remember(url, max_chars, language, content.clone());
             return Ok(content);
         }
-        // An external provider fetches the page itself; robots.txt is checked
-        // here for our own (direct) fetches.
-        if !self.robots_allow(&parsed).await {
-            return Err("the site's robots.txt asks automated tools not to read this page".into());
-        }
-        let body = tokio::time::timeout(FETCH_TIMEOUT, self.fetch(parsed, language, false))
-            .await
-            .map_err(|_| "the page took too long to load".to_string())??;
+        // The direct fetch checks robots.txt on the initial URL and every
+        // redirect before sending a page request.
+        let (body, _) = tokio::time::timeout(
+            FETCH_TIMEOUT,
+            self.fetch(parsed, language, false, None, &ConditionalHeaders::NONE),
+        )
+        .await
+        .map_err(|_| "the page took too long to load".to_string())??;
         let mut degraded: Option<(Option<String>, Option<String>)> = None;
         let text = match body {
             PageBody::Text {
                 url,
                 mut content,
                 html_media_type,
+                ..
             } => {
                 if let Some(media_type) = html_media_type
                     && !self.renderer_command.is_empty()
@@ -557,7 +724,11 @@ impl PageReader {
                 .await
                 .map_err(|error| error.to_string())?
             }
-            PageBody::Pdf(bytes) => super::pdf::extract(bytes, max_chars).await?,
+            PageBody::Pdf { bytes, .. } => super::pdf::extract(bytes, max_chars).await?,
+            // `read` sends no validators, so a 304 is the server misbehaving.
+            PageBody::NotModified { .. } => {
+                return Err("the page answered 304 Not Modified".into());
+            }
         };
         if text.is_empty() {
             return Err("the page has no readable text".into());
@@ -584,6 +755,158 @@ impl PageReader {
     /// bodies and external page providers are refused: neither carries the
     /// markup these callers parse.
     pub async fn raw(&self, url: &str) -> Result<String, String> {
+        self.raw_resolved(url, &AcceptLanguage::default())
+            .await
+            .map(|(body, _final_url)| body)
+    }
+
+    /// Like [`raw`](Self::raw), but also reports the address the page was
+    /// finally served from. Redirects are followed hop by hop, so markup
+    /// fetched through one resolves `<a href>` relative to the *final* URL —
+    /// callers that read links or label the answer must use it rather than
+    /// the requested URL. `language` sets the Accept-Language preference.
+    pub async fn raw_resolved(
+        &self,
+        url: &str,
+        language: &AcceptLanguage,
+    ) -> Result<(String, String), String> {
+        self.raw_resolved_with_origin(url, None, language)
+            .await
+            .map(|(body, final_url, _)| (body, final_url))
+    }
+
+    async fn raw_resolved_with_origin(
+        &self,
+        url: &str,
+        origin: Option<&reqwest::Url>,
+        language: &AcceptLanguage,
+    ) -> Result<(String, String, Option<String>), String> {
+        match self
+            .fetch_served(url, origin, language, &ConditionalHeaders::NONE)
+            .await?
+        {
+            (
+                PageBody::Text {
+                    content,
+                    url: final_url,
+                    x_robots_tag,
+                    ..
+                },
+                _,
+                _,
+            ) => Ok((content, final_url.to_string(), x_robots_tag)),
+            (PageBody::Pdf { .. }, _, _) => Err("the page is a PDF, not markup".into()),
+            (PageBody::NotModified { .. }, _, _) => {
+                Err("the page answered 304 Not Modified".into())
+            }
+        }
+    }
+
+    /// The served body of a page for `/scrape`: markup to parse, or PDF
+    /// bytes to extract — with the address it was finally served from and
+    /// how many redirects led there.
+    /// The same reachability checks as [`Self::raw`] apply.
+    pub async fn served_resolved(
+        &self,
+        url: &str,
+        language: &AcceptLanguage,
+        conditional: &ConditionalHeaders,
+    ) -> Result<(ServedBody, String, u16), String> {
+        self.served_resolved_with_origin(url, None, language, conditional)
+            .await
+    }
+
+    /// Like [`served_resolved`](Self::served_resolved) but every redirect
+    /// hop must stay within `origin` — the /crawl boundary rule.
+    pub async fn served_resolved_same_origin(
+        &self,
+        url: &str,
+        origin: &reqwest::Url,
+        language: &AcceptLanguage,
+        conditional: &ConditionalHeaders,
+    ) -> Result<(ServedBody, String, u16), String> {
+        self.served_resolved_with_origin(url, Some(origin), language, conditional)
+            .await
+    }
+
+    async fn served_resolved_with_origin(
+        &self,
+        url: &str,
+        origin: Option<&reqwest::Url>,
+        language: &AcceptLanguage,
+        conditional: &ConditionalHeaders,
+    ) -> Result<(ServedBody, String, u16), String> {
+        match self
+            .fetch_served(url, origin, language, conditional)
+            .await?
+        {
+            (
+                PageBody::Text {
+                    content,
+                    url: final_url,
+                    x_robots_tag,
+                    last_modified,
+                    etag,
+                    link_header,
+                    ..
+                },
+                _,
+                hops,
+            ) => Ok((
+                ServedBody::Markup {
+                    body: content,
+                    x_robots_tag,
+                    last_modified,
+                    etag,
+                    link_header,
+                },
+                final_url.to_string(),
+                hops,
+            )),
+            (
+                PageBody::Pdf {
+                    bytes,
+                    url,
+                    last_modified,
+                    etag,
+                },
+                _,
+                hops,
+            ) => Ok((
+                ServedBody::Pdf {
+                    bytes,
+                    last_modified,
+                    etag,
+                },
+                url.to_string(),
+                hops,
+            )),
+            (
+                PageBody::NotModified {
+                    url,
+                    last_modified,
+                    etag,
+                },
+                _,
+                hops,
+            ) => Ok((
+                ServedBody::NotModified {
+                    last_modified,
+                    etag,
+                },
+                url.to_string(),
+                hops,
+            )),
+        }
+    }
+
+    async fn fetch_served(
+        &self,
+        url: &str,
+        origin: Option<&reqwest::Url>,
+        language: &AcceptLanguage,
+        conditional: &ConditionalHeaders,
+    ) -> Result<(PageBody, String, u16), String> {
         if self.source.is_some() {
             return Err("raw reads require the direct page fetch provider".into());
         }
@@ -599,19 +922,69 @@ impl PageReader {
             .acquire()
             .await
             .map_err(|error| error.to_string())?;
-        if !self.robots_allow(&parsed).await {
-            return Err("the site's robots.txt asks automated tools not to read this page".into());
-        }
-        match tokio::time::timeout(
+        let (mut body, hops) = tokio::time::timeout(
             FETCH_TIMEOUT,
-            self.fetch(parsed, &AcceptLanguage::default(), true),
+            self.fetch(parsed, language, true, origin, conditional),
         )
         .await
-        .map_err(|_| "the page took too long to load".to_string())??
+        .map_err(|_| "the page took too long to load".to_string())??;
+        // The configured page renderer applies to markup served to
+        // /scrape and /crawl the same way it does to read_page: a
+        // JavaScript-built page is only readable after rendering. The
+        // configured fallback decides whether a failed render keeps the
+        // static markup or fails the page.
+        if let PageBody::Text {
+            url,
+            content,
+            html_media_type: Some(media_type),
+            ..
+        } = &mut body
+            && !self.renderer_command.is_empty()
         {
-            PageBody::Text { content, .. } => Ok(content),
-            PageBody::Pdf(_) => Err("the page is a PDF, not markup".into()),
+            match super::render::render(
+                &self.client,
+                &self.renderer_command,
+                url.clone(),
+                media_type,
+                content.clone(),
+                language,
+                self.max_body_bytes,
+            )
+            .await
+            {
+                Ok(rendered) => *content = rendered,
+                Err(error)
+                    if self.renderer_fallback == crate::settings::PageRendererFallback::Static =>
+                {
+                    tracing::warn!(
+                        "page rendering failed; serving the static markup instead: {error}"
+                    );
+                }
+                Err(error) => return Err(error),
+            }
         }
+        let final_url = match &body {
+            PageBody::Text { url, .. }
+            | PageBody::Pdf { url, .. }
+            | PageBody::NotModified { url, .. } => url.to_string(),
+        };
+        Ok((body, final_url, hops))
+    }
+
+    /// The pause the site's robots.txt asks for between two requests, when
+    /// it asks for one (`Crawl-delay`, matched for this reader's agent).
+    ///
+    /// Destination validation runs before the robots fetch like every page
+    /// read: a crawl seed must never trigger an unchecked request.
+    pub async fn crawl_delay(&self, url: &str) -> Option<Duration> {
+        if self.proxy_blocked {
+            return None;
+        }
+        let parsed = reqwest::Url::parse(url).ok()?;
+        if !is_fetchable(&parsed) {
+            return None;
+        }
+        self.fetch_robots(&parsed).await.crawl_delay()
     }
 
     /// Whether the site's robots.txt lets us read this page.
@@ -620,13 +993,10 @@ impl PageReader {
     /// that cannot be reached at all (network failure) does not block a page
     /// the user asked for, because the page fetch would fail the same way.
     async fn robots_allow(&self, url: &reqwest::Url) -> bool {
-        let Some(host) = url.host_str() else {
+        if url.host_str().is_none() {
             return true;
-        };
-        let site = match url.port() {
-            Some(port) => format!("{host}:{port}"),
-            None => host.to_string(),
-        };
+        }
+        let site = url.origin().ascii_serialization();
         let cached = self.robots.lock().ok().and_then(|robots| {
             robots
                 .get(&site)
@@ -638,7 +1008,12 @@ impl PageReader {
             None => {
                 let fetched = Arc::new(self.fetch_robots(url).await);
                 if let Ok(mut robots) = self.robots.lock() {
-                    robots.insert(site, (Instant::now(), Arc::clone(&fetched)));
+                    if robots.len() >= MAX_ROBOTS_HOSTS {
+                        robots.retain(|_, (at, _)| at.elapsed() < ROBOTS_TTL);
+                    }
+                    if robots.len() < MAX_ROBOTS_HOSTS {
+                        robots.insert(site, (Instant::now(), Arc::clone(&fetched)));
+                    }
                 }
                 fetched
             }
@@ -676,21 +1051,120 @@ impl PageReader {
     /// sniffed for the PDF magic below like any other response.
     async fn fetch(
         &self,
-        url: reqwest::Url,
+        mut url: reqwest::Url,
         language: &AcceptLanguage,
         markup: bool,
-    ) -> Result<PageBody, String> {
-        let request = self.client.get(url).header(
-            "Accept",
-            "text/html,application/xhtml+xml;q=0.9,application/pdf;q=0.9,text/plain;q=0.8",
-        );
-        let mut response = language
-            .apply(request)
-            .send()
-            .await
-            .map_err(|error| format!("the page could not be fetched: {error}"))?;
+        origin: Option<&reqwest::Url>,
+        conditional: &ConditionalHeaders,
+    ) -> Result<(PageBody, u16), String> {
+        let mut redirects: u16 = 0;
+        // One politeness retry when a site asks for it: a 429/503 carrying a
+        // Retry-After gets one bounded wait, never an open-ended loop.
+        let mut rate_retried = false;
+        // Validators describe the requested document only: a redirect to
+        // another origin must not leak the caller's ETag/Last-Modified to a
+        // third-party host, nor answer its 304 for a different resource.
+        let first_origin = url.origin();
+        let mut response = loop {
+            if origin.is_some_and(|origin| origin.origin() != url.origin()) {
+                return Err("redirect left the crawl's origin".into());
+            }
+            if !is_fetchable(&url) {
+                return Err(
+                    "the page could not be fetched: redirect to a non-public address".into(),
+                );
+            }
+            if !self.robots_allow(&url).await {
+                return Err(
+                    "the site's robots.txt asks automated tools not to read this page".into(),
+                );
+            }
+            let request = self.page_client.get(url.clone()).header(
+                "Accept",
+                "text/html,application/xhtml+xml;q=0.9,application/pdf;q=0.9,text/plain;q=0.8",
+            );
+            let request = if url.origin() == first_origin {
+                conditional.apply(request)
+            } else {
+                request
+            };
+            let received = language
+                .apply(request)
+                .send()
+                .await
+                .map_err(|error| format!("the page could not be fetched: {error}"))?;
+            // 304 is technically a redirection status but carries no
+            // Location — it answers the conditional fetch, not a hop.
+            if received.status().is_redirection()
+                && received.status() != reqwest::StatusCode::NOT_MODIFIED
+            {
+                if usize::from(redirects) >= MAX_REDIRECTS {
+                    return Err("too many redirects".into());
+                }
+                let location = received
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or_else(|| "redirect has no valid Location".to_string())?;
+                url = url
+                    .join(location)
+                    .map_err(|_| "redirect has an invalid Location".to_string())?;
+                redirects += 1;
+                continue;
+            }
+            if !rate_retried
+                && matches!(received.status().as_u16(), 429 | 503)
+                && let Some(seconds) = received
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+            {
+                rate_retried = true;
+                tokio::time::sleep(Duration::from_secs(seconds).min(MAX_RETRY_AFTER)).await;
+                continue;
+            }
+            break received;
+        };
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            // A 304 is only a valid answer to the conditional request this
+            // loop actually sent: an unconditional fetch, or a redirect
+            // hop whose validators were stripped at the origin change,
+            // must not take a foreign 304 as proof of freshness.
+            if conditional.is_unconditional() || url.origin() != first_origin {
+                return Err("the page answered not-modified without being asked for it".into());
+            }
+            let take = |name: reqwest::header::HeaderName| {
+                response
+                    .headers()
+                    .get(name)
+                    .and_then(|value| value.to_str().ok().map(str::to_string))
+            };
+            return Ok((
+                PageBody::NotModified {
+                    url: response.url().clone(),
+                    last_modified: take(reqwest::header::LAST_MODIFIED),
+                    etag: take(reqwest::header::ETAG),
+                },
+                redirects,
+            ));
+        }
         if !response.status().is_success() {
-            return Err(format!("the page answered {}", response.status()));
+            // Surface a Retry-After hint with the failure so an agent can
+            // schedule its own retry when the wait exceeded our cap.
+            let retry_hint = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .map(|value| {
+                    let hint: String = value.trim().chars().take(30).collect();
+                    format!("; the site asks to retry after {hint}")
+                })
+                .unwrap_or_default();
+            return Err(format!(
+                "the page answered {}{retry_hint}",
+                response.status()
+            ));
         }
         let content_type = response
             .headers()
@@ -706,12 +1180,41 @@ impl PageReader {
                 || media_type == "application/octet-stream");
         let is_pdf = media_type == "application/pdf";
         if !(is_text || is_markup || is_pdf || media_type == "application/octet-stream") {
-            return Err(format!("not a text page ({content_type})"));
+            // The header is upstream-controlled: keep the diagnostic but
+            // bound it like the other echoed strings.
+            let shown: String = content_type.trim().chars().take(80).collect();
+            return Err(format!("not a text page ({shown})"));
         }
         let html_media_type = match media_type {
             "text/html" => Some("text/html"),
             "application/xhtml+xml" => Some("application/xhtml+xml"),
             _ => None,
+        };
+        let x_robots_tag = {
+            let values: Vec<String> = response
+                .headers()
+                .get_all("x-robots-tag")
+                .iter()
+                .filter_map(|value| value.to_str().ok().map(str::to_string))
+                .collect();
+            (!values.is_empty()).then(|| values.join(", "))
+        };
+        let last_modified = response
+            .headers()
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|value| value.to_str().ok().map(str::to_string));
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|value| value.to_str().ok().map(str::to_string));
+        let link_header = {
+            let values: Vec<String> = response
+                .headers()
+                .get_all(reqwest::header::LINK)
+                .iter()
+                .filter_map(|value| value.to_str().ok().map(str::to_string))
+                .collect();
+            (!values.is_empty()).then(|| values.join(", "))
         };
         // Read at most the configured decoded bytes, whatever Content-Length says.
         let max_bytes = self.max_body_bytes;
@@ -731,17 +1234,33 @@ impl PageReader {
             body.extend_from_slice(&chunk);
         }
         if body.starts_with(b"%PDF-") {
-            Ok(PageBody::Pdf(body))
+            Ok((
+                PageBody::Pdf {
+                    bytes: body,
+                    url: response.url().clone(),
+                    last_modified,
+                    etag,
+                },
+                redirects,
+            ))
         } else if is_pdf {
             Err("the response is not a PDF document".into())
         } else if is_text || is_markup {
-            Ok(PageBody::Text {
-                url: response.url().clone(),
-                content: String::from_utf8_lossy(&body).into_owned(),
-                html_media_type,
-            })
+            Ok((
+                PageBody::Text {
+                    url: response.url().clone(),
+                    content: decode_text(&body, &content_type),
+                    html_media_type,
+                    x_robots_tag,
+                    last_modified,
+                    etag,
+                    link_header,
+                },
+                redirects,
+            ))
         } else {
-            Err(format!("not a text page ({content_type})"))
+            let shown: String = content_type.trim().chars().take(80).collect();
+            Err(format!("not a text page ({shown})"))
         }
     }
 
@@ -815,6 +1334,51 @@ fn environment_proxy_configured() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_charset_header_decodes_a_legacy_body() {
+        let (body, _, _) = encoding_rs::SHIFT_JIS.encode("日本語テスト");
+        assert_eq!(
+            decode_text(&body, "text/html; charset=shift_jis"),
+            "日本語テスト"
+        );
+        assert_eq!(
+            decode_text(&body, "text/html; charset=\"Shift_JIS\""),
+            "日本語テスト"
+        );
+    }
+
+    #[test]
+    fn a_meta_charset_decodes_when_the_header_is_silent() {
+        let (text, _, _) = encoding_rs::SHIFT_JIS.encode("<p>日本語</p>");
+        let mut body = b"<html><head><meta charset=shift_jis></head>".to_vec();
+        body.extend_from_slice(&text);
+        assert_eq!(
+            decode_text(&body, "text/html"),
+            "<html><head><meta charset=shift_jis></head><p>日本語</p>"
+        );
+        // The header wins over a contradicting meta hint.
+        let (euc, _, _) = encoding_rs::EUC_JP.encode("<p>日本語</p>");
+        let mut euc_body = b"<meta charset=shift_jis>".to_vec();
+        euc_body.extend_from_slice(&euc);
+        assert_eq!(
+            decode_text(&euc_body, "text/html; charset=euc-jp"),
+            "<meta charset=shift_jis><p>日本語</p>"
+        );
+    }
+
+    #[test]
+    fn an_unknown_or_absent_charset_stays_utf8() {
+        assert_eq!(decode_text("héllo".as_bytes(), "text/plain"), "héllo");
+        assert_eq!(
+            decode_text("héllo".as_bytes(), "text/plain; charset=bogus-99"),
+            "héllo"
+        );
+        // A UTF-8 BOM is honoured over a contradictory label.
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice("héllo".as_bytes());
+        assert_eq!(decode_text(&bom, "text/plain; charset=shift_jis"), "héllo");
+    }
 
     #[test]
     fn http_page_cache_expires_while_session_paging_stays_stable() {

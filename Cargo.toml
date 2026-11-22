@@ -46,6 +46,7 @@ rmcp = { version = "3.8", default-features = false, features = ["server", "macro
 tempfile = "3"
 semver = "1"
 self-replace = "1"
+encoding_rs = "0.8.35"
 
 [features]
 default = ["db-engines"]

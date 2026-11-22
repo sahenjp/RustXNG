@@ -9,8 +9,8 @@ localhost and checks what an agent relies on:
 * ``/search?format=json&max_results=5`` returns the fake engine's known result,
 * ``/opensearch.xml`` advertises the port actually listened on,
 * ``/readyz`` reports ready with the configured engine,
-* a real stdio MCP session initializes, lists ``search``/``read_page`` and
-  returns the fake engine result (``tools/mcp_smoke.py``).
+* a real stdio MCP session initializes, lists ``search``/``read_page``/
+  ``scrape_page`` and returns the fake engine result (``tools/mcp_smoke.py``).
 
 Cases:
 

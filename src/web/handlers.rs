@@ -990,6 +990,21 @@ fn render_prometheus(
         "searxng_search_duration_seconds_count {}\n",
         metrics.search_duration_count
     ));
+    out.push_str("# HELP searxng_search_duration_seconds_bucket Search duration histogram (le = seconds)\n# TYPE searxng_search_duration_seconds_bucket histogram\n");
+    for (&le, &count) in crate::metrics::DURATION_BUCKETS
+        .iter()
+        .zip(&metrics.search_duration_buckets)
+    {
+        out.push_str(&format!(
+            "searxng_search_duration_seconds_bucket{{le=\"{}\"}} {}\n",
+            le as f64 / 1_000_000.0,
+            count
+        ));
+    }
+    out.push_str(&format!(
+        "searxng_search_duration_seconds_bucket{{le=\"+Inf\"}} {}\n",
+        metrics.search_duration_count
+    ));
     counter("searxng_cache_hit_total", "Number of cache hits", &mut out);
     out.push_str(&format!("searxng_cache_hit_total {}\n", cache.hit));
     counter(
@@ -1537,6 +1552,7 @@ mod tests {
             response_5xx: 0,
             search_duration_micros: 2_500_000,
             search_duration_count: 7,
+            search_duration_buckets: [0, 1, 2, 4, 6, 7, 7, 7, 7],
         };
         let cache = crate::cache::CacheStats {
             hit: 3,
@@ -1627,6 +1643,18 @@ searxng_search_duration_seconds_sum 2.500000
 # HELP searxng_search_duration_seconds_count Searches that contributed to the sum
 # TYPE searxng_search_duration_seconds_count counter
 searxng_search_duration_seconds_count 7
+# HELP searxng_search_duration_seconds_bucket Search duration histogram (le = seconds)
+# TYPE searxng_search_duration_seconds_bucket histogram
+searxng_search_duration_seconds_bucket{le="0.05"} 0
+searxng_search_duration_seconds_bucket{le="0.1"} 1
+searxng_search_duration_seconds_bucket{le="0.25"} 2
+searxng_search_duration_seconds_bucket{le="0.5"} 4
+searxng_search_duration_seconds_bucket{le="1"} 6
+searxng_search_duration_seconds_bucket{le="2.5"} 7
+searxng_search_duration_seconds_bucket{le="5"} 7
+searxng_search_duration_seconds_bucket{le="10"} 7
+searxng_search_duration_seconds_bucket{le="30"} 7
+searxng_search_duration_seconds_bucket{le="+Inf"} 7
 # HELP searxng_cache_hit_total Number of cache hits
 # TYPE searxng_cache_hit_total counter
 searxng_cache_hit_total 3

@@ -32,13 +32,13 @@
 | # | 経路 | 入口 | 適用される検証 | 欠落 / 免除 |
 | --- | --- | --- | --- | --- |
 | 1 | 検索エンジン（`src/network.rs`） | `aggregator` のエンジン実行 → `Network::fetch`（`:475`）→ `send`（`:687`） | `validated_resolver`（設定済みエンジンのホストだけ免除）＋ `engine_redirect_policy`。per-engine プロキシのクライアントは別オリジンのリダイレクトを全拒否（`:426`） | 免除: 初期 URL は `is_fetchable` を通さない。`base_url` / `search_url` は事業者設定で、私設エンドポイントを許すため。信頼できない URL はこの入口に来ない |
-| 2 | ページ読み取り（`src/fetch/direct.rs` の `PageReader`） | MCP `read_page`（`src/mcp/mod.rs:291`）、`/search?include_raw_content=1`、`/map`、`/extract`、`/research` → `read`（`:467`） | `is_fetchable`（`:489`）→ `PublicResolver` 付きクライアント → 各リダイレクトを `is_fetchable`。プロキシ設定時は fail-closed（`:482`）。本文バイト上限。MCP はそのセッションの検索が返した URL だけを許可する | なし |
+| 2 | ページ読み取り（`src/fetch/direct.rs` の `PageReader`） | MCP `read_page` / `scrape_page`（`src/mcp/mod.rs`）、`/search?include_raw_content=1`、`/map`、`/extract`、`/scrape`（GET/POST）、`/crawl`、`/research` → `read`（`:467`）・`raw`（`:522`） | `is_fetchable`（`:489`）→ `PublicResolver` 付きクライアント → 各リダイレクトを `is_fetchable`。プロキシ設定時は fail-closed（`:482`）。本文バイト上限。MCP はそのセッションの検索が返した URL だけを許可する。`/scrape`・`/crawl` はこの経路だけで取得し、`/crawl` のフロンティアは種 URL のオリジン内に閉じる | なし |
 | 3 | favicon（`src/web/favicons.rs`） | `GET /favicon_proxy`（`:91`） | オリジンだけを抽出（`:54`）→ HMAC 署名の検証（`:123`）→ `is_public_url`（`:126`）→ `Network::fetch_image` が再度 `is_fetchable`（`src/network.rs:522`）とメディア用クライアント（`PublicResolver`、リダイレクト検査）。プロキシ時は fail-closed | なし。パスとクエリは署名対象の外なので、そもそも取得しない |
 | 4 | 画像プロキシ（`src/web/image_proxy.rs`） | `GET /image_proxy`（`:88`） | URL 全体の HMAC を定数時間で比較（`:114`）→ `is_public_url`（`:117`）→ `fetch_image` が再度 `is_fetchable` とメディア用クライアントを使う | なし。`Referer` をそのまま上流へ渡す（SSRF ではないが、プライバシー上の注意点） |
 | 5 | ページレンダラーのリソース（`src/fetch/render.rs`） | レンダラーからの `{"type":"fetch"}` → `resource`（`:212`） | リソース URL を `is_fetchable`（`:220`）、GET / HEAD のみ。クライアントは `PageReader` と同一（`PublicResolver` ＋ リダイレクト検査）。リダイレクトされた応答は本文を捨てる（`:233`）。バイト上限 | なし（公開先へのリダイレクトは接続してから捨てる。私設へは到達しない） |
 | 6 | クローラー（`src/bin/rustxng-index.rs`＋`src/crawl.rs`） | `rustxng-index` のシード・sitemap・robots.txt → `request`（`src/bin/rustxng-index.rs:665`） | `public_blocking_client` は `redirect(Policy::none())` ＋ `PublicResolver`（`src/fetch/direct.rs:303`）。リダイレクトは 1 ホップずつ `is_fetchable` ＋ 同一サイト ＋ スコープで検査する。sitemap の URL も使う前に同じ検査を通す（`sitemap_urls`、`src/bin/rustxng-index.rs:722`） | なし |
 | 7 | 外部ページバックエンド（`PageSource` 実装、`src/fetch/`） | `[fetch]` で provider を選んだときの `PageReader` | 呼び出し前に `PageReader` が `is_fetchable`。エンドポイントは `api_client`（リダイレクトを追わない）。`is_supported_url`（`src/fetch/deepseek.rs:82`）が資格情報付き・長すぎる URL を拒否する | 免除: 実際の取得は事業者側で行われ、このプロセスの私設網には到達しない。事業者側の解決結果は制御できない。既定は無効でキーが必須 |
-| 8 | 更新ダウンローダー（`src/update.rs`） | `rustxng --update` / `--check-update` | 宛先は固定の https 定数。`https_only(true)`（`:92`）、アセット URL は期待する接頭辞と完全一致（`:43`）、取得物は SHA-256 で照合する | 欠落: リダイレクトは既定方針（最大 10 ホップ）で追い、飛び先を検査しない。入力は利用者ではなく、宛先は固定。修正案は「残作業」 |
+| 8 | 更新ダウンローダー（`src/update.rs`） | `rustxng --update` / `--check-update` | 宛先は固定の https 定数。`https_only(true)`（`:117`）、アセット URL は期待する接頭辞と完全一致、取得物は SHA-256 で照合する。リダイレクトは `redirect_policy`（`:102`）が 1 ホップずつ `is_fetchable` で検査し、ホップ数上限あり。`PublicResolver` も適用 | なし |
 
 ### 監査で追加確認した経路
 
@@ -66,9 +66,9 @@
 
 ## 残作業
 
-1. 環境プロキシ（`HTTPS_PROXY` 等）を使う設定では、プロキシ自体が飛び先を決める。更新ダウンローダーは
-   現在も環境プロキシに従う。プロキシ運用では検査済みの 1 ホップ目しか保証できないため、`.no_proxy()` を
-   強制するかは運用判断として残す。
+1. ~~環境プロキシ（`HTTPS_PROXY` 等）を使う設定では、プロキシ自体が飛び先を決める。~~
+   更新ダウンローダーは `.no_proxy()` で環境プロキシを無効化済み（宛先が固定のため PublicResolver の
+   保証を常に通す）。残る環境プロキシの利用経路はページ取得側のみで、そこは fetch が宛先ごとに検査する。
 2. 調査用 LLM と埋め込みのクライアントは、設定エンドポイントという信頼境界のままにする。リダイレクトを追う点は
    エンジンの `base_url` と同じ扱いであることを、設定のコメントに明記する。
 3. 免除の範囲は「有効なエンジンのホストのみ」。無効化したエンジンのホストは免除されない

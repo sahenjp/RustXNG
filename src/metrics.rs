@@ -24,6 +24,10 @@ pub struct Metrics {
     /// Total time spent inside searches, in microseconds, and how many ran.
     pub search_duration_micros: AtomicU64,
     pub search_duration_count: AtomicU64,
+    /// Cumulative histogram of search durations by [`DURATION_BUCKETS`]
+    /// upper bound (seconds, each in microseconds) — lets a scraper derive
+    /// p50/p95 with `histogram_quantile`, which a bare sum+count cannot.
+    pub search_duration_buckets: [AtomicU64; DURATION_BUCKETS.len()],
 }
 
 impl Default for Metrics {
@@ -31,6 +35,12 @@ impl Default for Metrics {
         Self::new()
     }
 }
+
+/// Histogram upper bounds for search durations, in microseconds — the
+/// Prometheus `le` labels are these /1e6.
+pub const DURATION_BUCKETS: [u64; 9] = [
+    50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000, 30_000_000,
+];
 
 impl Metrics {
     pub fn new() -> Self {
@@ -48,16 +58,21 @@ impl Metrics {
             response_5xx: AtomicU64::new(0),
             search_duration_micros: AtomicU64::new(0),
             search_duration_count: AtomicU64::new(0),
+            search_duration_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 
     /// Record how long one search took.
     pub fn record_search_duration(&self, duration: std::time::Duration) {
-        self.search_duration_micros.fetch_add(
-            duration.as_micros().min(u64::MAX as u128) as u64,
-            Ordering::Relaxed,
-        );
+        let micros = duration.as_micros().min(u64::MAX as u128) as u64;
+        self.search_duration_micros
+            .fetch_add(micros, Ordering::Relaxed);
         self.search_duration_count.fetch_add(1, Ordering::Relaxed);
+        for (bucket, le) in self.search_duration_buckets.iter().zip(DURATION_BUCKETS) {
+            if micros <= le {
+                bucket.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Count one HTTP response by its status class.
@@ -91,6 +106,9 @@ impl Metrics {
             response_5xx: self.response_5xx.load(Ordering::Relaxed),
             search_duration_micros: self.search_duration_micros.load(Ordering::Relaxed),
             search_duration_count: self.search_duration_count.load(Ordering::Relaxed),
+            search_duration_buckets: std::array::from_fn(|index| {
+                self.search_duration_buckets[index].load(Ordering::Relaxed)
+            }),
         }
     }
 }
@@ -110,6 +128,7 @@ pub struct MetricsSnapshot {
     pub response_5xx: u64,
     pub search_duration_micros: u64,
     pub search_duration_count: u64,
+    pub search_duration_buckets: [u64; DURATION_BUCKETS.len()],
 }
 
 #[cfg(test)]

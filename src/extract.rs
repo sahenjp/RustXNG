@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 
 use scraper::{Html, Selector};
 
-use crate::crawl::{normalize_url, sitemap_locations};
+use crate::crawl::{page_links, sitemap_locations};
 use crate::fetch::PageReader;
 use crate::robots::Robots;
 
@@ -22,7 +22,11 @@ use crate::robots::Robots;
 pub const MAX_MAP_URLS: usize = 5_000;
 /// Most sitemaps followed from one seed (index files expand to more).
 pub const MAX_SITEMAPS: usize = 32;
-/// Most links read from the seed page when no sitemap exists.
+/// Wall-clock bound for one `/map` call: each fetch is already capped by
+/// `FETCH_TIMEOUT`, but an index chain could otherwise multiply that by
+/// `MAX_SITEMAPS`.
+const MAP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+/// Most links kept from the seed page when no sitemap exists.
 const MAX_SEED_LINKS: usize = 2_000;
 /// Most records one `/extract` call returns.
 pub const MAX_RECORDS: usize = 200;
@@ -48,6 +52,9 @@ pub struct MappedUrl {
     /// 1 for a sitemap reached from `robots.txt`, 2 for one nested in an index.
     pub depth: u8,
     pub source: UrlSource,
+    /// The `<lastmod>` the sitemap declared for this URL, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lastmod: Option<String>,
 }
 
 /// The result of a `/map` call.
@@ -65,16 +72,31 @@ pub struct MapReport {
     pub urls: Vec<MappedUrl>,
     /// Sitemaps that could not be read, with a short reason.
     pub errors: Vec<String>,
+    /// Wall time for the whole mapping — parity with `CrawlReport`.
+    pub elapsed_ms: u64,
 }
 
 /// Read one body with the shared page reader.
 ///
 /// The raw markup is required, not the extracted text: `robots.txt` and
 /// sitemap declarations are line- and tag-sensitive, seed links live in
-/// `<a href>` attributes, and `/extract` parses `<script>` and `<table>`
-/// elements — all of which text extraction discards.
-async fn body(reader: &PageReader, url: &str) -> Result<String, String> {
+/// `<a href>` attributes, and `/extract`/`/scrape` parse `<script>` and
+/// `<table>` elements — all of which text extraction discards.
+pub(crate) async fn body(reader: &PageReader, url: &str) -> Result<String, String> {
     reader.raw(url).await
+}
+
+/// Read one body and learn the address it was finally served from.
+///
+/// Callers that resolve the page's own links or label their answer with the
+/// fetched URL need the final URL: redirects are followed hop by hop, so the
+/// requested address may name a different place than the markup came from.
+pub(crate) async fn body_resolved(
+    reader: &PageReader,
+    url: &str,
+    language: &crate::fetch::AcceptLanguage,
+) -> Result<(String, String), String> {
+    reader.raw_resolved(url, language).await
 }
 
 /// Whether `candidate` belongs to `seed`'s origin (scheme, host and port).
@@ -93,8 +115,15 @@ fn same_origin(seed: &reqwest::Url, candidate: &str) -> bool {
 /// Discovery order: sitemaps named by `robots.txt`, then sitemap indexes
 /// declared inside them, then (only when none of those produced a URL) the
 /// links on the seed page. Every URL is normalised, restricted to the seed's
-/// origin, and deduplicated.
-pub async fn map_site(reader: &PageReader, seed: &str, limit: usize) -> Result<MapReport, String> {
+/// origin, and deduplicated. `include_seed_links` turns the seed-page
+/// fallback on: `/map` wants it, while `/crawl` walks the seed itself and
+/// only needs the declared sitemap URLs.
+pub async fn map_site(
+    reader: &PageReader,
+    seed: &str,
+    limit: usize,
+    include_seed_links: bool,
+) -> Result<MapReport, String> {
     let limit = limit.clamp(1, MAX_MAP_URLS);
     let seed_url = reqwest::Url::parse(seed).map_err(|_| "not a valid URL".to_string())?;
     let origin = seed_url.origin().ascii_serialization();
@@ -116,9 +145,15 @@ pub async fn map_site(reader: &PageReader, seed: &str, limit: usize) -> Result<M
         Err(error) => errors.push(format!("robots.txt: {error}")),
     }
 
+    let started = std::time::Instant::now();
+    let deadline = started + MAP_DEADLINE;
     let mut followed = 0usize;
     while let Some((sitemap, depth, source)) = queue.pop() {
         if followed >= MAX_SITEMAPS || urls.len() >= limit {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            errors.push("map deadline reached: further sitemaps were not read".into());
             break;
         }
         followed += 1;
@@ -133,26 +168,27 @@ pub async fn map_site(reader: &PageReader, seed: &str, limit: usize) -> Result<M
             Ok((is_index, locations)) => {
                 used_sitemap = true;
                 if is_index {
-                    for location in locations {
+                    for entry in locations {
                         if queue.len() >= MAX_SITEMAPS {
                             break;
                         }
-                        queue.push((location, depth.saturating_add(1), UrlSource::SitemapIndex));
+                        queue.push((entry.url, depth.saturating_add(1), UrlSource::SitemapIndex));
                     }
                     continue;
                 }
-                for location in locations {
+                for entry in locations {
                     if urls.len() >= limit {
                         break;
                     }
-                    if !same_origin(&seed_url, &location) {
+                    if !same_origin(&seed_url, &entry.url) {
                         continue;
                     }
-                    if seen.insert(location.clone()) {
+                    if seen.insert(entry.url.clone()) {
                         urls.push(MappedUrl {
-                            url: location,
+                            url: entry.url,
                             depth,
                             source,
+                            lastmod: entry.lastmod,
                         });
                     }
                 }
@@ -164,9 +200,13 @@ pub async fn map_site(reader: &PageReader, seed: &str, limit: usize) -> Result<M
     // No sitemap produced anything: read the links the seed page offers. A
     // failure here used to vanish, so a caller saw an empty map with no
     // reason; the reason now lands in the same list as the sitemap errors.
-    let seed_body = if urls.is_empty() {
-        match body(reader, seed).await {
-            Ok(text) => Some(text),
+    // Redirects matter: the page's links belong to the address that served
+    // it, so they resolve against the final URL — while the map itself
+    // still only lists URLs on the requested seed's origin.
+    let seed_body = if include_seed_links && urls.is_empty() && std::time::Instant::now() < deadline
+    {
+        match body_resolved(reader, seed, &crate::fetch::AcceptLanguage::default()).await {
+            Ok(resolved) => Some(resolved),
             Err(error) => {
                 errors.push(format!("{seed}: {error}"));
                 None
@@ -175,44 +215,43 @@ pub async fn map_site(reader: &PageReader, seed: &str, limit: usize) -> Result<M
     } else {
         None
     };
-    if let Some(text) = seed_body {
+    if let Some((text, final_url)) = seed_body {
         let document = Html::parse_document(&text);
-        if let Ok(selector) = Selector::parse("a[href]") {
-            for element in document.select(&selector).take(MAX_SEED_LINKS) {
-                if urls.len() >= limit {
-                    break;
-                }
-                let Some(href) = element.value().attr("href") else {
-                    continue;
-                };
-                let Ok(resolved) = seed_url.join(href) else {
-                    continue;
-                };
-                let Some(normalised) = normalize_url(resolved.as_str()) else {
-                    continue;
-                };
-                if !same_origin(&seed_url, &normalised) {
-                    continue;
-                }
-                if seen.insert(normalised.clone()) {
-                    urls.push(MappedUrl {
-                        url: normalised,
-                        depth: 0,
-                        source: UrlSource::SeedLinks,
-                    });
-                }
+        let base = reqwest::Url::parse(&final_url).unwrap_or_else(|_| seed_url.clone());
+        // A `<meta http-equiv=refresh>` is a page-declared navigation like
+        // any anchor — a redirect stub's target should appear in the map.
+        // Normalise every candidate like the sitemap entries: raw resolved
+        // URLs would dedupe badly against each other.
+        for link in crate::content::meta_refresh_target(&document, Some(&base))
+            .into_iter()
+            .chain(page_links(&document, &base))
+            .take(MAX_SEED_LINKS)
+            .filter_map(|link| crate::crawl::normalize_url(&link))
+            .filter(|link| same_origin(&seed_url, link))
+        {
+            if urls.len() >= limit {
+                break;
+            }
+            if seen.insert(link.clone()) {
+                urls.push(MappedUrl {
+                    url: link,
+                    depth: 0,
+                    source: UrlSource::SeedLinks,
+                    lastmod: None,
+                });
             }
         }
     }
 
     let truncated = urls.len() >= limit;
     Ok(MapReport {
-        seed: seed.to_string(),
+        seed: crate::crawl::normalize_url(seed).unwrap_or_else(|| seed.to_string()),
         origin,
         used_sitemap,
         truncated,
         urls,
         errors,
+        elapsed_ms: started.elapsed().as_millis() as u64,
     })
 }
 
@@ -279,6 +318,8 @@ pub struct ExtractReport {
     pub records: Vec<Record>,
     /// Whether the list was cut at the limit.
     pub truncated: bool,
+    /// Wall time for the fetch plus extraction — parity with `ScrapeResult`.
+    pub elapsed_ms: u64,
 }
 
 /// Flatten a JSON value into `path -> scalar` pairs.
@@ -405,7 +446,7 @@ fn definition_records(document: &Html) -> Vec<Record> {
 }
 
 /// The first row of a table as field names, one record per following row.
-fn table_records(document: &Html) -> Vec<Record> {
+fn table_records(document: &Html, limit: usize) -> Vec<Record> {
     let (Ok(table_selector), Ok(row_selector), Ok(cell_selector)) = (
         Selector::parse("table"),
         Selector::parse("tr"),
@@ -434,7 +475,7 @@ fn table_records(document: &Html) -> Vec<Record> {
             continue;
         }
         for (row_index, row) in rows.enumerate() {
-            if records.len() >= MAX_RECORDS {
+            if records.len() >= limit {
                 break;
             }
             let cells: Vec<String> = row
@@ -469,39 +510,54 @@ fn table_records(document: &Html) -> Vec<Record> {
     records
 }
 
-/// Extract structured records from one page.
+/// The record pipeline of `/extract`, run on an already-parsed document.
 ///
 /// Sources are tried in order and the first that yields records wins, so a
 /// page does not report the same data four times: JSON-LD, then definition
-/// lists, then tables.
+/// lists, then tables. Prose pages carry no schema, and most pages an agent
+/// asks about are prose, so the page's own text is the last resort — clearly
+/// labelled as `document` rather than dressed up as extracted structure.
+///
+/// `/scrape` shares this: it fetches and parses a page once, then derives
+/// every requested format — records included — from that single document.
+pub fn records_from_document(url: &str, document: &Html, limit: usize) -> Vec<Record> {
+    // Every format the page carries is kept, not just the first that
+    // answers: a page may publish JSON-LD *and* a spec table, and each
+    // record already carries its `source` for a caller to filter on.
+    let mut records = jsonld_records(document);
+    records.extend(definition_records(document));
+    // The collector gets the same bound the caller passed, so the +1
+    // truncation probe works for tables too — a hard `MAX_RECORDS` cap
+    // here would report `truncated: false` at exactly `limit` rows.
+    records.extend(table_records(document, limit));
+    if records.is_empty() {
+        records = document_record(url, document);
+    }
+    records.truncate(limit);
+    records
+}
+
+/// Extract structured records from one page.
 pub async fn extract(
     reader: &PageReader,
     url: &str,
     limit: usize,
+    language: &crate::fetch::AcceptLanguage,
 ) -> Result<ExtractReport, String> {
     let limit = limit.clamp(1, MAX_RECORDS);
-    let text = body(reader, url).await?;
+    let started = std::time::Instant::now();
+    let (text, final_url) = body_resolved(reader, url, language).await?;
     let document = Html::parse_document(&text);
-    let mut records = jsonld_records(&document);
-    if records.is_empty() {
-        records = definition_records(&document);
-    }
-    if records.is_empty() {
-        records = table_records(&document);
-    }
-    // Prose pages carry no schema, and most pages an agent asks about are
-    // prose. Returning nothing made the endpoint useless for the common case,
-    // so the page's own text is the last resort — clearly labelled as such
-    // rather than dressed up as extracted structure.
-    if records.is_empty() {
-        records = document_record(url, &document);
-    }
+    // One record past the caller's limit is the truncation probe: it tells
+    // the report whether the page held more than was asked for.
+    let mut records = records_from_document(&final_url, &document, limit + 1);
     let truncated = records.len() > limit;
     records.truncate(limit);
     Ok(ExtractReport {
-        url: url.to_string(),
+        url: final_url,
         records,
         truncated,
+        elapsed_ms: started.elapsed().as_millis() as u64,
     })
 }
 
@@ -581,7 +637,8 @@ mod tests {
                         concat!(
                             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
                             "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">",
-                            "<url><loc>http://example.test/kept</loc></url>",
+                            "<url><loc>http://example.test/kept</loc>",
+                            "<lastmod>2024-05-01</lastmod></url>",
                             "<url><loc>http://example.test.evil.example/x</loc></url>",
                             "<url><loc>http://example.testify/x</loc></url>",
                             "<url><loc>http://example.test:9/other-port</loc></url>",
@@ -601,7 +658,7 @@ mod tests {
         let reader = crate::fetch::PageReader::new(&crate::settings::Outgoing::default(), &[])
             .unwrap()
             .with_test_client(client);
-        let report = map_site(&reader, "http://example.test/", 100)
+        let report = map_site(&reader, "http://example.test/", 100, true)
             .await
             .unwrap();
         server.abort();
@@ -618,6 +675,57 @@ mod tests {
                 .map(|u| u.url.as_str())
                 .collect::<Vec<_>>(),
             ["http://example.test/kept"]
+        );
+        assert_eq!(
+            report.urls[0].lastmod.as_deref(),
+            Some("2024-05-01"),
+            "the declared lastmod must reach the mapped URL"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_meta_refresh_target_appears_in_the_seed_map() {
+        use axum::{Router, routing::get};
+        let app = Router::new()
+            .route("/robots.txt", get(|| async { "User-agent: *\nAllow: /\n" }))
+            .route(
+                "/",
+                get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/html")],
+                        concat!(
+                            "<html><head>",
+                            r#"<meta http-equiv="refresh" content="0;url=/moved-here">"#,
+                            "</head><body>",
+                            r#"<a href="/also">also</a>"#,
+                            "</body></html>"
+                        ),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (client, _) = crate::fetch::public_client(
+            &crate::settings::Outgoing::default(),
+            &[("example.test".into(), address)],
+        )
+        .unwrap();
+        let reader = crate::fetch::PageReader::new(&crate::settings::Outgoing::default(), &[])
+            .unwrap()
+            .with_test_client(client);
+        let report = map_site(&reader, "http://example.test/", 100, true)
+            .await
+            .unwrap();
+        server.abort();
+        let urls: Vec<&str> = report.urls.iter().map(|u| u.url.as_str()).collect();
+        assert!(
+            urls.contains(&"http://example.test/moved-here"),
+            "refresh target must be mapped: {urls:?}"
+        );
+        assert!(
+            urls.contains(&"http://example.test/also"),
+            "anchor links still map: {urls:?}"
         );
     }
 
@@ -653,9 +761,14 @@ mod tests {
         let reader = crate::fetch::PageReader::new(&crate::settings::Outgoing::default(), &[])
             .unwrap()
             .with_test_client(client);
-        let report = extract(&reader, "http://example.test/page", 10)
-            .await
-            .unwrap();
+        let report = extract(
+            &reader,
+            "http://example.test/page",
+            10,
+            &crate::fetch::AcceptLanguage::default(),
+        )
+        .await
+        .unwrap();
         server.abort();
         assert_eq!(report.records.len(), 1, "{:?}", report.records);
         assert_eq!(report.records[0].source, "jsonld");
@@ -743,7 +856,7 @@ mod tests {
         let html = Html::parse_document(
             "<table><tr><th>Name</th><th>Default</th></tr>             <tr><td>--port</td><td>29483</td></tr>             <tr><td>--bind</td><td>127.0.0.1</td></tr></table>",
         );
-        let records = table_records(&html);
+        let records = table_records(&html, MAX_RECORDS);
         assert_eq!(records.len(), 2);
         assert_eq!(
             records[0].fields.get("Name").map(String::as_str),
@@ -760,7 +873,7 @@ mod tests {
     fn a_single_column_table_is_not_mistaken_for_records() {
         let html =
             Html::parse_document("<table><tr><th>Only</th></tr><tr><td>one</td></tr></table>");
-        assert!(table_records(&html).is_empty());
+        assert!(table_records(&html, MAX_RECORDS).is_empty());
     }
 
     #[test]

@@ -1256,7 +1256,7 @@ async fn language_parameter_reaches_the_engines() {
     let (base_url, seen) = start_recording_engines().await;
     let app = app(language_settings(&base_url));
 
-    // The shape Firecrawl sends: q + language + format=json.
+    // The shape search-API clients send: q + language + format=json.
     let (status, body, _) = get_uri(&app, "/search?q=rust&format=json&language=fr").await;
     assert_eq!(status, StatusCode::OK);
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();

@@ -608,6 +608,15 @@ pub(crate) const MAX_BULK_LENGTH: usize = 64 * 1024 * 1024;
 /// Upper bound on the RESP array nesting a reply may ask for.
 pub(crate) const MAX_REPLY_DEPTH: usize = 8;
 
+/// Upper bound on one RESP header line — the type byte, digits and CRLF
+/// are all a header needs; a longer line is a peer trying to grow memory.
+pub(crate) const MAX_LINE_LENGTH: usize = 16 * 1024;
+
+/// Total bytes one reply may occupy on the wire across every nested bulk
+/// and element: per-item caps alone let a `*N` array ask for N separate
+/// 64 MiB bulks, so the reply as a whole is budgeted too.
+pub(crate) const MAX_REPLY_TOTAL: usize = MAX_BULK_LENGTH;
+
 /// One parsed RESP length or count header, checked against `limit`.
 ///
 /// The header is untrusted: it is a decimal integer the peer chooses. A value
@@ -633,6 +642,9 @@ pub(crate) fn bounded_resp_length(header: &str, limit: usize) -> Result<usize, S
 struct ValkeyConnection {
     reader: tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
     writer: tokio::net::tcp::OwnedWriteHalf,
+    /// Remaining wire bytes the reply being read may still claim; each
+    /// command resets it so one runaway reply cannot exhaust memory.
+    reply_budget: usize,
 }
 
 impl ValkeyConnection {
@@ -656,6 +668,7 @@ impl ValkeyConnection {
         let mut connection = Self {
             reader: tokio::io::BufReader::new(reader),
             writer,
+            reply_budget: MAX_REPLY_TOTAL,
         };
         if database != 0 {
             let database = database.to_string();
@@ -679,7 +692,17 @@ impl ValkeyConnection {
             .flush()
             .await
             .map_err(|error| error.to_string())?;
+        self.reply_budget = MAX_REPLY_TOTAL;
         self.read_reply(0).await
+    }
+
+    /// Charge `cost` wire bytes against the current reply's budget.
+    fn charge_reply(&mut self, cost: usize) -> Result<(), String> {
+        self.reply_budget = self
+            .reply_budget
+            .checked_sub(cost)
+            .ok_or_else(|| format!("cache: reply larger than {MAX_REPLY_TOTAL} bytes"))?;
+        Ok(())
     }
 
     fn read_reply(
@@ -696,13 +719,18 @@ impl ValkeyConnection {
             return Err(format!("resp: reply nested deeper than {MAX_REPLY_DEPTH}"));
         }
         let mut line = String::new();
-        self.reader
+        (&mut self.reader)
+            .take(MAX_LINE_LENGTH as u64)
             .read_line(&mut line)
             .await
             .map_err(|error| error.to_string())?;
         if line.is_empty() {
             return Err("cache: connection closed".into());
         }
+        if !line.ends_with('\n') {
+            return Err(format!("cache: header line longer than {MAX_LINE_LENGTH}"));
+        }
+        self.charge_reply(line.len())?;
         let marker = line.chars().next().unwrap_or(' ');
         let rest = line[1..].trim_end().to_string();
         Ok(match marker {
@@ -713,6 +741,7 @@ impl ValkeyConnection {
                 let Some(length) = resp_bulk_length(&rest)? else {
                     return Ok(ValkeyReply::Nil);
                 };
+                self.charge_reply(length)?;
                 let mut buffer = vec![0u8; length + 2];
                 self.reader
                     .read_exact(&mut buffer)
@@ -723,6 +752,7 @@ impl ValkeyConnection {
             }
             '*' => {
                 let count = resp_element_count(&rest)?;
+                self.charge_reply(count)?;
                 let mut items = Vec::new();
                 for _ in 0..count {
                     items.push(self.read_reply(depth + 1).await?);

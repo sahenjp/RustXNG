@@ -1,5 +1,5 @@
 {
-  "checked_at": "2026-11-05",
+  "checked_at": "2026-11-22",
   "scope": "Every enabled shipped Standard endpoint requires an affirmative conditional review. Unknown endpoints are disabled. API access and returned-content rights remain distinct.",
   "providers": {
     "yahoo_japan": {
@@ -1570,30 +1570,35 @@
   },
   "engines": {
     "mdn": {
-      "request_url": "https://developer.mozilla.org/api/v1/search?q={query}&page={pageno}",
-      "access_method": "Internal JSON endpoint (undocumented)",
+      "request_url": "https://developer.mozilla.org/api/v1/search?q={query}&page={pageno}&locale={language}",
+      "access_method": "Keyless read-only JSON endpoint (the site's own search API)",
       "terms_url": "https://www.mozilla.org/en-US/about/legal/terms/mozilla/",
       "documentation_url": "",
-      "review_date": "2026-11-05",
-      "status": "restricted_internal_endpoint",
-      "standard_allowed": false,
-      "decision": "internal_search_endpoint_undocumented",
+      "review_date": "2026-11-22",
+      "status": "reviewed_allowed_for_scope",
+      "standard_allowed": true,
+      "decision": "site_search_endpoint_keyless_upstream_default",
+      "minimum_spacing_ms": 1100,
+      "rate_limit_host": "developer.mozilla.org",
       "conditions": [
-        "MDNの /api/v1/search はMDNサイト自身の検索用で、公開APIドキュメントが見つからない",
-        "MDNコンテンツはCC BY-SAだが、アクセス経路そのものが内部エンドポイント",
-        "Mozillaの利用規約がサイトを律する。内部エンドポイント利用は許可として文書化されていない",
-        "文書化されたアクセス経路への移行までStandardでは無効にする"
+        "MDNサイト自身の検索ページが使うキー不要・読み取り専用のJSONエンドポイントで、サーバー側にレート制限がある",
+        "上流SearXNGが同一エンドポイントを既定有効で同梱しており、ポートの互換基準と一致する",
+        "コンテンツはCC BY-SA。検索応答のための一時利用に留め、一括取得・蓄積・学習利用はしない",
+        "識別可能なUser-Agentを維持し、間隔はdeveloper.mozilla.orgへ1100ms以上とする"
       ],
       "module": "json_engine",
       "base_url": "",
-      "search_url": "https://developer.mozilla.org/api/v1/search?q={query}&page={pageno}"
+      "search_url": "https://developer.mozilla.org/api/v1/search?q={query}&page={pageno}&locale={language}",
+      "access_scope": "site_search_endpoint",
+      "review_scope": "Live site-search retrieval for answers; MDN content licences (CC BY-SA) and Mozilla site terms remain conditions. No bulk crawl, storage or training licence.",
+      "source_sha256": "547ffe762a463da219635a6242b4addf625a56e5a50b6b2e86e8e0a0f9e3896e"
     },
     "packagist": {
       "request_url": "https://packagist.org/search.json?q={query}&page={pageno}",
       "access_method": "Documented JSON API",
       "terms_url": "https://packagist.org/apidoc",
       "documentation_url": "https://packagist.org/apidoc",
-      "review_date": "2026-11-05",
+      "review_date": "2026-11-22",
       "status": "reviewed_allowed_for_scope",
       "standard_allowed": true,
       "decision": "documented_api_identify_and_rate_limits",
@@ -1609,14 +1614,14 @@
       "search_url": "https://packagist.org/search.json?q={query}&page={pageno}",
       "access_scope": "documented_api",
       "review_scope": "Documented search/metadata retrieval and bounded operational caching; operator quotas, content licences and deployment-specific restrictions remain conditions. No blanket storage, commercial-reuse or training licence.",
-      "source_sha256": "60a763864d82003e3db011ff239eb4bf5b5f1423278cb9885a85cea976c4bbd9"
+      "source_sha256": "547ffe762a463da219635a6242b4addf625a56e5a50b6b2e86e8e0a0f9e3896e"
     },
     "wiby": {
       "request_url": "https://wiby.me/json/?q={query}&p={pageno}",
       "access_method": "Documented JSON API",
       "terms_url": "https://wiby.me/",
       "documentation_url": "https://wiby.me/json/",
-      "review_date": "2026-11-05",
+      "review_date": "2026-11-22",
       "status": "reviewed_allowed_for_scope",
       "standard_allowed": true,
       "decision": "documented_json_api_no_availability_guarantee",
@@ -1632,7 +1637,7 @@
       "search_url": "https://wiby.me/json/?q={query}&p={pageno}",
       "access_scope": "documented_api_best_effort",
       "review_scope": "Documented search/metadata retrieval and bounded operational caching; operator quotas, content licences and deployment-specific restrictions remain conditions. No blanket storage, commercial-reuse or training licence.",
-      "source_sha256": "60a763864d82003e3db011ff239eb4bf5b5f1423278cb9885a85cea976c4bbd9"
+      "source_sha256": "547ffe762a463da219635a6242b4addf625a56e5a50b6b2e86e8e0a0f9e3896e"
     },
     "bitbucket": {
       "request_url": "https://bitbucket.org/repo/all/{pageno}?name={query}",

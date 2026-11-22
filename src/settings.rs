@@ -175,6 +175,11 @@ pub struct McpSettings {
     /// transport default (loopback only), which is what a local instance
     /// wants; a reverse proxy has to name its public host here.
     pub allowed_hosts: Vec<String>,
+    /// Shared secret required as `Authorization: Bearer <token>` on `/mcp`.
+    /// Empty keeps the endpoint open — fine for loopback, wrong for a
+    /// public deployment: set this or front the endpoint with an
+    /// authenticating proxy.
+    pub auth_token: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

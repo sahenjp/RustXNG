@@ -10,7 +10,7 @@ use tokio::process::{Child, Command};
 const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(8);
 
-pub(super) async fn extract(bytes: Vec<u8>, max_chars: usize) -> Result<String, String> {
+pub(crate) async fn extract(bytes: Vec<u8>, max_chars: usize) -> Result<String, String> {
     extract_with_command(bytes, max_chars, Command::new("pdftotext")).await
 }
 

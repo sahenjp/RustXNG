@@ -97,8 +97,9 @@ const MAX_REDIRECTS: usize = 10;
 /// expected prefix, but reqwest follows redirects on its own. A redirect is a
 /// destination this process did not choose, so each hop gets the same literal
 /// check the fetch paths apply. The client keeps the validating resolver,
-/// which drops non-global DNS answers on direct connections; a proxy from
-/// the environment resolves names itself and does not get this check.
+/// which drops non-global DNS answers on direct connections — and proxies
+/// are disabled outright, since an environment proxy resolves names itself
+/// and would bypass that check for a fixed-destination client.
 fn redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= MAX_REDIRECTS {
@@ -115,6 +116,7 @@ fn redirect_policy() -> reqwest::redirect::Policy {
 pub async fn run(install: bool) -> Result<(), String> {
     let client = reqwest::Client::builder()
         .https_only(true)
+        .no_proxy()
         .redirect(redirect_policy())
         .dns_resolver(std::sync::Arc::new(crate::fetch::public_resolver()))
         .user_agent(concat!("rustxng/", env!("CARGO_PKG_VERSION")))

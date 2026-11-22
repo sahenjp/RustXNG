@@ -167,6 +167,17 @@ async fn assert_routes_block(target: &str, dns: Arc<Dns>, overrides: &[(String, 
             assert_eq!(json["llm_used"], false);
         }
     }
+    // The agent retrieval routes go through the same checked reader and
+    // must refuse before connecting; /crawl is the riskiest because an
+    // untrusted page feeds its frontier.
+    for path in ["/scrape", "/crawl"] {
+        let (state, _engine) = state(target, dns.clone(), overrides, false).await;
+        let uri = format!("{path}?url={}", crate::engine::util::encode(target));
+        let (status, body) = get(state, &uri).await;
+        // A refused read is a 502 error body — and, crucially, no sentinel.
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{path}: {status} {body}");
+        assert!(!body.contains("PRIVATE_SENTINEL"), "{path}: {body}");
+    }
 }
 
 #[tokio::test]

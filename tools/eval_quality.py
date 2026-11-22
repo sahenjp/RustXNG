@@ -165,6 +165,13 @@ def main() -> int:
         action="store_true",
         help="group hit@1 / hit@5 / MRR by each question's lang field",
     )
+    parser.add_argument(
+        "--send-language",
+        action="store_true",
+        help="pass each question's lang field as the request's language "
+        "parameter, comparing explicit-language searches instead of "
+        "the default query-script fallback",
+    )
     parser.add_argument("--port", type=int, default=8979)
     parser.add_argument("--retain-payload", action="store_true", help="Retain the complete JSON response for offline payload-budget comparisons")
     args = parser.parse_args()
@@ -198,7 +205,10 @@ def main() -> int:
                 print(f"error: {error}", file=sys.stderr)
                 return 2
             print(f"  (restarted instance at question {index})", file=sys.stderr)
-        result = search(base, question["query"], extra, args.timeout, args.retain_payload)
+        params = dict(extra)
+        if args.send_language and question.get("lang"):
+            params["language"] = str(question["lang"])
+        result = search(base, question["query"], params, args.timeout, args.retain_payload)
         rank = hit_rank(result.get("urls") or [], question["gold"])
         if rank is not None:
             ranks.append(rank)
@@ -220,6 +230,7 @@ def main() -> int:
     report = {
         "base": base,
         "params": extra,
+        "send_language": bool(args.send_language),
         "questions": total,
         "hit@1": hits1,
         "hit@5": hits5,

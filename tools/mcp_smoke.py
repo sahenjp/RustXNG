@@ -108,7 +108,7 @@ def run(binary, settings_path, workdir, env, query, known_url):
                 tool.get("name")
                 for tool in (listing or {}).get("result", {}).get("tools", [])
             ]
-            for expected in ("search", "read_page"):
+            for expected in ("search", "read_page", "scrape_page"):
                 if expected not in tools:
                     raise McpSmokeError(
                         "tools/list lacks " + repr(expected) + ": " + repr(tools)

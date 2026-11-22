@@ -50,6 +50,7 @@ pub struct JsonEngine {
     headers: Vec<(String, String)>,
     cookies: Vec<(String, String)>,
     language_all: String,
+    language_map: Vec<(String, String)>,
 }
 
 impl JsonEngine {
@@ -110,6 +111,7 @@ impl JsonEngine {
             headers: string_pairs(config.extra.get("headers")),
             cookies: string_pairs(config.extra.get("cookies")),
             language_all: config.opt_str("language_all").unwrap_or("en").to_string(),
+            language_map: string_pairs(config.extra.get("language_map")),
         }))
     }
 
@@ -120,6 +122,12 @@ impl JsonEngine {
         } else {
             language.chars().take(2).collect::<String>()
         };
+        let language = self
+            .language_map
+            .iter()
+            .find(|(key, _)| key == &language)
+            .map(|(_, value)| value.clone())
+            .unwrap_or(language);
         let page_value = if pageno <= 1 && !self.send_page_num_on_first_page {
             String::new()
         } else {
@@ -310,8 +318,10 @@ mod tests {
 
     fn engine() -> Arc<JsonEngine> {
         let mut config = EngineConfig::new("mdn", "json_engine", "mdn", &["it"]);
-        config.search_url =
-            Some("https://developer.mozilla.org/api/v1/search?q={query}&page={pageno}".into());
+        config.search_url = Some(
+            "https://developer.mozilla.org/api/v1/search?q={query}&page={pageno}&locale={language}"
+                .into(),
+        );
         config.extra.insert(
             "results_query".into(),
             toml::Value::String("documents".into()),
@@ -360,10 +370,39 @@ mod tests {
         let query = Query::parse("fetch", &EngineRegistry::default(), &[]);
         let first = engine().build_request(&query, 1).unwrap().url;
         // Upstream sends an empty page number on the first page.
-        assert!(first.ends_with("page="), "{first}");
+        assert!(first.contains("page=&"), "{first}");
         // (pageno - 1) * page_size + first_page_num, upstream's formula.
         let second = engine().build_request(&query, 2).unwrap().url;
         assert!(second.contains("page=11"), "{second}");
+    }
+
+    #[test]
+    fn send_page_num_on_first_page_keeps_a_number_on_page_one() {
+        let mut config = engine();
+        Arc::get_mut(&mut config)
+            .expect("fixture engine is uniquely held")
+            .send_page_num_on_first_page = true;
+        let query = Query::parse("fetch", &EngineRegistry::default(), &[]);
+        let first = config.build_request(&query, 1).unwrap().url;
+        assert!(first.contains("page=1"), "{first}");
+        let second = config.build_request(&query, 2).unwrap().url;
+        assert!(second.contains("page=11"), "{second}");
+    }
+
+    #[test]
+    fn language_map_rewrites_the_query_language() {
+        let mut config = engine();
+        Arc::get_mut(&mut config)
+            .expect("fixture engine is uniquely held")
+            .language_map = vec![("en".into(), "en-US".into())];
+        let mut query = Query::parse("fetch", &EngineRegistry::default(), &[]);
+        query.locale = "en".into();
+        let url = config.build_request(&query, 1).unwrap().url;
+        assert!(url.contains("locale=en-US"), "{url}");
+        // Unmapped languages pass through unchanged.
+        query.locale = "ko".into();
+        let url = config.build_request(&query, 1).unwrap().url;
+        assert!(url.contains("locale=ko"), "{url}");
     }
 
     #[test]

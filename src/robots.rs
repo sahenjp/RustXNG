@@ -105,7 +105,10 @@ impl Robots {
                     }
                 }
                 "sitemap" => {
-                    if value.starts_with("http") {
+                    if value
+                        .get(..4)
+                        .is_some_and(|head| head.eq_ignore_ascii_case("http"))
+                    {
                         sitemaps.push(value.to_string());
                     }
                 }

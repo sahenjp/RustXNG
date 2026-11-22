@@ -171,7 +171,7 @@ hotkeys = "default"
 [outgoing]
 identified_ua = true
 # Public services with published per-host limits. Other hosts remain parallel.
-host_spacing_overrides = { "api.mwmbl.org" = 1100, "api.openverse.org" = 3100, "crates.io" = 1100, "eutils.ncbi.nlm.nih.gov" = 434, "export.arxiv.org" = 3100, "nominatim.openstreetmap.org" = 1100, "packagist.org" = 1100, "repology.org" = 1100, "wiby.me" = 1100 }
+host_spacing_overrides = { "api.mwmbl.org" = 1100, "api.openverse.org" = 3100, "crates.io" = 1100, "developer.mozilla.org" = 1100, "eutils.ncbi.nlm.nih.gov" = 434, "export.arxiv.org" = 3100, "nominatim.openstreetmap.org" = 1100, "packagist.org" = 1100, "repology.org" = 1100, "wiby.me" = 1100 }
 # Additional trusted CA bundle for TLS-intercepting proxies (PEM).
 # ca_bundle = "/path/to/proxy-ca.pem"
 request_timeout = 4.0
@@ -649,11 +649,18 @@ content_xpath = ".//a[@class=\"domain\"]"
 [[engines]]
 name = "mdn"
 engine = "json_engine"
-disabled = true # Disabled until endpoint/use conditions are reviewed.
+# Reviewed: MDN's own search endpoint, a public keyless JSON API; content is
+# CC-BY-SA. `locale` follows the query language so ja/ko pages are covered.
 shortcut = "mdn"
-categories = ["it"]
+# MDN's index is web-dev only, so it answers in general searches too without
+# polluting non-technical queries (it returns nothing for them).
+categories = ["general", "it"]
 paging = true
-search_url = "https://developer.mozilla.org/api/v1/search?q={query}&page={pageno}"
+language_support = true
+# `page` must always carry a number; en maps to MDN's canonical en-US.
+send_page_num_on_first_page = true
+language_map = { en = "en-US" }
+search_url = "https://developer.mozilla.org/api/v1/search?q={query}&page={pageno}&locale={language}"
 results_query = "documents"
 url_query = "mdn_url"
 title_query = "title"
@@ -717,6 +724,8 @@ shortcut = "pack"
 categories = ["it", "packages"]
 paging = true
 timeout = 5.0
+# `page` must always carry a number: an empty `page=` returns HTTP 400.
+send_page_num_on_first_page = true
 search_url = "https://packagist.org/search.json?q={query}&page={pageno}"
 results_query = "results"
 url_query = "url"

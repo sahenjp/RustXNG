@@ -15,6 +15,11 @@ use super::AppState;
 use super::limiter::ClientAddr;
 use crate::extract::{MAX_MAP_URLS, MAX_RECORDS};
 
+/// `/map` and `/extract` requests in flight: heavier than a search — a
+/// map can issue dozens of sitemap fetches — so they carry their own
+/// budget on top of the shared per-fetch permits, like `/crawl`'s.
+static EXTRACT_REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 /// Query parameters of `/map`.
 #[derive(Debug, Deserialize)]
 pub struct MapParams {
@@ -29,19 +34,25 @@ pub struct ExtractParams {
     pub url: Option<String>,
     /// Most records to return; clamped to [`MAX_RECORDS`].
     pub limit: Option<usize>,
+    /// Explicit Accept-Language preference for the page fetch.
+    pub accept_language: Option<String>,
 }
 
-/// A JSON error, matching the shape the rest of the API uses.
+/// A JSON error, matching the shape the rest of the API uses. Client
+/// errors are input problems (`validation`); upstream fetch failures are
+/// classified like the page endpoints do, so an agent can always branch
+/// on `error_kind` without parsing the message.
 pub(crate) fn error(status: StatusCode, message: &str) -> Response {
-    (status, Json(serde_json::json!({ "error": message }))).into_response()
-}
-
-/// The 400 both endpoints answer when `url` is missing or blank.
-fn missing_url() -> Response {
-    error(
-        StatusCode::BAD_REQUEST,
-        "url is required and must be an absolute http(s) URL",
+    let kind = if status.is_client_error() {
+        "validation"
+    } else {
+        crate::crawl::error_kind(message)
+    };
+    (
+        status,
+        Json(serde_json::json!({ "error": message, "error_kind": kind })),
     )
+        .into_response()
 }
 
 /// The URL argument, or `None` when it is missing or blank.
@@ -55,6 +66,19 @@ pub(crate) fn url_argument(url: &Option<String>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Whether a flag query parameter is on: only an explicit `0`, `false`,
+/// `no` or `off` counts as off, so a bare `&include_links` enables the
+/// feature — the same rule every `include_*` flag on these routes uses.
+pub(crate) fn flag_enabled(flag: &Option<String>) -> bool {
+    let Some(value) = flag.as_deref() else {
+        return false;
+    };
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
 /// `GET /map`: the URLs a site declares, without crawling it.
 pub async fn map(
     State(state): State<AppState>,
@@ -62,8 +86,9 @@ pub async fn map(
     peer: ClientAddr,
     headers: HeaderMap,
 ) -> Response {
-    let Some(url) = url_argument(&params.url) else {
-        return missing_url();
+    let url = match super::scrape_api::scrape_url(&params.url) {
+        Ok(url) => url,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
     if let Some(response) = super::handlers::limiter_response(
         &state,
@@ -73,7 +98,10 @@ pub async fn map(
         return response;
     }
     let limit = params.limit.unwrap_or(MAX_MAP_URLS).clamp(1, MAX_MAP_URLS);
-    match crate::extract::map_site(&state.searcher.page_reader, &url, limit).await {
+    let Ok(_permit) = EXTRACT_REQUESTS.acquire().await else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "the server is too busy");
+    };
+    match crate::extract::map_site(&state.searcher.page_reader, &url, limit, true).await {
         Ok(report) => Json(report).into_response(),
         Err(message) => error(StatusCode::BAD_GATEWAY, &message),
     }
@@ -86,8 +114,9 @@ pub async fn extract(
     peer: ClientAddr,
     headers: HeaderMap,
 ) -> Response {
-    let Some(url) = url_argument(&params.url) else {
-        return missing_url();
+    let url = match super::scrape_api::scrape_url(&params.url) {
+        Ok(url) => url,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
     if let Some(response) = super::handlers::limiter_response(
         &state,
@@ -97,7 +126,16 @@ pub async fn extract(
         return response;
     }
     let limit = params.limit.unwrap_or(MAX_RECORDS).clamp(1, MAX_RECORDS);
-    match crate::extract::extract(&state.searcher.page_reader, &url, limit).await {
+    let language = match crate::fetch::AcceptLanguage::parse(
+        params.accept_language.as_deref().unwrap_or_default(),
+    ) {
+        Ok(language) => language,
+        Err(message) => return error(StatusCode::BAD_REQUEST, &message),
+    };
+    let Ok(_permit) = EXTRACT_REQUESTS.acquire().await else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "the server is too busy");
+    };
+    match crate::extract::extract(&state.searcher.page_reader, &url, limit, &language).await {
         Ok(report) => Json(report).into_response(),
         Err(message) => error(StatusCode::BAD_GATEWAY, &message),
     }
@@ -112,7 +150,13 @@ mod tests {
     fn a_missing_url_is_a_bad_request() {
         for missing in [None, Some(String::new()), Some("   ".to_string())] {
             assert!(url_argument(&missing).is_none(), "{missing:?}");
-            assert_eq!(missing_url().status(), StatusCode::BAD_REQUEST);
+            assert!(crate::web::scrape_api::scrape_url(&missing).is_err());
+        }
+        for wrong_scheme in ["ftp://example.com/x", "garbage", "file:///etc/hosts"] {
+            assert!(
+                crate::web::scrape_api::scrape_url(&Some(wrong_scheme.to_string())).is_err(),
+                "{wrong_scheme}"
+            );
         }
     }
 
@@ -135,14 +179,17 @@ mod tests {
                 url: "https://example.com/a".into(),
                 depth: 1,
                 source: crate::extract::UrlSource::RobotsSitemap,
+                lastmod: None,
             }],
             errors: Vec::new(),
+            elapsed_ms: 42,
         };
         let value = serde_json::to_value(&report).unwrap();
         assert_eq!(value["urls"][0]["source"], "robots_sitemap");
         let extract = ExtractReport {
             url: "https://example.com/".into(),
             records: Vec::new(),
+            elapsed_ms: 7,
             truncated: false,
         };
         assert!(serde_json::to_value(&extract).unwrap()["records"].is_array());

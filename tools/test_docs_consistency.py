@@ -74,7 +74,7 @@ class DocumentationConsistencyTests(unittest.TestCase):
     def test_compatibility_does_not_advertise_old_default_engine_count(self) -> None:
         compatibility = (ROOT / "docs/COMPATIBILITY.md").read_text(encoding="utf-8")
         self.assertNotIn("既定で有効なのは約 170", compatibility)
-        self.assertIn("273エントリ中34件", compatibility)
+        self.assertIn("273エントリ中35件", compatibility)
         self.assertIn("現在の構成ではない", compatibility)
 
     def test_latest_sealqa_reference_is_not_old_run(self) -> None:

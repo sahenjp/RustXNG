@@ -11,7 +11,8 @@
 | `searxng_search_requests_total` | counter | 処理した検索リクエスト数 |
 | `searxng_search_results_total` | counter | クライアントへ返した結果数 |
 | `searxng_uptime_seconds` | gauge | プロセス稼働秒数 |
-| `searxng_search_duration_seconds_sum` / `_count` | counter | 検索の所要時間の合計と件数。平均は sum / count で求める（分位点は未提供） |
+| `searxng_search_duration_seconds_sum` / `_count` | counter | 検索の所要時間の合計と件数。平均は sum / count で求める |
+| `searxng_search_duration_seconds_bucket{le="..."}` | histogram | 検索所要時間の累積ヒストグラム（le は秒の上限バケット。`histogram_quantile` で p50/p95 を求められる） |
 | `searxng_ready` | gauge | 検索元（エンジンまたはローカル索引）が構成されていれば 1。`/readyz` と同じ判定 |
 | `searxng_engines_configured` | gauge | 構成から構築されたエンジン数 |
 | `searxng_local_index` | gauge | 構成されたローカル索引がディスク上に存在すれば 1 |

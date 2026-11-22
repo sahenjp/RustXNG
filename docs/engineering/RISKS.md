@@ -11,9 +11,9 @@
 | R5 | P3 | 外部ネットワーク・実 DB・実ブラウザー依存の検証は CI の一部と ignored テストのみ（4 件） | tests/mysql.rs, tests/rendered_pages.rs, src/mcp/benchmark.rs | 定期実行の維持。結果を docs に残す |
 | R6 | P3 | DNS rebinding / 実エンジン応答の再現はコード検証のみで実測していない | src/fetch/direct.rs, src/web/ssrf_tests.rs | ローカル DNS を使った再現手順を追加検討 |
 | R7 | P3 | 検索品質（Hit@5 64–69）は旧構成（84）より低い。プロバイダー除外の帰結で、コードでは解決しない | docs/PERFORMANCE-2026-11-05.md, docs/ISSUE-RESOLUTION-2026-11-06.md | 許諾済み広域検索 API の確保、または索引拡充（外部判断） |
-| R9 | ~~P1~~ 解消 | デッドコード（i18n / wikidata infobox）| 2026-11-17 に削除（コミット cc34686）。判断: 参照・include・build.rs・テンプレート・公開 API を確認し、外部利用は無し |
-| R10 | ~~P2~~ 解消 | shutdown drain の期限 | `server.shutdown_grace`（既定 10 秒）を追加（コミット 71388da）、2 テストで検証 |
-| R11 | ~~P2~~ 解消 | engine 例外の適用範囲 | 2026-11-17 修正（a89ded3）。有効 engine の base_url + search_url ホストのみ、proxy 時は cross-origin 拒否、別 engine ホストへのリダイレクト拒否。リダイレクト先/結果 URL/画像/MCP には非適用 |
+| R9 | ~~P1~~ 解消 | デッドコード（i18n / wikidata infobox） | 2026-11-17 に削除（コミット cc34686）。判断: 参照・include・build.rs・テンプレート・公開 API を確認し、外部利用は無し | — |
+| R10 | ~~P2~~ 解消 | shutdown drain の期限 | `server.shutdown_grace`（既定 10 秒）を追加（コミット 71388da）、2 テストで検証 | — |
+| R11 | ~~P2~~ 解消 | engine 例外の適用範囲 | 2026-11-17 修正（a89ded3）。有効 engine の base_url + search_url ホストのみ、proxy 時は cross-origin 拒否、別 engine ホストへのリダイレクト拒否。リダイレクト先/結果 URL/画像/MCP には非適用 | — |
 | R12 | P2 | 多ソース融合評価の fixture が商用 API ダンプ（gitignore）依存で、クリーンクローンでは n=13 しか再現できない | `.gitignore` に対象 JSON、`bench/local-retrieval/fusion-lab/README.md` に注記 | URL+順位のみの派生 fixture を追跡下に作る（n≥100） |
 | R14 | P2 | capability-aware ルーティングの効果量は仮定依存で、実エンジン A/B が無い | `routing_lab` の offcap 感度（MRR 優位 +0.206 → +0.047）、F5（deadline 指標が判別不能） | ライブ検索の許可・予算を得て A/B。それまで既定は不変（D23） |
 | R13 | P3 | 既存の融合層は「単一プロバイダ単独」に有意に勝てない（ablation: position-only 0.768 < solo:exa 0.835、p=0.0015） | fusion-lab の実測（ローカル限定 fixture） | 主張を「融合層」と「後段の lexical/authority」に分けて記録 |
