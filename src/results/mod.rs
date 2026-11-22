@@ -840,20 +840,25 @@ fn distill_transfers(results: &mut Vec<SearchResult>, _query_terms: &[String]) {
                 if content_host(&existing.url) == content_host(&candidate.url) {
                     continue;
                 }
+                let ex_norm = normalize_title_for_dedup(&existing.title);
+                if ex_norm != cand_norm {
+                    continue;
+                }
                 if title_numbers(&existing.title) != cand_nums {
                     continue; // 数字が違う = 別の記事（版番号・CVE 番号が違う）
                 }
                 // title_dice の検査は不要: ここに来る時点で正規化タイトルは
                 // 文字列として一致しており、空白を含まない正規化済み文字列の
                 // 語集合 Dice は常に 1.0 になる。
-                // 転載として統合する。スコアの高い方を代表にし、吸収された側の
+                if candidate.score > existing.score {
+                    // より強い結果を構造体ごと代表にする。フィールド単位の交換だと
+                    // published_date・thumbnail・metadata などが敗者側のまま残る。
+                    // 正規化タイトルは一致済みなのでバケツの所属は変わらない。
+                    std::mem::swap(existing, &mut candidate);
+                }
+                // 転載として統合する。吸収された側（交換済みなら常に candidate）の
                 // 出所を merged_sources に記録する（代表自身を指す項目は残さない）。
-                let candidate_wins = candidate.score > existing.score;
-                let absorbed = if candidate_wins {
-                    format!("{} | {}", existing.title, existing.url)
-                } else {
-                    format!("{} | {}", candidate.title, candidate.url)
-                };
+                let absorbed = format!("{} | {}", candidate.title, candidate.url);
                 existing.merged_sources.push(absorbed);
                 for source in candidate.merged_sources.drain(..) {
                     if !existing.merged_sources.contains(&source) {
@@ -868,18 +873,6 @@ fn distill_transfers(results: &mut Vec<SearchResult>, _query_terms: &[String]) {
                         existing.engines.push(engine);
                         existing.positions.push(position);
                     }
-                }
-                if candidate_wins {
-                    // より強い結果を代表にする。タイトルの正規化形は統合条件で
-                    // 一致済みなので、入れ替えてもバケツの所属は変わらない。
-                    std::mem::swap(&mut existing.url, &mut candidate.url);
-                    std::mem::swap(&mut existing.title, &mut candidate.title);
-                    std::mem::swap(&mut existing.content, &mut candidate.content);
-                    std::mem::swap(&mut existing.score, &mut candidate.score);
-                    std::mem::swap(
-                        &mut existing.relevance_score,
-                        &mut candidate.relevance_score,
-                    );
                 }
                 continue 'outer;
             }
@@ -942,12 +935,16 @@ fn merge_near_duplicates(results: &mut Vec<SearchResult>) {
                 }
                 // Keep the stronger result as the representative and record where
                 // the absorbed copy came from, the same way distillation does.
-                let candidate_wins = candidate.score > existing.score;
-                let absorbed = if candidate_wins {
-                    format!("{} | {}", existing.title, existing.url)
-                } else {
-                    format!("{} | {}", candidate.title, candidate.url)
-                };
+                // Swapping the whole struct keeps the winner's metadata; a
+                // field-wise swap would leave the loser's dates and thumbnails.
+                if candidate.score > existing.score {
+                    std::mem::swap(existing, &mut candidate);
+                    // 代表が candidate の本文を引き継いだので、4-gram も
+                    // そちらに合わせる（統合条件上 host と正規化タイトルは
+                    // 一致済みで、バケツの所属は変わらない）。
+                    grams[index] = Some(candidate_grams.clone());
+                }
+                let absorbed = format!("{} | {}", candidate.title, candidate.url);
                 existing.merged_sources.push(absorbed);
                 for source in candidate.merged_sources.drain(..) {
                     if !existing.merged_sources.contains(&source) {
@@ -962,20 +959,6 @@ fn merge_near_duplicates(results: &mut Vec<SearchResult>) {
                         existing.engines.push(engine);
                         existing.positions.push(position);
                     }
-                }
-                if candidate_wins {
-                    std::mem::swap(&mut existing.url, &mut candidate.url);
-                    std::mem::swap(&mut existing.title, &mut candidate.title);
-                    std::mem::swap(&mut existing.content, &mut candidate.content);
-                    std::mem::swap(&mut existing.score, &mut candidate.score);
-                    std::mem::swap(
-                        &mut existing.relevance_score,
-                        &mut candidate.relevance_score,
-                    );
-                    // 代表が candidate の本文を引き継いだので、4-gram も
-                    // そちらに合わせる（統合条件上 host と正規化タイトルは
-                    // 一致済みで、バケツの所属は変わらない）。
-                    grams[index] = Some(candidate_grams.clone());
                 }
                 continue 'outer;
             }
@@ -1847,9 +1830,69 @@ mod tests {
         ];
         distill_transfers(&mut results, &["php".to_string()]);
         assert_eq!(results.len(), 1, "転載を統合する");
+        assert_eq!(results[0].url, "https://jvn.jp/a");
         assert_eq!(results[0].merged_sources.len(), 1, "統合元を記録する");
         assert!(results[0].engines.contains(&"jvn_vu".to_string()));
         assert!(results[0].engines.contains(&"bing_web".to_string()));
+    }
+
+    #[test]
+    fn transfer_representative_keeps_its_metadata() {
+        let original = SearchResult {
+            content: "Original summary".into(),
+            score: 2.0,
+            category: "news".into(),
+            template: Template::Videos,
+            published_date: Some("2026-11-15T00:00:00Z".into()),
+            author: Some("Original author".into()),
+            thumbnail: Some("https://origin.example/thumbnail.jpg".into()),
+            metadata: BTreeMap::from([("length".into(), "60".into())]),
+            source_family: Some("original".into()),
+            relevance_score: Some(0.8),
+            ..sr("Release 1.2", "https://origin.example/release", "origin")
+        };
+        let mirror = sr("release 1.2!", "https://mirror.example/release", "mirror");
+        for original_first in [false, true] {
+            let mut results = vec![mirror.clone(), original.clone()];
+            if original_first {
+                results.reverse();
+            }
+            distill_transfers(&mut results, &[]);
+
+            let mut expected = original.clone();
+            expected.engines.push(mirror.engine.clone());
+            expected.positions.push(1);
+            expected
+                .merged_sources
+                .push(format!("{} | {}", mirror.title, mirror.url));
+            assert_eq!(
+                serde_json::to_value(&results).unwrap(),
+                serde_json::to_value([expected]).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_promotions_preserve_all_sources() {
+        let mut results = vec![
+            sr("Release", "https://a.example/release", "a"),
+            sr("Release", "https://b.example/release", "b"),
+            sr("Release", "https://c.example/release", "c"),
+        ];
+        for (index, result) in results.iter_mut().enumerate() {
+            result.score = (index + 1) as f64;
+        }
+        distill_transfers(&mut results, &[]);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "https://c.example/release");
+        results[0].merged_sources.sort();
+        assert_eq!(
+            results[0].merged_sources,
+            [
+                "Release | https://a.example/release",
+                "Release | https://b.example/release"
+            ]
+        );
     }
 
     #[test]
@@ -1900,6 +1943,65 @@ mod tests {
             results[0].merged_sources,
             ["PHP の脆弱性対策について | https://jvn.jp/a"],
             "吸収された側（jvn.jp）の出所を記録する"
+        );
+    }
+
+    #[test]
+    fn transfer_representative_keeps_its_metadata() {
+        let original = SearchResult {
+            content: "Original summary".into(),
+            score: 2.0,
+            category: "news".into(),
+            template: Template::Videos,
+            published_date: Some("2026-11-15T00:00:00Z".into()),
+            author: Some("Original author".into()),
+            thumbnail: Some("https://origin.example/thumbnail.jpg".into()),
+            metadata: BTreeMap::from([("length".into(), "60".into())]),
+            source_family: Some("original".into()),
+            relevance_score: Some(0.8),
+            ..sr("Release 1.2", "https://origin.example/release", "origin")
+        };
+        let mirror = sr("release 1.2!", "https://mirror.example/release", "mirror");
+        for original_first in [false, true] {
+            let mut results = vec![mirror.clone(), original.clone()];
+            if original_first {
+                results.reverse();
+            }
+            distill_transfers(&mut results, &[]);
+
+            let mut expected = original.clone();
+            expected.engines.push(mirror.engine.clone());
+            expected.positions.push(1);
+            expected
+                .merged_sources
+                .push(format!("{} | {}", mirror.title, mirror.url));
+            assert_eq!(
+                serde_json::to_value(&results).unwrap(),
+                serde_json::to_value([expected]).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_promotions_preserve_all_sources() {
+        let mut results = vec![
+            sr("Release", "https://a.example/release", "a"),
+            sr("Release", "https://b.example/release", "b"),
+            sr("Release", "https://c.example/release", "c"),
+        ];
+        for (index, result) in results.iter_mut().enumerate() {
+            result.score = (index + 1) as f64;
+        }
+        distill_transfers(&mut results, &[]);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "https://c.example/release");
+        results[0].merged_sources.sort();
+        assert_eq!(
+            results[0].merged_sources,
+            [
+                "Release | https://a.example/release",
+                "Release | https://b.example/release"
+            ]
         );
     }
 
