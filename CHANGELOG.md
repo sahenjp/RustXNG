@@ -3,6 +3,19 @@
 
 このファイルの形式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に従います。バージョニング方針は本文末尾の「セマンティックバージョニング」を参照してください。
 
+## [0.40.1](https://github.com/RustXNG/RustXNG/compare/v0.40.0...v0.40.1) (2026-11-25)
+
+### Bug Fixes
+
+* **Extraction:** Excluded `<pre>`, `<table>`, and `<math>` elements marked as hidden, skipped hidden inline elements inside `<pre>`, and ignored `<article>` / `<main>` containers nested inside hidden or boilerplate sections. ([#154](https://github.com/RustXNG/RustXNG/issues/154))
+* **Search and research:** Reused a no-redirect HTTP client with a 16 MiB body cap for embeddings and scored single local-index hits during semantic re-ranking. Executed `/research` sub-queries concurrently, localized fallback query suffixes for Japanese and Korean, and recorded `llm_used` only when an LLM request succeeded.
+* **Local index and container:** Added Korean Hangul and extended CJK codepoint ranges to local-index bigram and mixed-script search. Shipped `rustxng-index`, `rustxng-wikidump`, and `ca-certificates` in `Dockerfile`.
+* **Documentation:** Updated container image references to `ghcr.io/rustxng/rustxng:latest`, updated the `standard` profile count to 35, and synchronized Japanese and Korean README coverage of `/mcp`, `scrape_page`, `/scrape`, `/crawl`, `/map`, `/extract`, and `--check-engines`.
+
+### Security
+
+* **Privacy and MCP:** Stopped forwarding client `Referer` headers in `/image_proxy`. Routed Streamable HTTP `/mcp` through the shared rate limiter and status metrics, compared Bearer tokens via fixed-size SHA-256 digests, and warned when `mcp.http` is enabled on a non-loopback address without `mcp.auth_token`.
+
 ## [0.40.0](https://github.com/RustXNG/RustXNG/compare/v0.32.0...v0.40.0) (2026-11-25)
 
 ### Features

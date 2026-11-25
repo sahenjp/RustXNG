@@ -1,6 +1,6 @@
 # CURRENT_STATE — RustXNG
 
-基準日 2026-11-25。リリース対象は `rustxng 0.40.0`、監査の起点は `main` の `2f70206` です。
+基準日 2026-11-25。リリース対象は `rustxng 0.40.1`、直近の起点は `main` の `a4456f0` です。
 
 ## 何であるか
 
@@ -10,7 +10,7 @@ RustXNG はセルフホスト型のメタ検索エンジンです。外部プロ
 
 | 項目 | 値 | 確認方法 |
 | --- | --- | --- |
-| パッケージ | `rustxng 0.40.0`、edition 2024、MSRV 1.89 | リリース対象の `Cargo.toml` |
+| パッケージ | `rustxng 0.40.1`、edition 2024、MSRV 1.89 | リリース対象の `Cargo.toml` |
 | バイナリ | `rustxng`、`rustxng-index`、`rustxng-wikidump` | `Cargo.toml`、`src/bin/` |
 | エンジン実装 | `src/engines/` の Rust ファイル 228 件 | `git ls-files 'src/engines/*.rs'` |
 | エンジン設定 | `settings.toml` の 273 エントリ（有効 35、無効 238） | TOML の `engines` 配列、[提供元台帳](../PROVIDERS.md) |
@@ -41,12 +41,12 @@ MCP ツールは `search`、`read_page`、`scrape_page` の 3 件で、stdio と
 
 | 検証 | 結果 |
 | --- | --- |
-| `cargo test --locked --all-targets` と `cargo clippy --locked --all-targets -- -D warnings` | `2f70206` のテストコンパイルエラー 6 件と MCP `scrape_page` 出力スキーマ欠落を修正し、22 スイート 1,422 件成功・5 件 ignored・失敗 0 件、Clippy 警告 0 件 |
+| `cargo test --locked --all-targets` と `cargo clippy --locked --all-targets -- -D warnings` | Issue #154・`/image_proxy`・`/mcp`・韓国語索引などの回帰テストを追加し、22 スイート 1,433 件成功・5 件 ignored・失敗 0 件、Clippy 警告 0 件 |
 | `cargo check --locked --all-targets --no-default-features` | 成功 |
 | `cargo fmt --all --check` | 成功 |
 | `python3 -m unittest discover -s tools -p 'test_*.py'` | 86 件成功（`test_release_tools.py`、`test_openapi.py` 含む） |
 | `cargo deny --locked check`、`cargo audit --json`、`tools/check_audit.py` | `cookie 0.18.3` と `url 2.5.9` への更新後、advisories / bans / licenses / sources すべて ok（脆弱性 0 件、`chrono` の期限付き保守終了勧告 1 件のみ） |
-| リリースのバージョン | `Cargo.toml`、`Cargo.lock`、`docs/openapi.yaml`、`.release-please-manifest.json`、`CHANGELOG.md` が `0.40.0` で一致（`tools/release_tools.py validate/notes --tag v0.40.0` 成功） |
+| リリースのバージョン | `Cargo.toml`、`Cargo.lock`、`docs/openapi.yaml`、`.release-please-manifest.json`、`CHANGELOG.md` が `0.40.1` で一致（`tools/release_tools.py validate/notes --tag v0.40.1` 成功） |
 | Fuzz ハーネス | `resp_reply` で検出した非 ASCII 先頭バイト（`0xd7 0xa0 0x0a`）の文字境界スライス panic を修正後、6 種すべてで再現入力・スモーク実行ともに異常終了 0 件 |
 | `--check-config` | standard 35、full 40、clean 0 |
 | オフラインの導入スモークテスト | ポートを CLI または環境変数で指定する 2 ケースが成功。既定ポートは使用中のため確認できず |

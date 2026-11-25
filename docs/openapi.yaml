@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: RustXNG HTTP API
-  version: "0.40.0"
+  version: "0.40.1"
   description: |
     RustXNG の HTTP API のうち、機械可読な JSON を返す経路だけを記述する。
     成功時の `/search?format=json` は SearXNG 互換。エラー本文は要求フォーマットに従う
