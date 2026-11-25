@@ -34,7 +34,7 @@
 | 1 | 検索エンジン（`src/network.rs`） | `aggregator` のエンジン実行 → `Network::fetch`（`:475`）→ `send`（`:687`） | `validated_resolver`（設定済みエンジンのホストだけ免除）＋ `engine_redirect_policy`。per-engine プロキシのクライアントは別オリジンのリダイレクトを全拒否（`:426`） | 免除: 初期 URL は `is_fetchable` を通さない。`base_url` / `search_url` は事業者設定で、私設エンドポイントを許すため。信頼できない URL はこの入口に来ない |
 | 2 | ページ読み取り（`src/fetch/direct.rs` の `PageReader`） | MCP `read_page` / `scrape_page`（`src/mcp/mod.rs`）、`/search?include_raw_content=1`、`/map`、`/extract`、`/scrape`（GET/POST）、`/crawl`、`/research` → `read`（`:467`）・`raw`（`:522`） | `is_fetchable`（`:489`）→ `PublicResolver` 付きクライアント → 各リダイレクトを `is_fetchable`。プロキシ設定時は fail-closed（`:482`）。本文バイト上限。MCP はそのセッションの検索が返した URL だけを許可する。`/scrape`・`/crawl` はこの経路だけで取得し、`/crawl` のフロンティアは種 URL のオリジン内に閉じる | なし |
 | 3 | favicon（`src/web/favicons.rs`） | `GET /favicon_proxy`（`:91`） | オリジンだけを抽出（`:54`）→ HMAC 署名の検証（`:123`）→ `is_public_url`（`:126`）→ `Network::fetch_image` が再度 `is_fetchable`（`src/network.rs:522`）とメディア用クライアント（`PublicResolver`、リダイレクト検査）。プロキシ時は fail-closed | なし。パスとクエリは署名対象の外なので、そもそも取得しない |
-| 4 | 画像プロキシ（`src/web/image_proxy.rs`） | `GET /image_proxy`（`:88`） | URL 全体の HMAC を定数時間で比較（`:114`）→ `is_public_url`（`:117`）→ `fetch_image` が再度 `is_fetchable` とメディア用クライアントを使う | なし。`Referer` をそのまま上流へ渡す（SSRF ではないが、プライバシー上の注意点） |
+| 4 | 画像プロキシ（`src/web/image_proxy.rs`） | `GET /image_proxy`（`:88`） | URL 全体の HMAC を定数時間で比較（`:114`）→ `is_public_url`（`:117`）→ `fetch_image` が再度 `is_fetchable` とメディア用クライアントを使う | なし。クライアントの `Referer` は上流へ転送しない |
 | 5 | ページレンダラーのリソース（`src/fetch/render.rs`） | レンダラーからの `{"type":"fetch"}` → `resource`（`:212`） | リソース URL を `is_fetchable`（`:220`）、GET / HEAD のみ。クライアントは `PageReader` と同一（`PublicResolver` ＋ リダイレクト検査）。リダイレクトされた応答は本文を捨てる（`:233`）。バイト上限 | なし（公開先へのリダイレクトは接続してから捨てる。私設へは到達しない） |
 | 6 | クローラー（`src/bin/rustxng-index.rs`＋`src/crawl.rs`） | `rustxng-index` のシード・sitemap・robots.txt → `request`（`src/bin/rustxng-index.rs:665`） | `public_blocking_client` は `redirect(Policy::none())` ＋ `PublicResolver`（`src/fetch/direct.rs:303`）。リダイレクトは 1 ホップずつ `is_fetchable` ＋ 同一サイト ＋ スコープで検査する。sitemap の URL も使う前に同じ検査を通す（`sitemap_urls`、`src/bin/rustxng-index.rs:722`） | なし |
 | 7 | 外部ページバックエンド（`PageSource` 実装、`src/fetch/`） | `[fetch]` で provider を選んだときの `PageReader` | 呼び出し前に `PageReader` が `is_fetchable`。エンドポイントは `api_client`（リダイレクトを追わない）。`is_supported_url`（`src/fetch/deepseek.rs:82`）が資格情報付き・長すぎる URL を拒否する | 免除: 実際の取得は事業者側で行われ、このプロセスの私設網には到達しない。事業者側の解決結果は制御できない。既定は無効でキーが必須 |
@@ -48,8 +48,8 @@
 | 天気 answerer（`src/answerers/weather.rs:142`） | キーワード応答 | `Network::fetch` | 検証付き。エンドポイントは定数 |
 | オートコンプリート（`src/autocomplete.rs:56`） | `/autocompleter` | `Network::fetch` | 検証付き。バックエンドは設定または定数 |
 | 出口ノード確認プラグイン（`src/plugins/tor_check.rs:71`） | キーワード応答 | `Network::fetch` | 検証付き。エンドポイントは定数 |
-| 調査用 LLM（`src/deep_research.rs:60`） | `/research` | 事業者設定の `base_url`。`.no_proxy()` 無し、リダイレクトは既定方針 | 免除（設定済みエンドポイント）。利用者入力は URL にならない |
-| 埋め込み（`src/aggregator.rs:1424`） | 意味検索のランキング | 事業者設定の `embedding_url`。同上 | 免除（設定済みエンドポイント） |
+| 調査用 LLM（`src/deep_research.rs:60`） | `/research` | 事業者設定の `base_url`。リダイレクト無効（`Policy::none()`）、応答上限 4 MiB | 免除（設定済みエンドポイント）。利用者入力は URL にならない |
+| 埋め込み（`src/aggregator.rs`） | 意味検索のランキング | 事業者設定の `embedding_url`。リダイレクト無効（`Policy::none()`）、応答上限 16 MiB | 免除（設定済みエンドポイント） |
 | 文献データベースの補助 HTTP（`src/engines/pubmed.rs:86`） | オフラインエンジン | 独自クライアント。エンドポイントは定数、リダイレクトは既定方針 | 免除（定数）。公開ホストのみ |
 | キー・バリューキャッシュ（`src/cache.rs:608`）／同エンジン（`src/engines/valkey_server.rs:71`） | キャッシュ読み書き・オフラインエンジン | 事業者設定の `host:port` へ生 TCP。HTTP ではない | 免除（事業者設定）。SSRF の判定対象外 |
 | サイト地図（`src/extract.rs:85`） | `/map` | 取得先 robots.txt が名指しした sitemap も `PageReader` 経由（経路 2 と同じ検証） | 検証付き。オリジン外の sitemap も取得しうるが、公開ホストに限られる |

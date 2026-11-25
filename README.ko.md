@@ -55,10 +55,13 @@ curl --fail --get 'http://127.0.0.1:29483/search' \
 rustxng mcp
 ```
 
-MCP는 읽기 전용 도구 두 개를 제공합니다.
+설정에서 `mcp.http = true`를 켜면 같은 도구를 HTTP `/mcp`에서도 제공할 수 있습니다. 핸드셰이크 예시는 [docs/CONTENT-API.md](docs/CONTENT-API.md)를 참고하세요. 외부에 공개할 때는 `mcp.auth_token`을 설정해 `Authorization: Bearer <token>`을 필수로 요구하거나 인증 프록시 뒤에 두세요. `mcp.allowed_hosts`로 허용할 `Host` 값을 제한할 수 있습니다.
+
+MCP는 읽기 전용 도구 세 개를 제공합니다.
 
 - `search`: 정렬된 검색 결과를 반환합니다. 기본 5개, 최대 10개이며 발췌문은 결과당 500자로 제한됩니다.
 - `read_page`: 같은 세션에서 `search`가 반환한 URL의 본문을 읽습니다. `query`를 지정하면 추출된 페이지 전체에서 관련 구절 최대 3개를 선택합니다.
+- `scrape_page`: `search`가 반환한 URL에서 구조를 보존한 Markdown, 메타데이터, 링크, 레코드 및 핑거프린트를 가져옵니다(HTTP `/scrape`와 동일한 수집 경로).
 
 `read_page`는 기본 4,000자를 반환하고 `max_chars`로 최대 20,000자를 지정할 수 있습니다. `offset`과 `next_offset`으로 이어서 읽을 수 있으며, `truncated`와 `source_truncated`로 생략 여부를 확인할 수 있습니다. 문자 및 바이트 제한 외에 `tokenizer`(`cl100k_base` 또는 `o200k_base`)와 `max_payload_tokens`를 함께 지정하면 직렬화된 MCP `structuredContent`에 토큰 제한을 적용할 수 있습니다. JSON-RPC 외피와 클라이언트 또는 모델의 프롬프트 구성은 계산에 포함되지 않습니다. [출력 계약](docs/AGENT-OUTPUT.md)을 참조하세요.
 
@@ -66,7 +69,16 @@ MCP는 읽기 전용 도구 두 개를 제공합니다.
 
 MCP `read_page` 또는 HTTP `include_raw_content`에서 `accept_language`를 지정하면 가져올 페이지의 언어 우선순위를 요청할 수 있습니다. 예를 들어 `ko-KR,ko;q=0.9,en;q=0.8`을 지정하면 한국어를 우선 요청합니다. 생략하면 언어 헤더를 보내지 않으며, 본문 캐시는 언어 설정별로 구분됩니다. [검증, 제공자 및 이어서 읽기](docs/COMPATIBILITY.md#ページ本文の言語)를 참고하세요.
 
-HTTP API는 `include_raw_content=1`로 본문을 가져올 수 있습니다. PDF 텍스트 추출에는 Poppler(`pdftotext`)가 필요하며 스캔 PDF에는 별도 OCR이 필요합니다. JavaScript로 생성되는 본문을 읽으려면 선택 사항인 [Firefox 렌더러](tools/page-renderer/README.md)를 설정하세요.
+HTTP API는 `include_raw_content=1`로 본문을 가져올 수 있을 뿐 아니라 `/scrape`(단일 페이지 및 POST 배치 Markdown·메타데이터·링크·레코드 추출), `/crawl`(robots.txt와 지연 규칙을 지키는 동일 출처 너비 우선 크롤), `/map`(사이트맵 및 시드 링크 URL 목록), `/extract`(JSON-LD·정의 목록·표 레코드 추출) 엔드포인트도 제공합니다. 매개변수와 응답 형식은 [docs/CONTENT-API.md](docs/CONTENT-API.md)를 참고하세요. PDF 텍스트 추출에는 Poppler(`pdftotext`)가 필요하며 스캔 PDF에는 별도 OCR이 필요합니다. JavaScript로 생성되는 본문을 읽으려면 선택 사항인 [Firefox 렌더러](tools/page-renderer/README.md)를 설정하세요.
+
+한 줄씩 바로 실행해 볼 수 있습니다.
+
+```bash
+curl --fail --get 'http://127.0.0.1:29483/scrape'  --data-urlencode 'url=https://example.com'
+curl --fail --get 'http://127.0.0.1:29483/crawl'   --data-urlencode 'url=https://example.com' --data 'depth=1&limit=5'
+curl --fail --get 'http://127.0.0.1:29483/map'     --data-urlencode 'url=https://example.com'
+curl --fail --get 'http://127.0.0.1:29483/extract' --data-urlencode 'url=https://example.com'
+```
 
 `include_raw_content=1`을 사용하면 각 결과의 `raw_content_status`로 본문 조회 상태를 확인할 수 있습니다. 값은 `ok`, `not_requested`, `too_large`, `fetch_failed`, `robots_blocked`, `extract_failed`, `render_failed`, `unknown` 가운데 하나이며, 오류에 관한 짧은 설명이 제공되는 경우 `raw_content_error`도 포함됩니다. 본문 상한은 `raw_content_max_bytes`로 변경할 수 있고(기본 4MiB, 상한 32MiB), 렌더러가 실패하면 기본적으로 정적 HTML 본문을 유지합니다(`page_renderer_fallback = "static"`).
 
@@ -78,7 +90,7 @@ Standard에 포함된 검색원은 문서화된 API·RSS·JSON 엔드포인트�
 
 | 프로필 | 명령 | 검색 원천 |
 | --- | --- | --- |
-| Standard | `rustxng` | 엔드포인트·사용 조건을 기록한 키 없는 항목 34개와 로컬 색인 |
+| Standard | `rustxng` | 엔드포인트·사용 조건을 기록한 키 없는 항목 35개와 로컬 색인 |
 | Clean | `rustxng --profile clean` | 미리 만든 크롤 및 Wikipedia 덤프 색인만 검색. 외부 검색 제공자에 요청하지 않음 |
 | Full | `rustxng --profile full` | 자동 접근 제한 또는 허가가 확인되지 않은 HTML 검색 제공자도 포함. 유료 Exa Search도 추가(`EXA_API_KEY`가 없으면 시작 시 건너뜀) |
 
@@ -94,7 +106,7 @@ Docker로 실행할 수도 있습니다.
 
 ```bash
 docker run --rm -p 127.0.0.1:29483:29483 \
-  -e SEARXNG_PORT=29483 ghcr.io/sahenjp/rustxng:latest \
+  -e SEARXNG_PORT=29483 ghcr.io/rustxng/rustxng:latest \
   --bind 0.0.0.0 --port 29483
 ```
 
@@ -116,6 +128,10 @@ rustxng --config my-settings.toml
 `rustxng --check-config`는 프로필과 설정을 읽고 엔진을 구성한 뒤 `{"profile", "ready", "engines", "local_index", "reasons", "warnings"}`를 출력하며(`warnings`는 `search.max_page = 0`처럼 유효하지만 의도와 다를 수 있는 설정을 알려 줍니다), 포트를 열지 않고 종료합니다. `rustxng --check-update`로 업데이트를 확인하고, 지원되는 바이너리 설치에서는 `rustxng --update`를 사용할 수 있습니다. 컨테이너나 패키지 관리자로 설치했다면 원래의 업데이트 방법을 사용하세요.
 
 `/healthz`는 프로세스 상태만 확인합니다. `/readyz`는 검색 소스가 구성되어 있는지(`engines`, `local_index`)를 보고하며, 페이지는 제공되지만 검색은 불가능한 구성에서는 503을 반환합니다. 두 엔드포인트 모두 외부 프로바이더에 질의하지 않습니다. 실제 검색 가능 여부는 JSON 검색으로 검증하세요. 실행 통계는 `/stats`와 `/metrics`에서 볼 수 있습니다. 프로세스는 `SIGTERM`과 Ctrl-C에서 안전하게 종료되어 처리 중인 요청을 마치고 멈춥니다.
+
+## 검색 제공자 확인
+
+`rustxng --check-engines`는 활성화된 모든 검색 제공자를 한 번씩 점검하여 상태(`ok`, `empty`, `blocked`, `broken`, `timeout`, `needs_config`), 결과 수, 응답 시간을 한 줄씩 출력합니다. 기계 가독 JSON은 `--json`, 점검 검색어 변경은 `--query`, 요청 제한 시간은 `--timeout`으로 지정합니다. HTTP 소켓을 열지 않으며 응답 캐시에도 쓰지 않습니다. 일시 중단된 제공자는 JSON 응답의 `suspended_engines`와 결과 페이지에 사유 및 남은 시간이 함께 표시됩니다.
 
 ## 검색 품질과 제한
 

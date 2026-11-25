@@ -88,7 +88,7 @@ Standard's shipped entries are documented APIs, RSS or JSON endpoints — no hum
 
 | Profile | Command | Sources |
 | --- | --- | --- |
-| Standard | `rustxng` | 34 keyless entries with recorded endpoint/use conditions, plus local indexes |
+| Standard | `rustxng` | 35 keyless entries with recorded endpoint/use conditions, plus local indexes |
 | Clean | `rustxng --profile clean` | Search only prebuilt local crawl and Wikipedia-dump indexes; no external search-provider requests |
 | Full | `rustxng --profile full` | Additional HTML providers, including sources with restrictive or unverified automation terms, plus billed Exa Search (skipped at startup when `EXA_API_KEY` is absent) |
 
@@ -104,7 +104,7 @@ A Docker image is available:
 
 ```bash
 docker run --rm -p 127.0.0.1:29483:29483 \
-  -e SEARXNG_PORT=29483 ghcr.io/sahenjp/rustxng:latest \
+  -e SEARXNG_PORT=29483 ghcr.io/rustxng/rustxng:latest \
   --bind 0.0.0.0 --port 29483
 ```
 
