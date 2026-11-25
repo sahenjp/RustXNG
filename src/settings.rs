@@ -1519,6 +1519,12 @@ impl Settings {
                 "server.bind_address is not loopback while server.limiter is disabled".to_string(),
             );
         }
+        if !loopback && self.mcp.http && self.mcp.auth_token.trim().is_empty() {
+            warnings.push(
+                "server.bind_address is not loopback while mcp.http = true without mcp.auth_token"
+                    .to_string(),
+            );
+        }
         if !self.general.enable_metrics {
             warnings.push("general.enable_metrics = false: /metrics answers 404".to_string());
         }
@@ -2556,6 +2562,36 @@ engines:
                 .iter()
                 .any(|warning| warning.contains("api_key")),
             "research without a key is called out"
+        );
+    }
+
+    #[test]
+    fn public_http_mcp_without_a_token_is_warned_about() {
+        const WARNING: &str =
+            "server.bind_address is not loopback while mcp.http = true without mcp.auth_token";
+        let mut settings = Settings::defaults();
+        settings.server.bind_address = "0.0.0.0".into();
+        settings.mcp.http = true;
+        settings.mcp.auth_token.clear();
+        assert!(
+            settings.warnings().iter().any(|warning| warning == WARNING),
+            "{:?}",
+            settings.warnings()
+        );
+
+        settings.mcp.auth_token = "s3cret".into();
+        assert!(
+            !settings.warnings().iter().any(|warning| warning == WARNING),
+            "{:?}",
+            settings.warnings()
+        );
+
+        settings.mcp.auth_token.clear();
+        settings.server.bind_address = "127.0.0.1".into();
+        assert!(
+            !settings.warnings().iter().any(|warning| warning == WARNING),
+            "{:?}",
+            settings.warnings()
         );
     }
 

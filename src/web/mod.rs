@@ -78,11 +78,7 @@ const MAX_REQUEST_BODY: usize = 64 * 1024;
 /// The router of the instance.
 pub fn router(state: AppState) -> Router {
     let mcp = if state.searcher.settings.mcp.http {
-        Some(mcp_http::router(
-            state.searcher.clone(),
-            state.searcher.settings.mcp.allowed_hosts.clone(),
-            state.searcher.settings.mcp.auth_token.clone(),
-        ))
+        Some(mcp_http::router(state.clone()))
     } else {
         None
     };
