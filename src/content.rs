@@ -47,6 +47,14 @@ fn largest_container(html: &Html) -> Option<String> {
 pub(crate) fn main_container(html: &Html) -> Option<ElementRef<'_>> {
     let selector = scraper::Selector::parse(CONTAINERS).ok()?;
     html.select(&selector)
+        .filter(|element| {
+            !is_page_chrome(element)
+                && !is_boilerplate(element)
+                && !element
+                    .ancestors()
+                    .filter_map(ElementRef::wrap)
+                    .any(|ancestor| is_page_chrome(&ancestor) || is_boilerplate(&ancestor))
+        })
         .filter(|element| !readable_text(*element).is_empty())
         .max_by_key(|element| readable_text(*element).chars().count())
 }
@@ -142,7 +150,11 @@ fn collect_text(element: ElementRef<'_>, out: &mut Vec<Segment>) {
             continue;
         };
         let name = element.value().name();
-        if NON_CONTENT.contains(&name) {
+        if NON_CONTENT.contains(&name)
+            || repeats_a_formula(&element)
+            || is_page_chrome(&element)
+            || is_boilerplate(&element)
+        {
             continue;
         }
         match name {
@@ -150,9 +162,6 @@ fn collect_text(element: ElementRef<'_>, out: &mut Vec<Segment>) {
             "pre" => out.push(Segment::Pre(preformatted_text(element))),
             "table" => out.push(Segment::Pre(render_table(element))),
             "math" => out.push(Segment::Flow(math_text(element))),
-            _ if repeats_a_formula(&element)
-                || is_page_chrome(&element)
-                || is_boilerplate(&element) => {}
             _ if BLOCKS.contains(&name) => {
                 out.push(Segment::Break);
                 stack.push(Step::Break);
@@ -275,11 +284,21 @@ fn preformatted_text(pre: ElementRef<'_>) -> String {
             out.push_str(text);
             continue;
         }
-        match node.value().as_element().map(|element| element.name()) {
-            Some(name) if NON_CONTENT.contains(&name) => {}
-            Some("br") => out.push('\n'),
-            _ => stack.extend(node.children().rev()),
+        if let Some(element) = ElementRef::wrap(node) {
+            let name = element.value().name();
+            if NON_CONTENT.contains(&name)
+                || repeats_a_formula(&element)
+                || is_page_chrome(&element)
+                || is_boilerplate(&element)
+            {
+                continue;
+            }
+            if name == "br" {
+                out.push('\n');
+                continue;
+            }
         }
+        stack.extend(node.children().rev());
     }
     out
 }
@@ -1537,6 +1556,46 @@ mod tests {
         );
         let text = main_text(&html);
         assert_eq!(text, "The main paragraph.");
+    }
+
+    #[test]
+    fn hidden_pre_blocks_are_not_readable_text_or_markdown() {
+        let html = Html::parse_document(
+            "<html><body><main><p>Install:</p><pre hidden>pip install legacy-client</pre>\
+             <pre>pip install current-client</pre></main></body></html>",
+        );
+        let text = main_text_limited(&html, MAX_CHARS);
+        assert!(text.contains("pip install current-client"), "{text}");
+        assert!(!text.contains("legacy-client"), "{text}");
+        let markdown = main_markdown(&html, None, usize::MAX);
+        assert!(
+            markdown.contains("pip install current-client"),
+            "{markdown}"
+        );
+        assert!(!markdown.contains("legacy-client"), "{markdown}");
+    }
+
+    #[test]
+    fn containers_inside_hidden_sections_are_not_main_content() {
+        let html = Html::parse_document(
+            "<html><body><main>Current policy.</main><section hidden>\
+             <article>Outdated policy: return the item within ninety days.</article>\
+             </section></body></html>",
+        );
+        assert_eq!(main_text_limited(&html, MAX_CHARS), "Current policy.");
+        assert_eq!(main_markdown(&html, None, usize::MAX), "Current policy.");
+    }
+
+    #[test]
+    fn hidden_inline_elements_inside_pre_are_not_readable_text_or_markdown() {
+        let html = Html::parse_document(
+            "<html><body><main><pre>visible <span hidden>hidden-inline</span></pre></main></body></html>",
+        );
+        let text = main_text_limited(&html, MAX_CHARS);
+        assert_eq!(text, "visible");
+        let markdown = main_markdown(&html, None, usize::MAX);
+        assert!(markdown.contains("visible"), "{markdown}");
+        assert!(!markdown.contains("hidden-inline"), "{markdown}");
     }
 
     #[test]
