@@ -11,11 +11,11 @@ RUN cargo build --release --locked
 # Runtime stage
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install --no-install-recommends -y poppler-utils poppler-data \
+    && apt-get install --no-install-recommends -y ca-certificates poppler-utils poppler-data \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home searxng
 WORKDIR /app
-COPY --chmod=755 --from=build /app/target/release/rustxng /usr/local/bin/rustxng
+COPY --chmod=755 --from=build /app/target/release/rustxng /app/target/release/rustxng-index /app/target/release/rustxng-wikidump /usr/local/bin/
 # The defaults and the profiles (--profile) are built into the binary. This
 # file only holds overrides; mount your own over it.
 RUN printf '%s\n' '# Overrides laid over the built-in defaults and the chosen --profile.' \

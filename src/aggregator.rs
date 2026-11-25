@@ -205,6 +205,7 @@ pub struct Searcher {
     pub settings: Arc<Settings>,
     pub registry: Arc<EngineRegistry>,
     pub network: Arc<Network>,
+    embed_client: reqwest::Client,
     /// Checked, bounded page fetcher shared by optional raw-content requests.
     pub page_reader: crate::fetch::PageReader,
     pub cache: Arc<Cache>,
@@ -431,7 +432,13 @@ impl Searcher {
                     settings.search.page_renderer_fallback,
                 )
                 .with_cache_ttl(Duration::from_secs(settings.cache.ttl.max(1)));
+        let embed_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|error| error.to_string())?;
         Ok(Self {
+            embed_client,
             page_reader,
             local_index: open_local_index(&settings),
             wiki_index: open_wiki_index(&settings),
@@ -1564,7 +1571,7 @@ impl Searcher {
     async fn blend_index_hits(&self, query: &Query, hits: &mut [crate::localindex::Hit]) {
         let settings = &self.settings.search;
         let topk = hits.len().min(settings.embedding_topk);
-        if settings.embedding_url.is_empty() || topk < 2 {
+        if settings.embedding_url.is_empty() || topk == 0 {
             return;
         }
         let mut texts = Vec::with_capacity(topk + 1);
@@ -1607,22 +1614,26 @@ impl Searcher {
             "model": self.settings.search.embedding_model,
             "input": texts,
         });
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|error| error.to_string())?;
-        let response = client
+        let mut response = self
+            .embed_client
             .post(&url)
             .json(&body)
             .send()
             .await
             .map_err(|error| error.to_string())?;
         let status = response.status();
-        let payload: serde_json::Value =
-            response.json().await.map_err(|error| error.to_string())?;
         if !status.is_success() {
             return Err(format!("embeddings http {}", status.as_u16()));
         }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+            if chunk.len() > 16 * 1024 * 1024 - bytes.len() {
+                return Err("embeddings response too large".to_string());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let payload: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
         let mut data = payload
             .get("data")
             .and_then(|value| value.as_array())
@@ -1983,6 +1994,11 @@ mod orchestration_tests {
         }
         let network = Network::from_settings(&settings).unwrap();
         Searcher {
+            embed_client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(15))
+                .build()
+                .unwrap(),
             page_reader: crate::fetch::PageReader::new(&settings.outgoing, &[]).unwrap(),
             local_index: None,
             wiki_index: None,
@@ -2258,6 +2274,27 @@ mod orchestration_tests {
         assert_eq!(merged, ranked);
         assert_eq!(response.results[0].score, 1.0);
         assert_eq!(response.results[1].score, 0.5);
+    }
+
+    #[tokio::test]
+    async fn a_single_local_index_hit_carries_the_embedding_cosine() {
+        let (address, calls, server) = marker_embeddings("needle").await;
+        let (_directory, mut searcher) = with_local_index(vec![]);
+        Arc::make_mut(&mut searcher.settings).search.embedding_url = format!("http://{address}");
+        let mut hits = searcher
+            .local_index
+            .as_ref()
+            .unwrap()
+            .search("needle", 5)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        searcher
+            .blend_index_hits(&query("needle", &searcher.registry), &mut hits)
+            .await;
+        server.abort();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(hits[0].semantic, Some(1.0));
+        assert!(semantic_weights(&hits)[0] > 1.0);
     }
 
     #[tokio::test]

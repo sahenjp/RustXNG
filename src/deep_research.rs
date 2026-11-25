@@ -58,6 +58,7 @@ impl LLMClient {
         timeout: Duration,
     ) -> Result<Self, String> {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .build()
             .map_err(|error| format!("llm client: {error}"))?;
@@ -79,7 +80,7 @@ impl LLMClient {
             ],
             "temperature": 0.2
         });
-        let response = self
+        let mut response = self
             .client
             .post(format!("{}/chat/completions", self.base_url))
             .bearer_auth(&self.api_key)
@@ -88,10 +89,19 @@ impl LLMClient {
             .await
             .map_err(|error| format!("llm request: {error}"))?;
         let status = response.status();
-        let payload: serde_json::Value = response
-            .json()
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|error| format!("llm response: {error}"))?;
+            .map_err(|error| format!("llm response: {error}"))?
+        {
+            if chunk.len() > 4 * 1024 * 1024 - bytes.len() {
+                return Err("llm response too large".to_string());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let payload: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|error| format!("llm response: {error}"))?;
         if !status.is_success() {
             let message = payload
                 .get("error")
@@ -172,7 +182,20 @@ fn parse_string_array(text: &str, max: usize) -> Vec<String> {
 fn fallback_queries(question: &str, max: usize) -> Vec<String> {
     let base = question.trim().to_string();
     let mut queries = vec![base.clone()];
-    for suffix in ["overview", "best practices", "examples"] {
+    let suffixes = if question
+        .chars()
+        .any(|ch| matches!(ch, '\u{AC00}'..='\u{D7A3}' | '\u{3130}'..='\u{318F}'))
+    {
+        ["개요", "모범 사례", "예시"]
+    } else if question
+        .chars()
+        .any(|ch| matches!(ch, '\u{3040}'..='\u{30FF}' | '\u{4E00}'..='\u{9FFF}'))
+    {
+        ["概要", "ベストプラクティス", "例"]
+    } else {
+        ["overview", "best practices", "examples"]
+    };
+    for suffix in suffixes {
         if queries.len() >= max {
             break;
         }
@@ -207,9 +230,13 @@ impl Searcher {
         };
 
         // 1. plan sub-queries
+        let mut planned_with_llm = false;
         let queries = match &llm {
             Some(client) => match plan_queries(client, question, max_queries).await {
-                Ok(queries) if !queries.is_empty() => queries,
+                Ok(queries) if !queries.is_empty() => {
+                    planned_with_llm = true;
+                    queries
+                }
                 _ => fallback_queries(question, max_queries),
             },
             None => fallback_queries(question, max_queries),
@@ -217,14 +244,17 @@ impl Searcher {
 
         // 2. search each sub-query, keep the top results with their content
         let mut sources: Vec<ResearchSource> = Vec::new();
-        for query in &queries {
+        let searches = queries.iter().map(|query| {
             let parsed = Query::parse(query, &self.registry, &[]);
             let request = SearchRequest {
                 max_results: Some(5),
                 include_raw_content: true,
                 ..SearchRequest::new(parsed)
             };
-            let response = self.search(request).await;
+            self.search(request)
+        });
+        let responses = futures::future::join_all(searches).await;
+        for (query, response) in queries.iter().zip(responses) {
             for result in response.results {
                 sources.push(ResearchSource {
                     url: result.url.clone(),
@@ -246,12 +276,13 @@ impl Searcher {
             None => None,
         };
 
+        let llm_used = planned_with_llm || report.is_some();
         ResearchReport {
             question: question.to_string(),
             queries,
             sources,
             report,
-            llm_used: llm.is_some(),
+            llm_used,
             elapsed_ms: started.elapsed().as_millis() as u64,
         }
     }
@@ -356,7 +387,51 @@ mod tests {
                 "{reply}"
             );
             assert_eq!(report.report.as_deref(), Some(reply));
+            assert!(report.llm_used);
         }
+    }
+
+    #[tokio::test]
+    async fn failed_llm_calls_do_not_count_as_used() {
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({"error": {"message": "failed"}})),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut settings = crate::settings::Settings::defaults();
+        settings.engines.clear();
+        settings.search.local_index_path.clear();
+        settings.search.wikipedia_index_path.clear();
+        settings.research.enabled = true;
+        settings.research.base_url = base_url;
+        settings.research.api_key = "test-key".into();
+        let report = Searcher::new(settings)
+            .unwrap()
+            .research("Rust", 2, 5)
+            .await;
+        server.abort();
+        assert!(!report.llm_used);
+        assert!(report.report.is_none());
+    }
+
+    #[test]
+    fn fallback_queries_use_the_question_script() {
+        assert_eq!(
+            fallback_queries("검색", 4),
+            ["검색", "검색 개요", "검색 모범 사례", "검색 예시"]
+        );
+        assert_eq!(
+            fallback_queries("検索", 4),
+            ["検索", "検索 概要", "検索 ベストプラクティス", "検索 例"]
+        );
+        assert_eq!(fallback_queries("かな", 2), ["かな", "かな 概要"]);
     }
 
     #[test]

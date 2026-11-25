@@ -522,9 +522,15 @@ impl LocalIndex {
             // Older indexes retain words such as `Rustの所有権` as one token.
             let mixed = mixed_script::MixedScriptQuery::new(word, self.fields.title);
             let mut variants = vec![plain];
+            let extra_cjk = "[\u{1100}-\u{11ff}\u{3130}-\u{318f}\u{ac00}-\u{d7a3}\u{f900}-\u{faff}\u{20000}-\u{2a6df}]";
+            let literal = regex::escape(word);
+            let pattern = format!("({extra_cjk}+{literal}({extra_cjk}.*)?|{literal}{extra_cjk}.*)");
             for (field, boost) in &fields[..2] {
                 let query = mixed.for_field(*field);
                 variants.push(Box::new(BoostQuery::new(Box::new(query), *boost)));
+                if let Ok(query) = RegexQuery::from_pattern(&pattern, *field) {
+                    variants.push(Box::new(BoostQuery::new(Box::new(query), *boost)));
+                }
             }
             return Box::new(BooleanQuery::union(variants));
         }
@@ -619,7 +625,7 @@ fn content_words(query: &str) -> Vec<String> {
 }
 
 fn is_cjk(ch: char) -> bool {
-    matches!(ch as u32, 0x3040..=0x30ff | 0x3400..=0x4dbf | 0x4e00..=0x9fff)
+    matches!(ch as u32, 0x1100..=0x11ff | 0x3040..=0x30ff | 0x3130..=0x318f | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xac00..=0xd7a3 | 0xf900..=0xfaff | 0x20000..=0x2a6df)
 }
 
 fn term_in_fields(term: &str, fields: &[(Field, f32)]) -> Box<dyn Query> {
@@ -670,6 +676,27 @@ mod tests {
         let index = LocalIndex::open_for_write(&missing).unwrap();
         index.commit().unwrap();
         assert!(missing.exists());
+    }
+
+    #[test]
+    fn korean_particles_are_searchable_by_bigrams() {
+        let (_dir, index) = temp_index();
+        index
+            .add(&Page {
+                url: "https://example.com/korean",
+                title: "러스트",
+                body: "러스트 기반의 메타 검색엔진은 빠릅니다 Rust검색엔진",
+                lang: "ko",
+                snippet: "",
+            })
+            .unwrap();
+        index.commit().unwrap();
+        for query in ["검색엔진", "메타 검색", "Rust검색엔진", "Rust 검색엔진"] {
+            assert_eq!(
+                index.search(query, 5).unwrap()[0].url,
+                "https://example.com/korean"
+            );
+        }
     }
 
     #[test]
