@@ -1244,6 +1244,14 @@ impl Settings {
                 "search.timeout_limit must be a finite positive duration".into(),
             ));
         }
+        if !self.search.early_stop_grace.is_finite()
+            || self.search.early_stop_grace < 0.0
+            || std::time::Duration::try_from_secs_f64(self.search.early_stop_grace).is_err()
+        {
+            return Err(SettingsError::Validation(
+                "search.early_stop_grace must be a finite non-negative duration".into(),
+            ));
+        }
         if self.outgoing.request_timeout <= 0.0 || self.outgoing.max_request_timeout <= 0.0 {
             return Err(SettingsError::Validation(
                 "outgoing timeouts must be positive".into(),
@@ -2772,6 +2780,24 @@ engines:
             assert!(
                 settings.validate().is_err(),
                 "search.timeout_limit = {value} ({name}) must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn early_stop_grace_must_be_finite_nonnegative_and_representable() {
+        let mut valid = Settings::defaults();
+        valid.search.early_stop_grace = 0.0;
+        valid.validate().expect("zero is a valid grace period");
+
+        for value in ["-1.0", "inf", "-inf", "nan", "1e300"] {
+            let settings = merged_toml(&format!("[search]\nearly_stop_grace = {value}\n"));
+            let error = settings
+                .validate()
+                .expect_err("invalid early_stop_grace must be rejected");
+            assert_eq!(
+                error.to_string(),
+                "invalid settings: search.early_stop_grace must be a finite non-negative duration"
             );
         }
     }

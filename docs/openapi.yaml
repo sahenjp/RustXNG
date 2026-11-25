@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: RustXNG HTTP API
-  version: 0.31.2
+  version: "0.40.0"
   description: |
     RustXNG の HTTP API のうち、機械可読な JSON を返す経路だけを記述する。
     成功時の `/search?format=json` は SearXNG 互換。エラー本文は要求フォーマットに従う
@@ -70,6 +70,34 @@ components:
         engine: { type: string }
         reason: { type: string }
         seconds_remaining: { type: integer, minimum: 0, description: 切り上げた残り秒数 }
+    EngineStats:
+      type: object
+      required: [requests, results, errors, timeouts, http_errors, total_time]
+      properties:
+        requests: { type: integer, minimum: 0 }
+        results: { type: integer, minimum: 0 }
+        errors: { type: integer, minimum: 0 }
+        timeouts: { type: integer, minimum: 0 }
+        http_errors: { type: integer, minimum: 0 }
+        total_time: { type: number, minimum: 0, description: 応答時間の合計秒数 }
+    EngineSnapshot:
+      type: object
+      required: [engine, stats, consecutive_failures, suspended, suspended_for, resting, resting_for, circuit, circuit_open_for, circuit_failure_ratio, circuit_samples]
+      properties:
+        engine: { type: string }
+        stats: { $ref: '#/components/schemas/EngineStats' }
+        consecutive_failures: { type: integer, minimum: 0 }
+        suspended: { type: boolean }
+        suspended_for: { type: number, minimum: 0, description: 休止の残り秒数 }
+        suspension_reason: { type: [string, "null"] }
+        resting: { type: boolean, description: 空結果の連続で一時的に外れている }
+        resting_for: { type: number, minimum: 0, description: 空結果による休みの残り秒数 }
+        circuit:
+          type: string
+          enum: [closed, open, half_open]
+        circuit_open_for: { type: number, minimum: 0, description: half-open 試行までの秒数 }
+        circuit_failure_ratio: { type: number, minimum: 0, maximum: 1 }
+        circuit_samples: { type: integer, minimum: 0 }
     Readiness:
       type: object
       required: [ready, engines, local_index, reasons]
@@ -568,3 +596,15 @@ paths:
       summary: 実行統計（HTML）
       responses:
         '200': { description: 統計ページ }
+  /stats/errors:
+    get:
+      summary: エンジン状態とエラー統計（JSON）
+      description: "`/stats` に表示するものと同じエンジン状態を機械可読な配列で返す。休止、空結果による待機、サーキットブレーカーの状態を監視や運用スクリプトから読める。"
+      responses:
+        '200':
+          description: 全設定エンジンの状態
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/EngineSnapshot' }

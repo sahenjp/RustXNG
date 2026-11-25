@@ -1,49 +1,62 @@
 # CURRENT_STATE — RustXNG
 
-基準日: 2026-11-16 / 基準コミット: f7639ce（v0.31.2、main, origin/main と一致）
+基準日 2026-11-25。リリース対象は `rustxng 0.40.0`、監査の起点は `main` の `2f70206` です。
 
 ## 何であるか
 
-SearXNG を Rust で書き直した self-hosted メタ検索エンジン。外部プロバイダーの結果を統合し、
-JSON API と MCP で AI エージェントへ本文を渡せる。web-scale のインデックスは持たず、
-選択したサイトのローカル索引（Tantivy）と Wikipedia ダンプ索引を別途取り込む。
+RustXNG はセルフホスト型のメタ検索エンジンです。外部プロバイダーとローカルの Tantivy 索引の結果を統合し、HTTP API と MCP で検索結果やページ本文を提供します。ローカル索引には、選択したサイトと Wikipedia ダンプを取り込めます。
 
-想定プロダクトビジョン: Open Search Infrastructure for AI Agents（人間向け検索と
-SearXNG 互換性は維持）。
+## 構成
 
-## 構成（実測）
-
-| 項目 | 値 | 根拠 |
+| 項目 | 値 | 確認方法 |
 | --- | --- | --- |
-| パッケージ | rustxng 0.31.2, edition 2024, MSRV 1.89 | Cargo.toml |
-| バイナリ | rustxng / rustxng-index / rustxng-wikidump | Cargo.toml, src/bin |
-| エンジン | src/engines/*.rs 272 ファイル | ls src/engines |
-| 設定のエンジン数 | 273（有効 34 / 無効 239） | settings.toml, provider_inventory.py --check |
-| プロファイル | standard（既定）/ clean / full | settings.toml 系 |
-| テスト関数 | 1141（tests 51 + src 1088 + examples 2） | grep 計測 |
-| Python テスト | 66 | python -m unittest discover -s tools |
-| CI | ci / security / docker / release / nightly-bench | .github/workflows |
+| パッケージ | `rustxng 0.40.0`、edition 2024、MSRV 1.89 | リリース対象の `Cargo.toml` |
+| バイナリ | `rustxng`、`rustxng-index`、`rustxng-wikidump` | `Cargo.toml`、`src/bin/` |
+| エンジン実装 | `src/engines/` の Rust ファイル 228 件 | `git ls-files 'src/engines/*.rs'` |
+| エンジン設定 | `settings.toml` の 273 エントリ（有効 35、無効 238） | TOML の `engines` 配列、[提供元台帳](../PROVIDERS.md) |
+| 起動時に登録したエンジン | standard 35、full 40、clean 0 | `--check-config`、追加の API キーなし |
+| CI | ci、security、docker、release、nightly-bench | `.github/workflows/` |
 
-## 検索プロファイル
+### HTTP と MCP
 
-- standard: 文書化された API / RSS / JSON の有効 34 エントリのみ。HTML 検索結果は取得しない。
-- clean: `use_default_settings = false`。外部検索なし。ローカル索引のみ。
-- full: HTML プロバイダーと課金 API（Exa）を含む明示 opt-in。起動時に利用条件の注意を表示。
+| 用途 | エンドポイント |
+| --- | --- |
+| 検索・補完 | `/search`、`/autocompleter` |
+| 稼働確認・監視 | `/healthz`、`/readyz`、`/stats`、`/stats/errors`、`/metrics` |
+| 調査・ページ取得 | `/research`、`/map`、`/extract`、`/scrape`、`/crawl` |
+| MCP | `/mcp`（Streamable HTTP、既定無効） |
+| メディア | `/image_proxy`、`/favicon_proxy` |
 
-プロバイダーの条件は `docs/PROVIDERS.md`、機械可読な台帳は `docs/provider-policy.json` と
-`docs/provider-review-pending.json`。台帳の検証は `tools/check_provider_policy.py`（CI 実行）。
+MCP ツールは `search`、`read_page`、`scrape_page` の 3 件で、stdio と Streamable HTTP の両方に対応します。HTTP の詳細は [OpenAPI 定義](../openapi.yaml) と [コンテンツ取得 API](../CONTENT-API.md)、MCP の出力は [エージェント向け出力仕様](../AGENT-OUTPUT.md) を参照してください。
 
-## 既知の制約
+### 検索プロファイル
 
-- 外部ネットワーク・実 DB・実ブラウザーに依存する検証は CI の一部ジョブと ignored テストに限定。
-- 検索品質は 2026-11-05 / 11-08 の 100 問で Hit@5 64–69。旧 API 併用構成より低い（意図的な
-  プロバイダー除外の結果）。数値は履歴であり現行版の再測定ではない。
-- ライブ検索の品質は上流の状態に依存する。オフライン索引の評価とは条件が違う。
+- `standard` は既定のプロファイルです。文書化された API、RSS、JSON を使う 35 件を有効にします。
+- `full` は HTML を取得する検索元も有効にします。従量課金の Exa は API キーを設定すると追加で登録されます。
+- `clean` は `use_default_settings = false` で、ローカル索引と Wikipedia ダンプ索引を検索します。
+
+外部検索元の利用条件と台帳の確認方法は [PROVIDERS.md](../PROVIDERS.md) に記載しています。
+
+## 検証（2026-11-25）
+
+| 検証 | 結果 |
+| --- | --- |
+| `cargo test --locked --all-targets` と `cargo clippy --locked --all-targets -- -D warnings` | `2f70206` のテストコンパイルエラー 6 件と MCP `scrape_page` 出力スキーマ欠落を修正し、22 スイート 1,422 件成功・5 件 ignored・失敗 0 件、Clippy 警告 0 件 |
+| `cargo check --locked --all-targets --no-default-features` | 成功 |
+| `cargo fmt --all --check` | 成功 |
+| `python3 -m unittest discover -s tools -p 'test_*.py'` | 86 件成功（`test_release_tools.py`、`test_openapi.py` 含む） |
+| `cargo deny --locked check`、`cargo audit --json`、`tools/check_audit.py` | `cookie 0.18.3` と `url 2.5.9` への更新後、advisories / bans / licenses / sources すべて ok（脆弱性 0 件、`chrono` の期限付き保守終了勧告 1 件のみ） |
+| リリースのバージョン | `Cargo.toml`、`Cargo.lock`、`docs/openapi.yaml`、`.release-please-manifest.json`、`CHANGELOG.md` が `0.40.0` で一致（`tools/release_tools.py validate/notes --tag v0.40.0` 成功） |
+| Fuzz ハーネス | `resp_reply` で検出した非 ASCII 先頭バイト（`0xd7 0xa0 0x0a`）の文字境界スライス panic を修正後、6 種すべてで再現入力・スモーク実行ともに異常終了 0 件 |
+| `--check-config` | standard 35、full 40、clean 0 |
+| オフラインの導入スモークテスト | ポートを CLI または環境変数で指定する 2 ケースが成功。既定ポートは使用中のため確認できず |
+
+Fuzz ハーネスの対象とビルド方法は [fuzz/README.md](../../fuzz/README.md) を参照してください。スモーク検証では、各バイナリに `-runs=1000 -max_len=4096 -rss_limit_mb=2048` を渡しました。カバレッジ誘導には nightly ビルドが必要です。
+
+`--check-engines --profile standard` を 2 回実行し、35 件中 27 件と 29 件が成功しました。初回はブロック 3 件（artic、openverse、semantic scholar）、タイムアウト 2 件（europepmc、repology）、設定待ち 1 件（open_meteo）、結果が空の検索元 2 件（wikipedia any words、wikipedia entities）でした。2 回目はタイムアウトが 0 件でした。
 
 ## 参照
 
-- 監査（2026-11-02）: docs/AUDIT-2026-11-02.md
-- 性能（2026-11-05）: docs/PERFORMANCE-2026-11-05.md
-- 課題解決と測定: docs/ISSUE-RESOLUTION-2026-11-05.md, -11-06.md
-- 互換性: docs/COMPATIBILITY.md、提供元条件: docs/PROVIDERS.md
-- 本ディレクトリ: ROADMAP.md, AUDIT.md, PERFORMANCE.md, DECISIONS.md, RISKS.md, EXECUTION_STATE.md
+- マイルストーンと到達条件は [ROADMAP.md](ROADMAP.md)。
+- ライブ測定は [多言語ベンチマーク](../BENCHMARK-MULTILINGUAL.md)、オフラインの回帰測定は [ランキング品質](../RANKING-QUALITY.md)。
+- これまでの検証記録は [最終監査](final-audit/TEST-RESULTS.md)、公開の手順は [RELEASING.md](../RELEASING.md)。

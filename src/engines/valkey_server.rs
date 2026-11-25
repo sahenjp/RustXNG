@@ -379,8 +379,9 @@ impl Connection {
             )));
         }
         Self::charge_reply(budget, line.len())?;
-        let marker = line.chars().next().unwrap_or(' ');
-        let rest = line[1..].trim_end().to_string();
+        let mut chars = line.chars();
+        let marker = chars.next().unwrap_or(' ');
+        let rest = chars.as_str().trim_end().to_string();
         Ok(match marker {
             '+' => Reply::Simple(rest),
             '-' => return Err(EngineError::Message(format!("valkey: {rest}"))),
@@ -577,6 +578,16 @@ mod tests {
             error.to_string().contains("nested deeper"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn a_multibyte_reply_marker_does_not_panic() {
+        // U+05E0 is the two-byte UTF-8 sequence d7 a0; with LF it is the
+        // fuzz input that used to split the scalar at byte 1.
+        let (port, _requests) = stub(vec!["\u{05e0}\n"]);
+        let engine = engine_at(port, "", true);
+        let items = engine.search_offline(&parsed("user1"), 1).expect("search");
+        assert!(items.is_empty());
     }
 
     #[test]

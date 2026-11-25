@@ -1064,15 +1064,18 @@ impl PageReader {
         // Validators describe the requested document only: a redirect to
         // another origin must not leak the caller's ETag/Last-Modified to a
         // third-party host, nor answer its 304 for a different resource.
+        if !is_fetchable(&url) {
+            return Err("the page could not be fetched: redirect to a non-public address".into());
+        }
         let first_origin = url.origin();
         let mut response = loop {
-            if origin.is_some_and(|origin| origin.origin() != url.origin()) {
-                return Err("redirect left the crawl's origin".into());
-            }
             if !is_fetchable(&url) {
                 return Err(
                     "the page could not be fetched: redirect to a non-public address".into(),
                 );
+            }
+            if origin.is_some_and(|origin| origin.origin() != url.origin()) {
+                return Err("redirect left the crawl's origin".into());
             }
             if !self.robots_allow(&url).await {
                 return Err(

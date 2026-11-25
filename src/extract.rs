@@ -12,6 +12,7 @@
 
 use std::collections::BTreeSet;
 
+use rmcp::schemars::{self, JsonSchema};
 use scraper::{Html, Selector};
 
 use crate::crawl::{page_links, sitemap_locations};
@@ -256,7 +257,7 @@ pub async fn map_site(
 }
 
 /// One extracted record and where each field came from.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
 pub struct Record {
     /// The record's own identity, when the page names one.
     pub id: Option<String>,

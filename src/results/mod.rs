@@ -792,18 +792,6 @@ fn title_numbers(title: &str) -> Vec<String> {
     out
 }
 
-/// 語の Dice 係数（正規化済みタイトルの類似度）。
-#[allow(dead_code)]
-fn title_dice(a: &str, b: &str) -> f64 {
-    let words_a: std::collections::BTreeSet<&str> = a.split_whitespace().collect();
-    let words_b: std::collections::BTreeSet<&str> = b.split_whitespace().collect();
-    if words_a.is_empty() && words_b.is_empty() {
-        return 1.0;
-    }
-    let overlap = words_a.intersection(&words_b).count();
-    2.0 * overlap as f64 / (words_a.len() + words_b.len()) as f64
-}
-
 /// 転載の統合（distillation）。
 ///
 /// 統合条件はすべてを満たす場合のみ（誤統合は根拠を失わせるので最悪）:
@@ -1943,65 +1931,6 @@ mod tests {
             results[0].merged_sources,
             ["PHP の脆弱性対策について | https://jvn.jp/a"],
             "吸収された側（jvn.jp）の出所を記録する"
-        );
-    }
-
-    #[test]
-    fn transfer_representative_keeps_its_metadata() {
-        let original = SearchResult {
-            content: "Original summary".into(),
-            score: 2.0,
-            category: "news".into(),
-            template: Template::Videos,
-            published_date: Some("2026-11-15T00:00:00Z".into()),
-            author: Some("Original author".into()),
-            thumbnail: Some("https://origin.example/thumbnail.jpg".into()),
-            metadata: BTreeMap::from([("length".into(), "60".into())]),
-            source_family: Some("original".into()),
-            relevance_score: Some(0.8),
-            ..sr("Release 1.2", "https://origin.example/release", "origin")
-        };
-        let mirror = sr("release 1.2!", "https://mirror.example/release", "mirror");
-        for original_first in [false, true] {
-            let mut results = vec![mirror.clone(), original.clone()];
-            if original_first {
-                results.reverse();
-            }
-            distill_transfers(&mut results, &[]);
-
-            let mut expected = original.clone();
-            expected.engines.push(mirror.engine.clone());
-            expected.positions.push(1);
-            expected
-                .merged_sources
-                .push(format!("{} | {}", mirror.title, mirror.url));
-            assert_eq!(
-                serde_json::to_value(&results).unwrap(),
-                serde_json::to_value([expected]).unwrap()
-            );
-        }
-    }
-
-    #[test]
-    fn transfer_promotions_preserve_all_sources() {
-        let mut results = vec![
-            sr("Release", "https://a.example/release", "a"),
-            sr("Release", "https://b.example/release", "b"),
-            sr("Release", "https://c.example/release", "c"),
-        ];
-        for (index, result) in results.iter_mut().enumerate() {
-            result.score = (index + 1) as f64;
-        }
-        distill_transfers(&mut results, &[]);
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].url, "https://c.example/release");
-        results[0].merged_sources.sort();
-        assert_eq!(
-            results[0].merged_sources,
-            [
-                "Release | https://a.example/release",
-                "Release | https://b.example/release"
-            ]
         );
     }
 

@@ -257,6 +257,15 @@ pub struct ScrapePageArgs {
     pub if_none_match: String,
 }
 
+/// The answer of the `scrape_page` tool: the scrape fields plus the
+/// untrusted-content note, flattened to preserve the HTTP result shape.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ScrapePageOutput {
+    #[serde(flatten)]
+    pub result: crate::web::scrape_api::ScrapeResult,
+    pub note: String,
+}
+
 /// The MCP server: one per connection.
 #[derive(Clone)]
 pub struct McpServer {
@@ -409,7 +418,7 @@ impl McpServer {
     async fn scrape_page(
         &self,
         Parameters(args): Parameters<ScrapePageArgs>,
-    ) -> Result<Json<serde_json::Value>, String> {
+    ) -> Result<Json<ScrapePageOutput>, String> {
         if !self.was_returned(&args.url) {
             return Err(format!(
                 "scrape_page only reads URLs that search returned in this session \
@@ -461,14 +470,10 @@ impl McpServer {
             records.truncate(MAX_SCRAPE_RECORDS);
             result.truncated = true;
         }
-        serde_json::to_value(&result)
-            .map_err(|error| error.to_string())
-            .map(|mut value| {
-                if let Some(object) = value.as_object_mut() {
-                    object.insert("note".into(), UNTRUSTED.into());
-                }
-                Json(value)
-            })
+        Ok(Json(ScrapePageOutput {
+            result,
+            note: UNTRUSTED.into(),
+        }))
     }
 }
 

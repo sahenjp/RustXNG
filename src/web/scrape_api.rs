@@ -20,6 +20,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
+use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 
 use super::AppState;
@@ -94,7 +95,7 @@ pub(crate) fn formats<'a>(names: impl Iterator<Item = &'a str>) -> Result<Vec<Fo
 /// What one URL produced. Only the requested fields are serialised, so the
 /// answer carries exactly what the caller asked for — and on failure only
 /// `status` and `error`, never a half-filled record.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ScrapeResult {
     pub url: String,
     /// `ok` when the page was fetched and parsed, `error` otherwise.

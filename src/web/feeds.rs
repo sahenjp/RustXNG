@@ -349,7 +349,10 @@ mod tests {
         read.raw_content = Some("page text".into());
         read.raw_content_status = Some("ok".into());
         response.results.extend([failed, skipped, read]);
-        for value in [upstream_json(&response), json_response_full(&response)] {
+        for value in [
+            upstream_json(&response, &[]),
+            json_response_full(&response, &[]),
+        ] {
             let results = &value["results"];
             // A result without a body still says why.
             assert!(results[0].get("raw_content").is_none());
@@ -372,7 +375,10 @@ mod tests {
             "https://example.org/",
             "plain",
         ));
-        for value in [upstream_json(&response), json_response_full(&response)] {
+        for value in [
+            upstream_json(&response, &[]),
+            json_response_full(&response, &[]),
+        ] {
             let result = value["results"][0].as_object().unwrap();
             assert!(!result.contains_key("raw_content"));
             assert!(!result.contains_key("raw_content_status"));

@@ -1169,7 +1169,9 @@ fn crawl_seeds(
                 if let Some(hash) = content_hashes.remove(&url) {
                     fingerprints.remove(&hash);
                 }
-                index.remove(&url)?;
+                if !options.dry_run {
+                    index.remove(&url)?;
+                }
             }
             let Some(page) = page else {
                 continue;
@@ -1179,21 +1181,27 @@ fn crawl_seeds(
             }
             let fingerprint = crawl::content_fingerprint(&page.body);
             if !fingerprints.insert(fingerprint) {
-                index.remove(&page.url)?;
+                if !options.dry_run {
+                    index.remove(&page.url)?;
+                }
                 crawl.counters.duplicates.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             content_hashes.insert(page.url.clone(), fingerprint);
-            index.add(&Page {
-                url: &page.url,
-                title: &page.title,
-                body: &page.body,
-                lang: &page.lang,
-                snippet: "",
-            })?;
+            if !options.dry_run {
+                index.add(&Page {
+                    url: &page.url,
+                    title: &page.title,
+                    body: &page.body,
+                    lang: &page.lang,
+                    snippet: "",
+                })?;
+            }
             indexed += 1;
             if indexed % 50 == 0 {
-                index.commit()?;
+                if !options.dry_run {
+                    index.commit()?;
+                }
                 let queued = crawl.queue.lock().map(|q| q.len).unwrap_or(0);
                 println!("indexed {indexed} pages (queue {queued})");
                 let _ = std::io::stdout().flush();
@@ -1203,7 +1211,11 @@ fn crawl_seeds(
                 break;
             }
         }
-        index.commit()
+        if options.dry_run {
+            Ok(())
+        } else {
+            index.commit()
+        }
     })();
     crawl.stop();
     drop(receiver);
@@ -1224,9 +1236,14 @@ fn crawl_seeds(
         let capped = truncated
             || counters.queue_capped.load(Ordering::Relaxed) > 0
             || counters.host_capped.load(Ordering::Relaxed) > 0;
+        let failed = counters.failed.load(Ordering::Relaxed);
         if capped {
             println!(
                 "prune skipped: this run stopped at a limit (--max-pages, --max-per-host or --max-queue), so unvisited documents are not deletions"
+            );
+        } else if failed > 0 {
+            println!(
+                "prune skipped: {failed} page fetches failed, so unvisited documents may be unreachable rather than deleted"
             );
         } else {
             let seen = crawl
@@ -2217,6 +2234,44 @@ mod tests {
         assert!(!index.has_url(&gone));
         assert!(index.has_url(server.url("/").as_str()));
         assert!(index.has_url(server.url("/kept").as_str()));
+    }
+
+    #[test]
+    fn failed_fetches_skip_pruning() {
+        let server = TestServer::new(|_, path, _| match path {
+            "/robots.txt" => reply(200, "", ""),
+            "/" => reply(
+                200,
+                "Content-Type: text/html\r\n",
+                "<title>Root</title><a href='/failing'>failing</a>",
+            ),
+            "/failing" => reply(500, "Content-Type: text/html\r\n", "temporary failure"),
+            _ => panic!("unexpected request: {path}"),
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let mut options = crawl_options(&directory, server.url("/").as_str());
+        options.prune_missing = true;
+        let unseen = server.url("/unseen").to_string();
+        {
+            let index = LocalIndex::open_for_write(&options.index).unwrap();
+            index
+                .add(&Page {
+                    url: &unseen,
+                    title: "Unseen",
+                    body: "unseenvalue",
+                    lang: "en",
+                    snippet: "",
+                })
+                .unwrap();
+            index.commit().unwrap();
+        }
+
+        crawl_with_client(&options, server.client()).unwrap();
+
+        assert!(
+            LocalIndex::open(&options.index).unwrap().has_url(&unseen),
+            "a run with failed fetches must not delete unvisited documents"
+        );
     }
 
     #[test]

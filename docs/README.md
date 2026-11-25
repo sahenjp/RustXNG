@@ -43,7 +43,7 @@ RustXNG の文書は目的別に分かれています。初めての場合は RE
 ## 開発とエンジニアリング記録
 
 - [CONTRIBUTING.md](../CONTRIBUTING.md): 貢献の手順
-- [engineering/ROADMAP.md](engineering/ROADMAP.md): Phase 1〜5 の計画と達成状況
+- [engineering/ROADMAP.md](engineering/ROADMAP.md): v0.40.0〜v1.0.0 のロードマップと各マイルストーンの到達条件
 - [engineering/EXECUTION_STATE.md](engineering/EXECUTION_STATE.md): 現在の作業状態（再開用）
 - [engineering/AUDIT.md](engineering/AUDIT.md): 旧監査の再判定と新規指摘
 - [engineering/DECISIONS.md](engineering/DECISIONS.md): 設計判断（ADR）

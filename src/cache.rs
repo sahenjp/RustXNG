@@ -731,8 +731,9 @@ impl ValkeyConnection {
             return Err(format!("cache: header line longer than {MAX_LINE_LENGTH}"));
         }
         self.charge_reply(line.len())?;
-        let marker = line.chars().next().unwrap_or(' ');
-        let rest = line[1..].trim_end().to_string();
+        let mut chars = line.chars();
+        let marker = chars.next().unwrap_or(' ');
+        let rest = chars.as_str().trim_end().to_string();
         Ok(match marker {
             '+' => ValkeyReply::Simple(rest),
             '-' => return Err(format!("cache: {rest}")),
@@ -875,6 +876,30 @@ mod valkey_tests {
         assert!(cache.get("key").await.is_none());
         server.await.unwrap();
         assert_eq!(cache.stats().error, 1);
+    }
+
+    #[tokio::test]
+    async fn a_multibyte_reply_marker_does_not_panic() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = tokio::io::BufReader::new(stream);
+            assert_eq!(
+                read_command(&mut stream).await,
+                ["GET", "rustxng:cache:key"]
+            );
+            // U+05E0 is encoded as d7 a0; with LF this is the fuzz crash input.
+            stream
+                .get_mut()
+                .write_all("\u{05e0}\n".as_bytes())
+                .await
+                .unwrap();
+        });
+        let cache = Cache::valkey(&url, Duration::from_secs(60));
+        assert!(cache.get("key").await.is_none());
+        server.await.unwrap();
+        assert_eq!(cache.stats().miss, 1);
     }
 
     #[tokio::test]
