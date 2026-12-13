@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use super::{RankingOptions, SearchResult, domain_matches, host_of};
-use crate::query::query_language;
+use crate::query::{Freshness, QueryUnderstanding, query_language};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 
 /// Lowercase query terms (latin words of 3+, plus CJK bigrams) used by
@@ -95,30 +95,43 @@ pub fn relevance_score(result: &SearchResult, terms: &[String]) -> f64 {
     relevance(&result.url, &result.title, &result.content, terms)
 }
 
-/// How much of the query the title and snippet of a result cover
-/// (0.0 ..= 1.0).
-///
-/// This is the text-only companion of [relevance]: it ignores the URL
-/// slug, path depth and identifier bonuses, so a page whose *title* answers
-/// the query is lifted even when its address does not repeat the terms.
-/// The title is the page's own label and weighs more than the snippet.
-pub(crate) fn text_match(title: &str, content: &str, terms: &[String]) -> f64 {
-    if terms.is_empty() {
-        return 0.0;
+/// Prepared once per result set. Explicit years do not imply a preference
+/// for pages published near today's date.
+#[derive(Default)]
+pub(super) struct RankingSignals<'a> {
+    recent: bool,
+    focus: Vec<&'a str>,
+}
+
+impl<'a> RankingSignals<'a> {
+    pub(super) fn new(understanding: Option<&'a QueryUnderstanding>) -> Self {
+        let Some(query) = understanding else {
+            return Self::default();
+        };
+        let mut focus = query.important_terms(0.7);
+        focus.extend(query.entities.iter().map(String::as_str));
+        focus.sort_unstable();
+        focus.dedup();
+        Self {
+            recent: query.freshness == Freshness::Recent,
+            focus,
+        }
     }
+}
+
+/// Title and snippet coverage, with up to 20% extra credit for covering
+/// entities and high-importance terms (including whole quoted phrases).
+fn text_match(title: &str, content: &str, terms: &[String], focus: &[&str]) -> f64 {
     let title = title.to_lowercase();
     let snippet: String = content.chars().take(600).collect::<String>().to_lowercase();
-    let title_hits = terms
-        .iter()
-        .filter(|term| title.contains(term.as_str()))
-        .count();
-    let snippet_hits = terms
-        .iter()
-        .filter(|term| snippet.contains(term.as_str()))
-        .count();
-    let title_coverage = title_hits as f64 / terms.len() as f64;
-    let snippet_coverage = snippet_hits as f64 / terms.len() as f64;
-    0.7 * title_coverage + 0.3 * snippet_coverage
+    let coverage = |term: &str| {
+        let heading = if title.contains(term) { 0.7 } else { 0.0 };
+        let body = if snippet.contains(term) { 0.3 } else { 0.0 };
+        heading + body
+    };
+    let base = terms.iter().map(|term| coverage(term)).sum::<f64>() / terms.len().max(1) as f64;
+    let bonus = focus.iter().map(|term| coverage(term)).sum::<f64>() / focus.len().max(1) as f64;
+    base + 0.2 * bonus
 }
 
 /// Agreement of independent sources, in 0.0 ..= 1.0.
@@ -232,6 +245,7 @@ pub(super) fn score_candidate(
     terms: &[String],
     query: &str,
     options: &RankingOptions,
+    signals: &RankingSignals,
     now: DateTime<Utc>,
 ) -> (f64, ScoreBreakdown) {
     let rel = relevance_score(result, terms);
@@ -251,9 +265,11 @@ pub(super) fn score_candidate(
             options.consensus * consensus(result.engines.len()) * normalized_rrf(&result.positions);
     }
     if options.text_match > 0.0 {
-        score.text_match = options.text_match * text_match(&result.title, &result.content, terms);
-        // Recency can add at most half the earned text match.
-        score.freshness = 0.5 * score.text_match * freshness(result.published_date.as_deref(), now);
+        score.text_match =
+            options.text_match * text_match(&result.title, &result.content, terms, &signals.focus);
+        let recency_weight = if signals.recent { 1.0 } else { 0.5 };
+        score.freshness =
+            recency_weight * score.text_match * freshness(result.published_date.as_deref(), now);
         score.spam_penalty = options.text_match * spam_penalty(result);
     }
     if options.authority > 0.0 {
@@ -835,9 +851,49 @@ mod tests {
         };
         let mut hit = SearchResult::new("https://a.test", "runtime");
         hit.published_date = Some("2026-05-01".into());
-        let score = |query| score_candidate(&hit, 1.0, &query_terms(query), query, &options, now).1;
+        let score = |query| {
+            score_candidate(
+                &hit,
+                1.0,
+                &query_terms(query),
+                query,
+                &options,
+                &RankingSignals::default(),
+                now,
+            )
+            .1
+        };
         assert_eq!(score("runtime").freshness, 0.35);
         assert_eq!(score("other").freshness, 0.0);
+    }
+
+    #[test]
+    fn recent_intent_doubles_recency_and_exact_phrases_earn_extra_credit() {
+        let now = "2026-05-01T00:00:00Z".parse().unwrap();
+        let options = RankingOptions {
+            text_match: 1.0,
+            ..Default::default()
+        };
+        let text = r#"latest "rust release""#;
+        let understanding = QueryUnderstanding::analyze(text);
+        let signals = RankingSignals::new(Some(&understanding));
+        let score = |title: &str, signals: &RankingSignals| {
+            let mut hit = SearchResult::new("https://a.test", title);
+            hit.published_date = Some("2026-05-01".into());
+            score_candidate(&hit, 1.0, &query_terms(text), text, &options, signals, now).1
+        };
+        let exact = score("rust release", &signals);
+        let split = score("release of rust", &signals);
+        assert!(exact.text_match > split.text_match);
+        assert!(exact.freshness > 0.0);
+        let ordinary = RankingSignals {
+            recent: false,
+            ..signals
+        };
+        assert_eq!(
+            exact.freshness,
+            2.0 * score("rust release", &ordinary).freshness
+        );
     }
 
     #[test]
@@ -1095,17 +1151,23 @@ mod tests {
     #[test]
     fn title_and_snippet_matches_are_counted_separately_from_the_url() {
         let terms = query_terms("async runtime tutorial");
-        let titled = text_match("Async runtime tutorial", "how to use the runtime", &terms);
+        let titled = text_match(
+            "Async runtime tutorial",
+            "how to use the runtime",
+            &terms,
+            &[],
+        );
         let snippet_only = text_match(
             "Some page",
             "an async runtime tutorial for beginners",
             &terms,
+            &[],
         );
-        let missing = text_match("Unrelated", "nothing here", &terms);
+        let missing = text_match("Unrelated", "nothing here", &terms, &[]);
         assert!(titled > snippet_only, "{titled} vs {snippet_only}");
         assert!(snippet_only > missing);
         assert_eq!(missing, 0.0);
-        assert_eq!(text_match("anything", "anything", &[]), 0.0);
+        assert_eq!(text_match("anything", "anything", &[], &[]), 0.0);
     }
 
     #[test]

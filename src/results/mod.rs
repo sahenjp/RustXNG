@@ -565,6 +565,18 @@ impl ResultContainer {
         query_terms: &[String],
         query_text: &str,
         options: &RankingOptions,
+        explain: impl FnMut(&SearchResult, ScoreBreakdown),
+    ) {
+        self.close_with_understanding(weight_of, query_terms, query_text, options, None, explain);
+    }
+
+    pub(crate) fn close_with_understanding(
+        &mut self,
+        weight_of: impl Fn(&str) -> f64,
+        query_terms: &[String],
+        query_text: &str,
+        options: &RankingOptions,
+        understanding: Option<&crate::query::QueryUnderstanding>,
         mut explain: impl FnMut(&SearchResult, ScoreBreakdown),
     ) {
         if self.closed {
@@ -574,6 +586,7 @@ impl ResultContainer {
         self.infoboxes
             .sort_by_key(|infobox| infobox.img_src.is_none());
 
+        let signals = rank::RankingSignals::new(understanding);
         let now = chrono::Utc::now();
         for (result, ranks) in self.main.iter_mut().zip(&self.source_ranks) {
             let mut weight = 1.0;
@@ -592,8 +605,15 @@ impl ResultContainer {
                     Priority::Medium => score += weight / (*position as f64),
                 }
             }
-            let (relevance, breakdown) =
-                rank::score_candidate(result, score, query_terms, query_text, options, now);
+            let (relevance, breakdown) = rank::score_candidate(
+                result,
+                score,
+                query_terms,
+                query_text,
+                options,
+                &signals,
+                now,
+            );
             result.relevance_score = Some(relevance);
             result.score = breakdown.total();
             explain(result, breakdown);
