@@ -14,7 +14,7 @@ use crate::engine::{EngineHandle, EngineItem, EngineRegistry, FailureKind};
 use crate::metrics::Metrics;
 use crate::network::Network;
 use crate::plugins::{PluginContext, PluginManager, UserInfo};
-use crate::query::{Query, TimeRange};
+use crate::query::{Query, SearchIntent, TimeRange};
 use crate::results::{
     DedupPolicy, Infobox, RankingOptions, ResultContainer, SearchResult, Timing, UnresponsiveEngine,
 };
@@ -505,10 +505,23 @@ impl Searcher {
         selected
     }
 
-    /// Reorder the selected engines best first by their routing score
-    /// (health + latency). The sort is stable, so registry order is kept
-    /// inside one score band; no engine is dropped.
-    fn rank_engines_by_health(&self, engines: &mut [EngineHandle]) {
+    /// The stable health sort keeps intent preferences only on equal scores.
+    /// Start with the selected set so a preference cannot add a provider.
+    fn rank_engines_by_health(&self, engines: &mut [EngineHandle], intent: SearchIntent) {
+        use crate::categories::{CODE, IT, NEWS, PACKAGES, QA, REPOSITORIES, SCIENCE};
+        let preferred: &[&str] = match intent {
+            SearchIntent::CodeTechnical => &[IT, CODE, REPOSITORIES, PACKAGES, QA],
+            SearchIntent::News => &[NEWS],
+            SearchIntent::Factual => &[SCIENCE],
+            SearchIntent::Navigational | SearchIntent::Informational => &[],
+        };
+        if !preferred.is_empty() {
+            engines.sort_by_cached_key(|engine| {
+                !engine.categories().iter().any(|category| {
+                    preferred.contains(&crate::categories::normalize(category).as_str())
+                })
+            });
+        }
         let names: Vec<String> = engines
             .iter()
             .map(|engine| engine.name().to_string())
@@ -525,7 +538,12 @@ impl Searcher {
     /// Healthy engines of the default selection that a failed run did not
     /// try yet, best first. This is the automatic fallback when every
     /// selected engine failed or was skipped (suspended, circuit open).
-    fn fallback_engines(&self, request: &SearchRequest, tried: &[String]) -> Vec<EngineHandle> {
+    fn fallback_engines(
+        &self,
+        request: &SearchRequest,
+        tried: &[String],
+        intent: SearchIntent,
+    ) -> Vec<EngineHandle> {
         let mut default_request = request.clone();
         default_request.engines = Vec::new();
         default_request.query.engine_refs = Vec::new();
@@ -539,7 +557,7 @@ impl Searcher {
                     && self.states.is_available(name)
             })
             .collect();
-        self.rank_engines_by_health(&mut backups);
+        self.rank_engines_by_health(&mut backups, intent);
         backups
     }
 
@@ -701,6 +719,13 @@ impl Searcher {
                 return response;
             }
         }
+        let understanding = request.query.understanding();
+        // Keep the inferred window off the shared query. Only engines that
+        // advertise time filtering receive it at dispatch.
+        request.time_range = request
+            .time_range
+            .or(request.query.time_range)
+            .or_else(|| understanding.freshness.suggested_time_range());
         let mut engines = self.select_engines(&request);
         if request.strict_engines {
             let explicit = request.explicit_engines();
@@ -737,7 +762,7 @@ impl Searcher {
         // engines stay in the set — as fallback — but move to the back, so
         // the staged and bounded strategies spend their first tiers on
         // providers that are actually answering.
-        self.rank_engines_by_health(&mut engines);
+        self.rank_engines_by_health(&mut engines, understanding.intent);
 
         // All providers share one deadline; completed results are retained.
         // `try_from_secs_f64` keeps an unrepresentable configured value
@@ -849,7 +874,7 @@ impl Searcher {
                 .iter()
                 .map(|outcome| outcome.engine.clone())
                 .collect();
-            let backups = self.fallback_engines(&request, &tried);
+            let backups = self.fallback_engines(&request, &tried, understanding.intent);
             if !backups.is_empty() {
                 tracing::debug!(
                     engines = ?backups.iter().map(|engine| engine.name().to_string()).collect::<Vec<_>>(),
@@ -1043,11 +1068,13 @@ impl Searcher {
             }
         }
 
-        container.close_with(
+        container.close_with_understanding(
             |engine| self.registry.weight_of(engine),
             &query_terms,
             &query_text,
             &ranking,
+            Some(&understanding),
+            |_, _| {},
         );
 
         let mut results = container.ordered().to_vec();
@@ -1316,26 +1343,31 @@ impl Searcher {
         request: &SearchRequest,
         timeout: Duration,
     ) -> Result<Vec<EngineItem>, FailureKind> {
+        let mut query = std::borrow::Cow::Borrowed(&request.query);
+        if engine.time_range_support() && request.time_range != query.time_range {
+            query.to_mut().time_range = request.time_range;
+        }
+        let query = query.as_ref();
         // Database backed engines do their work on a blocking thread; the HTTP
         // path below only applies to network engines.
         if engine.is_offline() {
             let handle = Arc::clone(engine);
-            let query = request.query.clone();
+            let offline_query = query.clone();
             let pageno = request.pageno;
             let joined = tokio::time::timeout(
                 timeout,
-                tokio::task::spawn_blocking(move || handle.search_offline(&query, pageno)),
+                tokio::task::spawn_blocking(move || handle.search_offline(&offline_query, pageno)),
             )
             .await;
             return match joined {
-                Ok(Ok(Ok(items))) => check_quality(engine.name(), &request.query, items),
+                Ok(Ok(Ok(items))) => check_quality(engine.name(), query, items),
                 Ok(Ok(Err(error))) => Err(FailureKind::from(&error)),
                 Ok(Err(_)) => Err(FailureKind::Other),
                 Err(_) => Err(FailureKind::Timeout),
             };
         }
         let engine_request = engine
-            .build_request(&request.query, request.pageno)
+            .build_request(query, request.pageno)
             .map_err(|error| FailureKind::from(&error))?;
         let response = self
             .network
@@ -1345,11 +1377,11 @@ impl Searcher {
                 tracing::debug!(engine = %engine.name(), %error, "engine request failed");
                 error.failure_kind()
             })?;
-        let items = engine.parse(&response, &request.query).map_err(|error| {
+        let items = engine.parse(&response, query).map_err(|error| {
             tracing::debug!(engine = %engine.name(), %error, "engine response rejected");
             FailureKind::from(&error)
         })?;
-        check_quality(engine.name(), &request.query, items)
+        check_quality(engine.name(), query, items)
     }
 
     /// Run every engine at once, but stop waiting once the slow ones run past
@@ -2202,6 +2234,53 @@ mod orchestration_tests {
     }
 
     #[tokio::test]
+    async fn recent_search_hints_only_capable_engines_and_preserves_explicit_ranges() {
+        let mut capable = FakeEngine::build("capable", &["general"], 1, false);
+        Arc::get_mut(&mut capable).unwrap().meta.time_range_support = true;
+        let plain = FakeEngine::build("plain", &["general"], 1, false);
+        let searcher = searcher(vec![plain.clone(), capable.clone()]);
+        for (query_range, request_range, expected) in [
+            (None, None, TimeRange::Week),
+            (Some(TimeRange::Month), None, TimeRange::Month),
+            (None, Some(TimeRange::Day), TimeRange::Day),
+        ] {
+            let mut request = SearchRequest::new(query("latest rust release", &searcher.registry));
+            request.query.time_range = query_range;
+            request.time_range = request_range;
+            let response = searcher.search(request).await;
+            assert!(response.error.is_none());
+            assert_eq!(
+                capable.queries.lock().unwrap().pop().unwrap().time_range,
+                Some(expected)
+            );
+            assert_eq!(
+                plain.queries.lock().unwrap().pop().unwrap().time_range,
+                query_range
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn intent_breaks_health_ties_within_strict_selection() {
+        for (text, first, second) in [
+            ("latest rust release", "headlines", "developer"),
+            ("tokio::runtime panics on drop", "developer", "headlines"),
+        ] {
+            let searcher = searcher(vec![
+                FakeEngine::build("plain", &["general"], 1, false),
+                FakeEngine::build("developer", &["general", "code"], 1, false),
+                FakeEngine::build("headlines", &["general", "news"], 1, false),
+                FakeEngine::build("excluded", &["general", "code", "news"], 1, false),
+            ]);
+            let mut request = SearchRequest::new(query(text, &searcher.registry));
+            request.engines = vec!["plain".into(), "developer".into(), "headlines".into()];
+            request.strict_engines = true;
+            let response = searcher.search(request).await;
+            assert_eq!(response.engines, [first, "plain", second]);
+        }
+    }
+
+    #[tokio::test]
     async fn local_source_selection_never_falls_back_to_remote_engines() {
         let remote = FakeEngine::build("remote", &["general"], 1, false);
         let (_directory, mut searcher) = with_local_index(vec![remote.clone()]);
@@ -2223,6 +2302,13 @@ mod orchestration_tests {
             assert_eq!(response.engines, ["local_index"]);
             assert_eq!(response.results.len(), 1);
         }
+        assert!(remote.queries.lock().unwrap().is_empty());
+
+        let request = SearchRequest::new(query(
+            "!local_index latest rust release",
+            &searcher.registry,
+        ));
+        assert_eq!(searcher.search(request).await.engines, ["local_index"]);
         assert!(remote.queries.lock().unwrap().is_empty());
 
         searcher.local_index = None;
