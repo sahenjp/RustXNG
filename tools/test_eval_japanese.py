@@ -7,6 +7,7 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -153,12 +154,15 @@ class JapaneseBenchmarkTests(unittest.TestCase):
         self.assertEqual(result["p50_ms"], 150)
 
     def test_broad_metrics_measure_diversity_duplicates_and_date_coverage(self):
+        now = datetime.now(timezone.utc)
+        fresh = now - timedelta(days=3)
+        stale = now - timedelta(days=400)
         row = {
             "target_source_domains": ["a.example", "b.example"],
             "results": [
-                {"url": "https://a.example/1", "published_date": "2026-10-30T12:00:00Z"},
+                {"url": "https://a.example/1", "published_date": fresh.isoformat().replace("+00:00", "Z")},
                 {"url": "https://a.example/1#fragment", "published_date": None},
-                {"url": "https://b.example/2", "published_date": "2020-01-01"},
+                {"url": "https://b.example/2", "published_date": stale.isoformat()},
                 {"url": "https://c.example/3", "published_date": "not-a-date"},
             ],
         }
@@ -169,7 +173,8 @@ class JapaneseBenchmarkTests(unittest.TestCase):
         self.assertEqual(result["publication_date_missing_count"], 1)
         self.assertEqual(result["publication_date_invalid_count"], 1)
         self.assertEqual(result["target_source_domain_coverage"], 1.0)
-        self.assertGreaterEqual(result["within_time_window_count"], 1)
+        self.assertEqual(result["within_time_window_count"], 1)
+        self.assertEqual(result["covered_publication_months"], [fresh.strftime("%Y-%m")])
 
     def test_main_scores_target_domains_attached_from_the_case(self):
         """Observation rows from main() must be scored against the case's target domains."""
