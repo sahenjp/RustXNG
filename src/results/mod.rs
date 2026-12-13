@@ -9,12 +9,11 @@ use crate::engine::EngineItem;
 
 mod rank;
 
-pub use rank::{canonical_host_for_query, page_language, query_terms, relevance_score};
-
-use rank::{
-    authority, consensus, order_results, page_language_adjustment, relevance, text_match,
-    wikipedia_language_penalty,
+pub use rank::{
+    ScoreBreakdown, canonical_host_for_query, page_language, query_terms, relevance_score,
 };
+
+use rank::order_results;
 
 /// Result priority, upstream `MainResult.PriorityType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -273,9 +272,9 @@ pub struct UnresponsiveEngine {
 pub struct RankingOptions {
     pub relevance: f64,
     pub authority: f64,
-    /// Weight of the multi-source agreement bonus.
+    /// Weight of multi-source agreement, discounted by reciprocal rank fusion.
     pub consensus: f64,
-    /// Weight of the title/snippet query-term match bonus.
+    /// Weight of title/snippet coverage and freshness/quality adjustments.
     pub text_match: f64,
 }
 
@@ -555,6 +554,19 @@ impl ResultContainer {
         query_text: &str,
         options: &RankingOptions,
     ) {
+        self.close_with_explanations(weight_of, query_terms, query_text, options, |_, _| {});
+    }
+
+    /// Like [Self::close_with], reporting each scored candidate before duplicate
+    /// consolidation. No breakdown is stored in the result or its JSON.
+    pub fn close_with_explanations(
+        &mut self,
+        weight_of: impl Fn(&str) -> f64,
+        query_terms: &[String],
+        query_text: &str,
+        options: &RankingOptions,
+        mut explain: impl FnMut(&SearchResult, ScoreBreakdown),
+    ) {
         if self.closed {
             return;
         }
@@ -562,6 +574,7 @@ impl ResultContainer {
         self.infoboxes
             .sort_by_key(|infobox| infobox.img_src.is_none());
 
+        let now = chrono::Utc::now();
         for (result, ranks) in self.main.iter_mut().zip(&self.source_ranks) {
             let mut weight = 1.0;
             for (source, engine) in result.engines.iter().enumerate() {
@@ -579,51 +592,11 @@ impl ResultContainer {
                     Priority::Medium => score += weight / (*position as f64),
                 }
             }
-            // Blend in how well the URL + title cover the query terms. Position
-            // fusion alone ranks a homepage above the page that actually answers
-            // the query; this lifts the latter the way a neural ranker does.
-            let rel = relevance(&result.url, &result.title, &result.content, query_terms);
-            result.relevance_score = Some(rel);
-            result.score = score + options.relevance * rel;
-            // Agreement is additive: a URL that two independent engines both
-            // returned is a stronger answer than one engine's lucky hit, even
-            // when the positions are the same.
-            if options.consensus > 0.0 {
-                result.score += options.consensus * consensus(result.engines.len());
-            }
-            // Title/snippet coverage is a separate knob from the URL-aware
-            // relevance term; a page whose title names the query is the answer
-            // even when its address does not repeat the words.
-            if options.text_match > 0.0 {
-                result.score +=
-                    options.text_match * text_match(&result.title, &result.content, query_terms);
-            }
-            // Naming a site in the query means "that site's own page": lift the
-            // canonical host and push mirrors down. This is the part keyword
-            // and embedding ranking cannot see (official docs vs its mirror).
-            // A page-2 hit is a fallback: it never outranks the same engine's
-            // page-1 answer for the query.
-            if result.deep_page > 0 {
-                result.score *= 0.5f64.powf(f64::from(result.deep_page));
-            }
-            if options.authority > 0.0 {
-                let signal = authority(query_text, &result.url) - 0.5;
-                result.score += options.authority * signal;
-            }
-            // A Wikipedia edition or a translated page in the wrong language
-            // is noise for this query; one in the query's language is wanted.
-            // The lift for the query's language scales with how well the page
-            // matches the query, so unrelated translated pages stay down.
-            let adjustment = page_language_adjustment(query_text, &result.url);
-            let adjustment = if adjustment > 0.0 {
-                adjustment * relevance(&result.url, &result.title, &result.content, query_terms)
-            } else {
-                adjustment
-            };
-            let language = wikipedia_language_penalty(query_text, &result.url) + adjustment;
-            if language != 0.0 {
-                result.score += options.relevance * language;
-            }
+            let (relevance, breakdown) =
+                rank::score_candidate(result, score, query_terms, query_text, options, now);
+            result.relevance_score = Some(relevance);
+            result.score = breakdown.total();
+            explain(result, breakdown);
         }
 
         // --- near-duplicate consolidation ---
@@ -2134,7 +2107,7 @@ mod tests {
     fn corroborated_container() -> ResultContainer {
         // "single" is the first hit of one engine. "shared" is the fifth
         // hit of two engines: without the consensus term 0.8 < 1.0, and with
-        // it 0.8 + 0.5 * consensus(2) > 1.0.
+        // it 0.8 + 0.5 * consensus(2) * 61/65 > 1.0.
         let mut container = ResultContainer::new();
         container.extend(
             "a",
