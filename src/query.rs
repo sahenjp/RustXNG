@@ -9,9 +9,15 @@
 //! * `:<lang>` — force a language (`:ja`, `:japanese`, `:japan`),
 //! * `<3` — force a timeout of 3 seconds (`<850` = 850 ms),
 //! * everything else is kept as search terms.
+//!
+//! On top of the parsing, [`Query::understanding`] derives LLM-independent
+//! query metadata (intent, freshness, normalized terms, entities) from the
+//! search terms alone.
 
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::categories;
@@ -482,6 +488,603 @@ impl Query {
         }
         vec![categories::GENERAL.to_string()]
     }
+
+    /// LLM-independent understanding of the search terms (roadmap 5.2):
+    /// intent, freshness requirement, normalized terms and entity-like
+    /// tokens. Bangs, `:lang` and `<n` parts are not search terms, so they
+    /// never reach the analysis. Routing (5.1) and ranking (5.3) consume this
+    /// instead of re-parsing the raw text.
+    pub fn understanding(&self) -> QueryUnderstanding {
+        QueryUnderstanding::analyze(&self.query_text())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Query understanding (roadmap 5.2). Everything here is lexical: no model,
+// no network, and the only external input is the clock for relative years
+// ("last year"). Analysis always runs on the search terms alone, never on the
+// bang / `:lang` / `<n` syntax, so existing query parsing is untouched.
+// ---------------------------------------------------------------------------
+
+/// The estimated search intent of a query, derived from lexical signals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchIntent {
+    /// Broad topic exploration ("rust async runtime").
+    Informational,
+    /// The user wants a specific site or page ("example.com", "github ログイン").
+    Navigational,
+    /// A direct question or fact lookup ("what is ownership", "富士山とは").
+    Factual,
+    /// Code and technical problem solving ("rust エラー 解決", "tokio::runtime").
+    CodeTechnical,
+    /// News and current events ("breaking news", "最新ニュース").
+    News,
+}
+
+impl SearchIntent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Informational => "informational",
+            Self::Navigational => "navigational",
+            Self::Factual => "factual",
+            Self::CodeTechnical => "code_technical",
+            Self::News => "news",
+        }
+    }
+}
+
+/// The freshness / recency requirement detected in a query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Freshness {
+    /// No recency signal: results of any age are acceptable.
+    Any,
+    /// Recency words ("latest", "today", "最新", "今日", ...): prefer very recent results.
+    Recent,
+    /// An explicit or relative year: prefer results from that year or later.
+    Year(u16),
+}
+
+impl Freshness {
+    /// The oldest acceptable publication year, when the query names one.
+    pub fn min_year(self) -> Option<u16> {
+        match self {
+            Self::Year(year) => Some(year),
+            _ => None,
+        }
+    }
+
+    /// True when the query carries any freshness signal at all.
+    pub fn is_time_sensitive(self) -> bool {
+        !matches!(self, Self::Any)
+    }
+
+    /// A `time_range` filter hint for routing: recency words map to a week,
+    /// an explicit year has no fixed window so it stays engine-side.
+    pub fn suggested_time_range(self) -> Option<TimeRange> {
+        match self {
+            Self::Recent => Some(TimeRange::Week),
+            _ => None,
+        }
+    }
+}
+
+/// One search term with its estimated importance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueryTerm {
+    /// Lowercased, edge-punctuation-trimmed token (quoted phrases keep their words).
+    pub text: String,
+    /// Importance in 0.0..=1.0: stopwords low, quoted phrases / entities high.
+    pub weight: f64,
+    /// Entity-like token (proper noun, identifier, domain, number, quoted phrase).
+    pub is_entity: bool,
+}
+
+/// Structured, LLM-independent understanding of a query's search terms.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueryUnderstanding {
+    /// The search terms with whitespace collapsed (bangs excluded by the caller).
+    pub normalized: String,
+    /// Script-based language of the terms: `ja`, `ko` or `en`.
+    pub language: String,
+    /// The dominant estimated intent.
+    pub intent: SearchIntent,
+    /// The detected freshness / recency requirement.
+    pub freshness: Freshness,
+    /// The terms in order of appearance, with importance weights.
+    pub terms: Vec<QueryTerm>,
+    /// Entity-like tokens, deduplicated, in order of appearance.
+    pub entities: Vec<String>,
+}
+
+impl QueryUnderstanding {
+    /// Analyze raw search terms in one pass: normalization, language, intent,
+    /// freshness and term importance.
+    pub fn analyze(text: &str) -> Self {
+        let normalized = normalize_query(text);
+        let lower = normalized.to_lowercase();
+        let (phrases, rest) = extract_quoted_phrases(&normalized);
+        let tokens: Vec<String> = rest.split_whitespace().filter_map(clean_token).collect();
+        let lower_tokens: Vec<String> = tokens.iter().map(|token| token.to_lowercase()).collect();
+        let freshness = detect_freshness(&lower, &lower_tokens);
+        let intent = classify_intent(&lower, &lower_tokens, &tokens, freshness);
+
+        let mut terms = Vec::new();
+        let mut entities: Vec<String> = Vec::new();
+        for phrase in &phrases {
+            let text = phrase.to_lowercase();
+            if !entities.contains(&text) {
+                entities.push(text.clone());
+            }
+            terms.push(QueryTerm {
+                text,
+                weight: 0.9,
+                is_entity: true,
+            });
+        }
+        for (original, lower_token) in tokens.iter().zip(&lower_tokens) {
+            let (weight, is_entity) = term_weight(original, lower_token);
+            if is_entity && !entities.contains(lower_token) {
+                entities.push(lower_token.clone());
+            }
+            terms.push(QueryTerm {
+                text: lower_token.clone(),
+                weight,
+                is_entity,
+            });
+        }
+
+        Self {
+            language: query_language(&normalized).to_string(),
+            normalized,
+            intent,
+            freshness,
+            terms,
+            entities,
+        }
+    }
+
+    /// Terms at or above `min_weight`, most important first (stable for ties).
+    pub fn important_terms(&self, min_weight: f64) -> Vec<&str> {
+        let mut kept: Vec<&QueryTerm> = self
+            .terms
+            .iter()
+            .filter(|term| term.weight >= min_weight)
+            .collect();
+        kept.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+        kept.into_iter().map(|term| term.text.as_str()).collect()
+    }
+}
+
+/// Collapse every whitespace run into a single space.
+fn normalize_query(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Split `"quoted phrases"` out of the text; returns the phrases (original
+/// case) and the remaining text with the quotes replaced by spaces.
+fn extract_quoted_phrases(text: &str) -> (Vec<String>, String) {
+    let mut phrases = Vec::new();
+    let mut rest = String::with_capacity(text.len());
+    let mut current = String::new();
+    let mut in_quote = false;
+    for c in text.chars() {
+        if c == '"' {
+            if in_quote {
+                let phrase = current.trim().to_string();
+                if !phrase.is_empty() {
+                    phrases.push(phrase);
+                }
+                current.clear();
+                in_quote = false;
+                rest.push(' ');
+            } else {
+                in_quote = true;
+                current.clear();
+            }
+        } else if in_quote {
+            current.push(c);
+        } else {
+            rest.push(c);
+        }
+    }
+    if in_quote {
+        // Unterminated quote: keep what was typed as ordinary text.
+        rest.push_str(&current);
+    }
+    (phrases, rest)
+}
+
+/// Trim punctuation from the edges of a whitespace token; `None` when nothing
+/// alphanumeric remains. Inner punctuation (`tokio::runtime`, `site:...`,
+/// `node.js`) is kept on purpose: it carries the code / domain signals.
+fn clean_token(token: &str) -> Option<String> {
+    let trimmed = token.trim_matches(|c: char| !c.is_alphanumeric());
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30ff | 0x3400..=0x9fff | 0xf900..=0xfaff | 0xac00..=0xd7af
+    )
+}
+
+fn is_stopword(lower: &str) -> bool {
+    const EN: &[&str] = &[
+        "a", "an", "the", "and", "or", "but", "of", "to", "in", "on", "for", "with", "at", "by",
+        "from", "as", "is", "are", "was", "were", "be", "been", "it", "its", "this", "that",
+        "these", "those", "there", "here", "what", "why", "how", "who", "whom", "whose", "when",
+        "where", "which", "do", "does", "did", "not", "no", "if", "then", "than", "so", "can",
+        "could", "will", "would", "should", "may", "might", "must", "also", "into", "about",
+        "over", "under", "you", "your", "we", "our", "they", "their", "he", "she", "i", "me", "my",
+        "him", "us", "them", "all", "any", "both", "each", "more", "most", "other", "some", "only",
+        "own", "same", "too", "very", "just", "up", "down", "out", "off", "per", "via",
+    ];
+    const JA: &[&str] = &[
+        "の", "に", "は", "を", "が", "で", "と", "も", "から", "まで", "より", "や", "か", "ね",
+        "よ", "わ", "ぞ", "さ", "て", "し", "た",
+    ];
+    const KO: &[&str] = &[
+        "의", "에", "에서", "가", "이", "은", "는", "을", "를", "과", "와", "도", "로", "으로",
+        "부터", "까지", "만",
+    ];
+    EN.contains(&lower) || JA.contains(&lower) || KO.contains(&lower)
+}
+
+/// Code / technical shape of a token: `::` paths, `fn()` calls, source-file
+/// extensions, snake_case and camelCase identifiers.
+fn is_code_token(original: &str, lower: &str) -> bool {
+    if original.contains("::") || lower.ends_with("()") || file_extension(lower) {
+        return true;
+    }
+    let letters = lower.chars().filter(|c| c.is_alphabetic()).count();
+    if letters >= 3 && lower.contains('_') {
+        return true;
+    }
+    let mut prev_lowercase = false;
+    for c in original.chars() {
+        if c.is_uppercase() && prev_lowercase {
+            return true;
+        }
+        prev_lowercase = c.is_lowercase();
+    }
+    false
+}
+
+fn file_extension(lower: &str) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "rs", "py", "js", "ts", "jsx", "tsx", "go", "c", "h", "cpp", "hpp", "java", "rb", "php",
+        "swift", "kt", "toml", "yaml", "yml", "json", "xml", "html", "htm", "css", "sh", "sql",
+        "md",
+    ];
+    match lower.rsplit_once('.') {
+        Some((_, ext)) => EXTENSIONS.contains(&ext),
+        None => false,
+    }
+}
+
+/// Domain-like token: a bare host (`docs.rs`), a URL, or a `site:` target.
+fn is_domain_like(lower_token: &str) -> bool {
+    let bare = lower_token.strip_prefix("site:").unwrap_or(lower_token);
+    static DOMAIN_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[a-z0-9][a-z0-9_-]*(\.[a-z0-9_-]+)+$").expect("valid domain regex")
+    });
+    lower_token.contains("://") || lower_token.starts_with("www.") || DOMAIN_RE.is_match(bare)
+}
+
+/// Entity-like token: a capitalized word (proper noun), a number, a domain,
+/// or a code identifier.
+fn is_entity_token(original: &str, lower: &str) -> bool {
+    if let Some(first) = original.chars().next() {
+        if first.is_ascii_uppercase() && original.chars().count() > 1 {
+            return true;
+        }
+    }
+    if !lower.is_empty() && lower.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    is_domain_like(lower) || is_code_token(original, lower)
+}
+
+/// Importance of one term in 0.0..=1.0 plus whether it is entity-like.
+fn term_weight(original: &str, lower: &str) -> (f64, bool) {
+    if is_stopword(lower) {
+        return (0.1, false);
+    }
+    let mut weight = 0.5f64;
+    if is_code_token(original, lower) {
+        weight += 0.2;
+    }
+    let entity = is_entity_token(original, lower);
+    if entity {
+        weight += 0.25;
+    }
+    let chars = lower.chars().count();
+    if lower.chars().any(is_cjk) {
+        if chars >= 2 {
+            weight += 0.1;
+        }
+    } else if chars >= 4 {
+        weight += 0.05;
+    } else if chars == 1 {
+        weight -= 0.2;
+    }
+    (weight.clamp(0.0, 1.0), entity)
+}
+
+/// Explicit Gregorian years (1900..=2100) and relative years resolved against
+/// the clock; recency words; otherwise no freshness requirement.
+/// Every standalone 4-digit run in 1900..=2100 ("2026", "2026年"), ignoring
+/// digit runs glued to other digits ("covid19", "12026").
+fn explicit_years(text: &str) -> Vec<u16> {
+    let mut years = Vec::new();
+    let mut run = String::new();
+    let flush = |run: &mut String, years: &mut Vec<u16>| {
+        if run.len() == 4 {
+            if let Ok(year) = run.parse::<u32>() {
+                if (1900..=2100).contains(&year) {
+                    years.push(year as u16);
+                }
+            }
+        }
+        run.clear();
+    };
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut years);
+        }
+    }
+    flush(&mut run, &mut years);
+    years
+}
+
+fn detect_freshness(lower: &str, lower_tokens: &[String]) -> Freshness {
+    let current_year = chrono::Datelike::year(&chrono::Utc::now()) as u16;
+    let mut years = explicit_years(lower);
+    const THIS_YEAR: &[&str] = &["this year", "今年", "올해"];
+    const LAST_YEAR: &[&str] = &["last year", "昨年", "작년"];
+    const NEXT_YEAR: &[&str] = &["next year", "来年", "내년"];
+    if THIS_YEAR.iter().any(|p| lower.contains(p)) {
+        years.push(current_year);
+    }
+    if LAST_YEAR.iter().any(|p| lower.contains(p)) {
+        years.push(current_year.saturating_sub(1));
+    }
+    if NEXT_YEAR.iter().any(|p| lower.contains(p)) {
+        years.push(current_year.saturating_add(1));
+    }
+    // Several years ("2024 vs 2026"): the largest one is the freshest floor.
+    if let Some(year) = years.iter().max() {
+        return Freshness::Year(*year);
+    }
+    const RECENT_TOKENS: &[&str] = &[
+        "latest",
+        "recent",
+        "recently",
+        "new",
+        "today",
+        "tonight",
+        "breaking",
+        "now",
+        "current",
+        "currently",
+    ];
+    const RECENT_PHRASES: &[&str] = &[
+        "this week",
+        "this month",
+        "just now",
+        "right now",
+        "今週",
+        "今月",
+        "最近",
+        "新着",
+        "最新",
+        "現在",
+        "今日",
+        "昨日",
+        "이번 주",
+        "최근",
+        "속보",
+        "오늘",
+        "어제",
+    ];
+    if lower_tokens
+        .iter()
+        .any(|token| RECENT_TOKENS.contains(&token.as_str()))
+        || RECENT_PHRASES.iter().any(|p| lower.contains(p))
+    {
+        return Freshness::Recent;
+    }
+    Freshness::Any
+}
+
+/// Score each intent from lexical signals and pick the winner; ties resolve in
+/// the declaration order below, informational is the zero-score default.
+fn classify_intent(
+    lower: &str,
+    lower_tokens: &[String],
+    original_tokens: &[String],
+    freshness: Freshness,
+) -> SearchIntent {
+    const NEWS_TOKENS: &[&str] = &[
+        "news",
+        "breaking",
+        "headline",
+        "headlines",
+        "bulletin",
+        "press",
+    ];
+    const NEWS_SUBSTRINGS: &[&str] = &["ニュース", "速報", "報道", "뉴스", "속보"];
+    const CODE_TOKENS_EN: &[&str] = &[
+        "error",
+        "errors",
+        "exception",
+        "exceptions",
+        "traceback",
+        "bug",
+        "bugs",
+        "fix",
+        "fixes",
+        "patch",
+        "debug",
+        "debugging",
+        "compile",
+        "compiler",
+        "compiling",
+        "implementation",
+        "implement",
+        "source",
+        "code",
+        "api",
+        "sdk",
+        "crate",
+        "library",
+        "module",
+        "function",
+        "method",
+        "panic",
+        "segfault",
+        "crash",
+        "syntax",
+        "lint",
+    ];
+    const CODE_SUBSTRINGS_JA_KO: &[&str] = &[
+        "エラー",
+        "例外",
+        "バグ",
+        "コンパイル",
+        "トレースバック",
+        "ソースコード",
+        "コード",
+        "実装",
+        "関数",
+        "クラス",
+        "버그",
+        "에러",
+        "코드",
+        "구현",
+        "예외",
+        "컴파일",
+        "함수",
+    ];
+    const QUESTION_STARTERS: &[&str] = &[
+        "what",
+        "why",
+        "how",
+        "who",
+        "whom",
+        "whose",
+        "when",
+        "where",
+        "which",
+        "define",
+        "explain",
+        "meaning",
+        "difference",
+    ];
+    const QUESTION_SUBSTRINGS: &[&str] = &[
+        "とは",
+        "って何",
+        "ってなに",
+        "何ですか",
+        "무엇인가",
+        "뭐야",
+        "정의",
+        "meaning of",
+        "difference between",
+    ];
+    const NAV_TOKENS: &[&str] = &[
+        "login",
+        "homepage",
+        "website",
+        "official",
+        "download",
+        "ダウンロード",
+        "公式サイト",
+        "ホームページ",
+        "ログイン",
+        "로그인",
+        "다운로드",
+    ];
+
+    let token_in = |list: &[&str]| lower_tokens.iter().any(|t| list.contains(&t.as_str()));
+    let contains = |list: &[&str]| list.iter().any(|p| lower.contains(p));
+
+    let mut news = 0u32;
+    if token_in(NEWS_TOKENS) || contains(NEWS_SUBSTRINGS) {
+        news += 2;
+    }
+    // Recency words alone nudge towards news ("latest rust release").
+    if freshness == Freshness::Recent {
+        news += 1;
+    }
+
+    let mut code = 0u32;
+    // Count English code words (capped): "fix a borrow error" beats a lone "how".
+    let code_hits = lower_tokens
+        .iter()
+        .filter(|t| CODE_TOKENS_EN.contains(&t.as_str()))
+        .count();
+    code += 2 * code_hits.min(2) as u32;
+    if contains(CODE_SUBSTRINGS_JA_KO) {
+        code += 2;
+    }
+    if original_tokens
+        .iter()
+        .zip(lower_tokens.iter())
+        .any(|(original, low)| is_code_token(original, low))
+    {
+        code += 2;
+    }
+
+    let mut factual = 0u32;
+    if lower_tokens
+        .first()
+        .is_some_and(|t| QUESTION_STARTERS.contains(&t.as_str()))
+    {
+        factual += 3;
+    }
+    if lower.contains('?') || lower.contains('？') {
+        factual += 1;
+    }
+    if contains(QUESTION_SUBSTRINGS) {
+        factual += 3;
+    }
+
+    let mut navigational = 0u32;
+    if lower_tokens.iter().any(|t| is_domain_like(t)) {
+        navigational += 2;
+    }
+    if token_in(NAV_TOKENS) {
+        navigational += 2;
+    }
+    if lower_tokens.first().is_some_and(|t| t.starts_with("site:")) {
+        navigational += 2;
+    }
+
+    let scored = [
+        (SearchIntent::News, news),
+        (SearchIntent::CodeTechnical, code),
+        (SearchIntent::Factual, factual),
+        (SearchIntent::Navigational, navigational),
+    ];
+    let mut best = SearchIntent::Informational;
+    let mut best_score = 0u32;
+    for (intent, score) in scored {
+        if score > best_score {
+            best = intent;
+            best_score = score;
+        }
+    }
+    best
 }
 
 /// The language a query's script implies: Japanese kana/CJK, Korean hangul,
@@ -790,5 +1393,259 @@ mod tests {
         let query = Query::parse("!nosuchengine rust", &registry(), &[]);
         assert!(query.engine_refs.is_empty());
         assert_eq!(query.query_text(), "!nosuchengine rust");
+    }
+
+    // ----- query understanding (roadmap 5.2) -----
+
+    fn understand(text: &str) -> QueryUnderstanding {
+        QueryUnderstanding::analyze(text)
+    }
+
+    fn weight_of(understanding: &QueryUnderstanding, term: &str) -> f64 {
+        understanding
+            .terms
+            .iter()
+            .find(|t| t.text == term)
+            .unwrap_or_else(|| panic!("term {term} missing"))
+            .weight
+    }
+
+    #[test]
+    fn intent_defaults_to_informational() {
+        let u = understand("rust async runtime");
+        assert_eq!(u.intent, SearchIntent::Informational);
+        assert_eq!(u.intent.as_str(), "informational");
+        assert_eq!(u.language, "en");
+    }
+
+    #[test]
+    fn intent_navigational_for_domains_and_site_words() {
+        assert_eq!(understand("example.com").intent, SearchIntent::Navigational);
+        assert_eq!(
+            understand("www.rust-lang.org").intent,
+            SearchIntent::Navigational
+        );
+        assert_eq!(
+            understand("github ログイン").intent,
+            SearchIntent::Navigational
+        );
+        assert_eq!(
+            understand("site:doc.rust-lang.org async traits").intent,
+            SearchIntent::Navigational
+        );
+    }
+
+    #[test]
+    fn intent_factual_for_questions() {
+        assert_eq!(
+            understand("what is ownership in rust").intent,
+            SearchIntent::Factual
+        );
+        assert_eq!(understand("富士山とは").intent, SearchIntent::Factual);
+        assert_eq!(
+            understand("2026年に何があった？").intent,
+            SearchIntent::Factual
+        );
+        assert_eq!(
+            understand("price of bitcoin?").intent,
+            SearchIntent::Factual
+        );
+    }
+
+    #[test]
+    fn intent_code_technical_for_code_signals() {
+        assert_eq!(
+            understand("rust コンパイルエラー の 直し方").intent,
+            SearchIntent::CodeTechnical
+        );
+        assert_eq!(
+            understand("tokio::runtime panics on drop").intent,
+            SearchIntent::CodeTechnical
+        );
+        assert_eq!(
+            understand("parseJson is not a function").intent,
+            SearchIntent::CodeTechnical
+        );
+        // A how-to question with code words stays technical, not factual.
+        assert_eq!(
+            understand("how to fix a borrow error in rust").intent,
+            SearchIntent::CodeTechnical
+        );
+        assert_eq!(
+            understand("main.rs does not compile").intent,
+            SearchIntent::CodeTechnical
+        );
+    }
+
+    #[test]
+    fn intent_news_for_news_and_recency_signals() {
+        assert_eq!(
+            understand("breaking news about rust").intent,
+            SearchIntent::News
+        );
+        assert_eq!(understand("最新ニュース").intent, SearchIntent::News);
+        // No news word, but a recency word nudges towards news.
+        assert_eq!(understand("latest rust release").intent, SearchIntent::News);
+        assert_eq!(understand("오늘 속보").intent, SearchIntent::News);
+    }
+
+    #[test]
+    fn freshness_any_without_signals() {
+        let u = understand("rust async runtime");
+        assert_eq!(u.freshness, Freshness::Any);
+        assert!(!u.freshness.is_time_sensitive());
+        assert_eq!(u.freshness.min_year(), None);
+        assert_eq!(u.freshness.suggested_time_range(), None);
+    }
+
+    #[test]
+    fn freshness_explicit_year_wins_and_uses_the_largest() {
+        let u = understand("rust 2026");
+        assert_eq!(u.freshness, Freshness::Year(2026));
+        assert_eq!(u.freshness.min_year(), Some(2026));
+        assert!(u.freshness.is_time_sensitive());
+        // An explicit year has no fixed window; filtering stays engine-side.
+        assert_eq!(u.freshness.suggested_time_range(), None);
+        assert_eq!(
+            understand("2024年と2026年の比較").freshness,
+            Freshness::Year(2026)
+        );
+        // Years inside words are not years.
+        assert_eq!(understand("covid19 pandemic").freshness, Freshness::Any);
+    }
+
+    #[test]
+    fn freshness_recency_words_in_three_languages() {
+        for text in [
+            "latest rust release",
+            "rust today",
+            "recently published papers",
+            "今日の天気",
+            "最新情報",
+            "이번 주 소식",
+        ] {
+            assert_eq!(
+                understand(text).freshness,
+                Freshness::Recent,
+                "text: {text}"
+            );
+        }
+        let u = understand("latest news");
+        assert_eq!(u.freshness.suggested_time_range(), Some(TimeRange::Week));
+        assert!(u.freshness.is_time_sensitive());
+        assert_eq!(u.freshness.min_year(), None);
+    }
+
+    #[test]
+    fn freshness_relative_years_resolve_against_the_clock() {
+        let year = chrono::Datelike::year(&chrono::Utc::now()) as u16;
+        assert_eq!(
+            understand("this year in rust").freshness,
+            Freshness::Year(year)
+        );
+        assert_eq!(
+            understand("last year in review").freshness,
+            Freshness::Year(year - 1)
+        );
+        assert_eq!(understand("今年の出来事").freshness, Freshness::Year(year));
+        assert_eq!(understand("작년 회고").freshness, Freshness::Year(year - 1));
+    }
+
+    #[test]
+    fn normalization_collapses_whitespace_and_terms_are_lowercased() {
+        let u = understand("  Rust   Async\tRuntime  ");
+        assert_eq!(u.normalized, "Rust Async Runtime");
+        let texts: Vec<&str> = u.terms.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, ["rust", "async", "runtime"]);
+    }
+
+    #[test]
+    fn stopwords_rank_below_content_terms() {
+        let u = understand("the what of rust");
+        assert!((weight_of(&u, "the") - 0.1).abs() < 1e-9);
+        assert!(weight_of(&u, "the") < weight_of(&u, "rust"));
+        assert!(weight_of(&u, "what") < weight_of(&u, "rust"));
+        assert!(!u.terms.iter().any(|t| t.is_entity && t.text == "the"));
+    }
+
+    #[test]
+    fn quoted_phrases_are_top_weight_entities() {
+        let u = understand("rust \"borrow checker\" rules");
+        let phrase = u
+            .terms
+            .iter()
+            .find(|t| t.text == "borrow checker")
+            .expect("phrase term");
+        assert!(phrase.is_entity);
+        assert!((phrase.weight - 0.9).abs() < 1e-9);
+        assert!(u.entities.contains(&"borrow checker".to_string()));
+        // An unterminated quote stays ordinary text.
+        let u = understand("rust \"borrow checker");
+        assert!(!u.entities.contains(&"borrow checker".to_string()));
+    }
+
+    #[test]
+    fn entity_like_tokens_are_extracted_in_order() {
+        let u = understand("Tokio parse_json example.com 404 released");
+        assert_eq!(u.entities, ["tokio", "parse_json", "example.com", "404"]);
+        assert!(weight_of(&u, "tokio") > weight_of(&u, "released"));
+        assert!(weight_of(&u, "parse_json") > weight_of(&u, "released"));
+        assert!(weight_of(&u, "404") > weight_of(&u, "released"));
+        assert!(u.terms.iter().all(|t| (0.0..=1.0).contains(&t.weight)));
+    }
+
+    #[test]
+    fn cjk_terms_get_a_bonus_and_the_script_language_is_detected() {
+        let u = understand("気象庁 の 天気予報");
+        assert_eq!(u.language, "ja");
+        assert!(weight_of(&u, "天気予報") > weight_of(&u, "の"));
+        assert_eq!(understand("서울 날씨 예보").language, "ko");
+        assert_eq!(understand("rust async").language, "en");
+    }
+
+    #[test]
+    fn important_terms_are_sorted_by_weight_descending() {
+        let u = understand("the rust \"tokio runtime\" error");
+        let top = u.important_terms(0.5);
+        assert_eq!(top[0], "tokio runtime");
+        assert!(top.contains(&"error"));
+        assert!(top.contains(&"rust"));
+        assert!(!top.contains(&"the"));
+    }
+
+    #[test]
+    fn understanding_ignores_bangs_languages_and_timeouts() {
+        let query = Query::parse("!wikipedia :ja rust エラー <3", &registry(), &[]);
+        // Existing parsing is untouched.
+        assert_eq!(query.query_text(), "rust エラー");
+        assert_eq!(query.languages, vec!["ja".to_string()]);
+        assert_eq!(query.timeout_limit, Some(3.0));
+        assert_eq!(query.engine_ref_names(), vec!["wikipedia".to_string()]);
+        // The understanding only ever sees the search terms.
+        let u = query.understanding();
+        assert_eq!(u.normalized, "rust エラー");
+        assert_eq!(u.intent, SearchIntent::CodeTechnical);
+        assert_eq!(u.language, "ja");
+        let texts: Vec<&str> = u.terms.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, ["rust", "エラー"]);
+
+        let query = Query::parse("!!w cats", &registry(), &[]);
+        assert_eq!(query.understanding().normalized, "cats");
+        let query = Query::parse("!nosuchengine rust", &registry(), &[]);
+        assert_eq!(query.understanding().normalized, "!nosuchengine rust");
+        let query = Query::parse("rust async", &registry(), &[]).with_query("tokio");
+        assert_eq!(query.understanding().normalized, "tokio");
+    }
+
+    #[test]
+    fn understanding_of_an_empty_query_is_inert() {
+        let query = Query::parse("", &EngineRegistry::default(), &[]);
+        let u = query.understanding();
+        assert_eq!(u.normalized, "");
+        assert!(u.terms.is_empty());
+        assert!(u.entities.is_empty());
+        assert_eq!(u.intent, SearchIntent::Informational);
+        assert_eq!(u.freshness, Freshness::Any);
+        assert_eq!(u.language, "en");
     }
 }
