@@ -15,11 +15,11 @@ RustXNG does not maintain a web-scale search index. You can add a local index of
 
 ## Quick start
 
-Install from the [releases page](https://github.com/RustXNG/RustXNG/releases) or with Cargo. Release binaries are available for Linux, macOS and Windows; check the matching asset and its SHA-256 sidecar before running it.
+Install from the [releases page](https://github.com/sahenjp/rustxng/releases) or with Cargo. Release binaries are available for Linux, macOS and Windows; check the matching asset and its SHA-256 sidecar before running it.
 
 <!-- x-release-please-start-version -->
 ```bash
-cargo install --git https://github.com/RustXNG/RustXNG.git --tag v0.40.1 --locked
+cargo install --git https://github.com/sahenjp/rustxng.git --tag v0.40.1 --locked
 ```
 <!-- x-release-please-end -->
 
@@ -104,7 +104,7 @@ A Docker image is available:
 
 ```bash
 docker run --rm -p 127.0.0.1:29483:29483 \
-  -e SEARXNG_PORT=29483 ghcr.io/rustxng/rustxng:latest \
+  -e SEARXNG_PORT=29483 ghcr.io/sahenjp/rustxng:latest \
   --bind 0.0.0.0 --port 29483
 ```
 
@@ -151,6 +151,6 @@ Also note the structural difference behind any comparison to Exa or Tavily: Rust
 
 ## Contributing and license
 
-Bug reports and contributions are welcome through [Issues](https://github.com/RustXNG/RustXNG/issues), [Discussions](https://github.com/RustXNG/RustXNG/discussions) and pull requests. See [CONTRIBUTING.md](CONTRIBUTING.md), [GOVERNANCE.md](GOVERNANCE.md) and [MAINTAINERS.md](MAINTAINERS.md).
+Bug reports and contributions are welcome through [Issues](https://github.com/sahenjp/rustxng/issues), [Discussions](https://github.com/sahenjp/rustxng/discussions) and pull requests. See [CONTRIBUTING.md](CONTRIBUTING.md), [GOVERNANCE.md](GOVERNANCE.md) and [MAINTAINERS.md](MAINTAINERS.md).
 
 RustXNG is licensed under [AGPL-3.0-or-later](LICENSE). It builds on SearXNG's design and engine behavior; upstream and third-party attribution is preserved in [NOTICE](NOTICE). A code license does not grant permission to collect or redistribute data from external search providers.
