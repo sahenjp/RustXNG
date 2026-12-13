@@ -36,9 +36,14 @@ self-hosted. It applies the same per-hop rule: a redirect may stay on the
 engine's own origin (same scheme, host and port), and every other target has to
 be a public http(s) URL whose DNS answer contains at least one global address;
 non-global addresses in that answer are not connected to.
-The host names of configured engine endpoints are the only exemption from that
-address rule, so a LAN engine keeps working while a redirect target does not
-inherit the exemption. Decoded engine response bodies are cut while streaming at
+On direct connections, only configured engine hosts are exempt from that
+address rule. A proxy selected by the engine, outgoing settings or environment
+may resolve to a private address. This trust applies only to the connection
+to the proxy. Direct requests, including `NO_PROXY` matches, still use the
+validating resolver. Proxied engine requests allow only same-origin redirects.
+Use a trusted proxy that enforces destination restrictions.
+
+Decoded engine response bodies are cut while streaming at
 8 MiB (previously unbounded), so one hostile or compromised upstream cannot
 inflate the process by the size of its reply.
 

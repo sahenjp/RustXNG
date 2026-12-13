@@ -1,7 +1,7 @@
 {
-  "description": "Self-hosted metasearch and grounding engine for AI agents, based on SearXNG. Rust, JSON API, optional page text.",
+  "description": "Self-hosted metasearch and grounding engine for AI agents, based on SearXNG.",
   "has_discussions": true,
-  "delete_branch_on_merge": true,
+  "delete_branch_on_merge": false,
   "allow_squash_merge": true,
   "allow_merge_commit": false,
   "allow_rebase_merge": false,
