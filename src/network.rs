@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::dns::Resolve;
 use reqwest::header::{HeaderMap, HeaderValue};
 use sha2::{Digest, Sha256};
@@ -81,8 +82,8 @@ pub struct Network {
     /// Direct-only client for third-party media; no engine host exemptions.
     media_client: reqwest::Client,
     media_proxy_blocked: bool,
-    /// Clients for engines that need their own proxy, keyed by proxy URL.
-    proxied: std::sync::Mutex<std::collections::HashMap<String, reqwest::Client>>,
+    /// Clients that always use one proxy. Direct requests never use these.
+    proxied: std::sync::Mutex<std::collections::HashMap<ProxyKey, reqwest::Client>>,
     /// Settings kept so a proxied client can be rebuilt on demand.
     outgoing: crate::settings::Outgoing,
     user_agents: Vec<String>,
@@ -102,12 +103,23 @@ pub struct Network {
     host_slots: std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>,
     /// Concurrent media reads (`fetch_image`).
     media_slots: Arc<tokio::sync::Semaphore>,
-    /// Resolver shared by the engine clients: one lookup, non-global
-    /// addresses are dropped from the answer (an answer with no global
-    /// address fails), unless the name is a configured engine endpoint.
-    resolver: Arc<dyn Resolve>,
+    /// Snapshot of reqwest's environment rules, including NO_PROXY.
+    system_proxy: Arc<Matcher>,
     /// Hosts of the enabled engine endpoints (base_url and search_url).
     engine_hosts: Arc<std::collections::BTreeSet<String>>,
+}
+
+#[derive(Eq, Hash, PartialEq)]
+enum ProxyKey {
+    Configured(String),
+    // The system matcher has at most one proxy per destination scheme.
+    System(String),
+}
+
+fn proxy_destination(url: &reqwest::Url) -> Result<axum::http::Uri, NetworkError> {
+    url[..url::Position::AfterPort]
+        .parse()
+        .map_err(|_| NetworkError::Build("invalid engine destination".into()))
 }
 
 /// Decoded body bytes accepted from one engine response.
@@ -203,13 +215,18 @@ fn configured_engine_hosts(settings: &Settings) -> Vec<String> {
 
 fn engine_redirect_policy(
     max_redirects: usize,
-    through_proxy: bool,
+    direct: Option<Arc<Matcher>>,
     engine_hosts: Arc<std::collections::BTreeSet<String>>,
 ) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= max_redirects {
             return attempt.error("too many redirects");
         }
+        // A redirect must never switch from a NO_PROXY route to a
+        // destination that requires a proxy on the direct client.
+        let through_proxy = direct.as_ref().is_none_or(|matcher| {
+            proxy_destination(attempt.url()).map_or(true, |dst| matcher.intercept(&dst).is_some())
+        });
         if !redirect_allowed(
             attempt.previous().last(),
             attempt.url(),
@@ -228,6 +245,36 @@ fn engine_redirect_policy(
 /// an unbounded fan-out from `/image_proxy` or `/favicon_proxy` is a memory and
 /// upstream-load amplifier. Four keeps the worst case near 32 MiB.
 const MAX_CONCURRENT_MEDIA: usize = 4;
+
+fn configured_proxy(scheme: &str, address: &str) -> Result<reqwest::Proxy, NetworkError> {
+    // reqwest accepts some URLs that its proxy matcher silently ignores.
+    // A proxy-only client must never fall back to a direct connection.
+    let address = if address.contains("://") {
+        reqwest::Url::parse(address)
+    } else {
+        reqwest::Url::parse(&format!("http://{address}"))
+    }
+    .map_err(|_| NetworkError::Build("invalid proxy URL".into()))?;
+    if Matcher::builder()
+        .all(address.as_str())
+        .build()
+        .intercept(&axum::http::Uri::from_static("https://example.invalid/"))
+        .is_none()
+    {
+        return Err(NetworkError::Build("unsupported proxy URL".into()));
+    }
+    match scheme.trim().to_ascii_lowercase().as_str() {
+        "all" => reqwest::Proxy::all(address),
+        "http" => reqwest::Proxy::http(address),
+        "https" => reqwest::Proxy::https(address),
+        other => {
+            return Err(NetworkError::Build(format!(
+                "unsupported proxy key {other:?}: use all, http or https"
+            )));
+        }
+    }
+    .map_err(|error| NetworkError::Build(error.to_string()))
+}
 
 /// Build a client from the outgoing settings, optionally through another proxy.
 fn build_client(
@@ -265,29 +312,19 @@ fn build_client(
         builder = builder.http1_only();
     }
     if let Some(resolver) = resolver {
-        builder = builder.dns_resolver(Arc::new(SharedResolver(resolver)));
-    }
-    if let Some(proxy) = extra_proxy {
+        // Engine proxy routing is handled by client_for. Validate every
+        // configured route at startup, including those not used yet.
+        for (scheme, address) in &outgoing.proxies {
+            configured_proxy(scheme, address)?;
+        }
+        builder = builder
+            .no_proxy()
+            .dns_resolver(Arc::new(SharedResolver(resolver)));
+    } else if let Some(proxy) = extra_proxy {
         builder = builder.proxy(proxy);
     } else {
         for (scheme, address) in &outgoing.proxies {
-            // `proxies` is keyed per scheme. Registering every entry with
-            // `Proxy::all` made the first key (BTreeMap order) capture every
-            // request, so an intended `https` route silently used `http`.
-            let scheme = scheme.trim().to_ascii_lowercase();
-            let proxy = match scheme.as_str() {
-                "all" => reqwest::Proxy::all(address),
-                "http" => reqwest::Proxy::http(address),
-                "https" => reqwest::Proxy::https(address),
-                other => {
-                    return Err(NetworkError::Build(format!(
-                        "unsupported proxy key {other:?}: use all, http or https"
-                    )));
-                }
-            };
-            let proxy = proxy.map_err(|error| NetworkError::Build(error.to_string()))?;
-            tracing::debug!(scheme, "configured proxy");
-            builder = builder.proxy(proxy);
+            builder = builder.proxy(configured_proxy(scheme, address)?);
         }
     }
     builder
@@ -318,18 +355,22 @@ impl Network {
         let hosts = configured_engine_hosts(settings);
         let resolver = crate::fetch::validated_resolver(hosts.clone());
         let engine_hosts = Arc::new(hosts.into_iter().collect::<std::collections::BTreeSet<_>>());
-        let through_proxy = !outgoing.proxies.is_empty();
+        let system_proxy = Arc::new(Matcher::from_system());
         let client = build_client(
             outgoing,
             None,
-            engine_redirect_policy(outgoing.max_redirects, through_proxy, engine_hosts.clone()),
-            Some(resolver.clone()),
+            engine_redirect_policy(
+                outgoing.max_redirects,
+                outgoing.proxies.is_empty().then(|| system_proxy.clone()),
+                engine_hosts.clone(),
+            ),
+            Some(resolver),
         )?;
         let (media_client, media_proxy_blocked) =
             crate::fetch::public_client(outgoing, &[]).map_err(NetworkError::Build)?;
         Ok(Self {
             client,
-            resolver,
+            system_proxy,
             engine_hosts,
             media_client,
             media_proxy_blocked,
@@ -408,29 +449,63 @@ impl Network {
         Ok(())
     }
 
-    /// The client for one request, honouring a per-engine proxy.
-    ///
-    /// Engines share the default client; a per-engine proxy gets its own so a
-    /// blocked engine can be routed elsewhere without moving the rest.
-    fn client_for(&self, proxy: Option<&str>) -> Result<reqwest::Client, NetworkError> {
-        let Some(proxy) = proxy.map(str::trim).filter(|value| !value.is_empty()) else {
-            return Ok(self.client.clone());
-        };
+    /// Pick the route before DNS. Only a client pinned to a single proxy
+    /// may resolve a private proxy name. A direct request to that same name
+    /// still uses the validating resolver.
+    fn client_for(&self, url: &str, proxy: Option<&str>) -> Result<reqwest::Client, NetworkError> {
+        let url = reqwest::Url::parse(url).map_err(|err| NetworkError::Build(err.to_string()))?;
+        let explicit = proxy
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                self.outgoing.proxies.iter().find_map(|(scheme, address)| {
+                    let scheme = scheme.trim();
+                    (scheme.eq_ignore_ascii_case("all")
+                        || scheme.eq_ignore_ascii_case(url.scheme()))
+                    .then_some(address.as_str())
+                })
+            });
+        if let Some(address) = explicit {
+            return self.proxy_client(ProxyKey::Configured(address.into()), || {
+                configured_proxy("all", address)
+            });
+        }
+        if self.outgoing.proxies.is_empty() {
+            if let Some(route) = self.system_proxy.intercept(&proxy_destination(&url)?) {
+                return self.proxy_client(ProxyKey::System(url.scheme().into()), || {
+                    let proxy = configured_proxy("all", &route.uri().to_string())?;
+                    Ok(if let Some(header) = route.basic_auth() {
+                        proxy.custom_http_auth(header.clone())
+                    } else if let Some((user, password)) = route.raw_auth() {
+                        proxy.basic_auth(user, password)
+                    } else {
+                        proxy
+                    })
+                });
+            }
+        }
+        Ok(self.client.clone())
+    }
+
+    fn proxy_client(
+        &self,
+        key: ProxyKey,
+        make_proxy: impl FnOnce() -> Result<reqwest::Proxy, NetworkError>,
+    ) -> Result<reqwest::Client, NetworkError> {
         if let Ok(cache) = self.proxied.lock() {
-            if let Some(client) = cache.get(proxy) {
+            if let Some(client) = cache.get(&key) {
                 return Ok(client.clone());
             }
         }
-        let configured =
-            reqwest::Proxy::all(proxy).map_err(|error| NetworkError::Build(error.to_string()))?;
+        let configured = make_proxy()?;
         let client = build_client(
             &self.outgoing,
             Some(configured),
-            engine_redirect_policy(self.outgoing.max_redirects, true, self.engine_hosts.clone()),
-            Some(self.resolver.clone()),
+            engine_redirect_policy(self.outgoing.max_redirects, None, self.engine_hosts.clone()),
+            None,
         )?;
         if let Ok(mut cache) = self.proxied.lock() {
-            cache.insert(proxy.to_string(), client.clone());
+            cache.insert(key, client.clone());
         }
         Ok(client)
     }
@@ -532,7 +607,7 @@ impl Network {
                 .map_err(|_| NetworkError::Build("media fetch slots are closed".into()))?;
             (self.media_client.clone(), Some(slot))
         } else {
-            (self.client_for(proxy)?, None)
+            (self.client_for(&request.url, proxy)?, None)
         };
         let _media_slot = media_slot;
         let cache_key = cache
@@ -999,9 +1074,13 @@ mod tests {
                 Some("http://[::1"),
             )
             .await;
+        assert!(matches!(result, Err(NetworkError::Build(_))));
+        assert!(matches!(
+            network.client_for("http://example.invalid/", Some("ftp://localhost:9000")),
+            Err(NetworkError::Build(_))
+        ));
         server.abort();
         assert_eq!(calls.load(Ordering::Relaxed), 0);
-        assert!(matches!(result, Err(NetworkError::Build(_))));
     }
 
     #[tokio::test]
@@ -1013,7 +1092,10 @@ mod tests {
         for name in ["global", "engine"] {
             let app = Router::new().fallback(move || async move { name });
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            proxies.push(format!("http://{}", listener.local_addr().unwrap()));
+            proxies.push(format!(
+                "http://localhost:{}",
+                listener.local_addr().unwrap().port()
+            ));
             servers.push(tokio::spawn(async move {
                 axum::serve(listener, app).await.unwrap()
             }));
@@ -1045,6 +1127,56 @@ mod tests {
             .map(|response| response.unwrap().text().to_string())
             .collect();
         assert_eq!(bodies, ["global", "engine", "engine"]);
+    }
+
+    #[tokio::test]
+    async fn system_proxy_is_trusted_only_for_proxied_requests() {
+        use axum::Router;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let requests = calls.clone();
+        let app = Router::new().fallback(move |headers: HeaderMap| async move {
+            requests.fetch_add(1, Ordering::Relaxed);
+            headers
+                .get(reqwest::header::PROXY_AUTHORIZATION)
+                .map(|v| v.to_str().unwrap().to_owned())
+                .unwrap_or_default()
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut settings = Settings::defaults();
+        settings.outgoing.retries = 0;
+        let mut network = Network::from_settings(&settings).unwrap();
+        // Inject the same rules as HTTP_PROXY and NO_PROXY without mutating
+        // process-wide environment variables during concurrent tests.
+        network.system_proxy = Arc::new(
+            Matcher::builder()
+                .http(format!("http://a:b@localhost:{port}"))
+                .no("localhost")
+                .build(),
+        );
+        let response = network
+            .fetch(
+                EngineRequest::get("http://example.invalid/"),
+                Duration::from_secs(2),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.text(), "Basic YTpi");
+        let direct = network
+            .fetch(
+                EngineRequest::get(format!("http://localhost:{port}/")),
+                Duration::from_secs(2),
+                None,
+                None,
+            )
+            .await;
+        server.abort();
+        assert!(matches!(direct, Err(NetworkError::Transport(_))));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -1708,7 +1840,7 @@ mod tests {
             host_spacing_overrides: Vec::new(),
             host_slots: std::sync::Mutex::new(std::collections::HashMap::new()),
             media_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MEDIA)),
-            resolver: crate::fetch::validated_resolver(Vec::new()),
+            system_proxy: Arc::new(Matcher::from_system()),
             engine_hosts: Arc::new(std::collections::BTreeSet::new()),
         };
         let first = network.user_agent();
