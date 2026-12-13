@@ -13,11 +13,13 @@ def check(report: dict, baseline: dict, today: date) -> list[str]:
     if baseline['findings'] and today >= date.fromisoformat(baseline['expires']):
         errors.append('known-finding baseline expired; review tracked findings')
     for entry in report['vulnerabilities']['list']:
-        errors.append('vulnerability: ' + entry['advisory']['id'])
+        advisory = entry.get('advisory') or {}
+        errors.append('vulnerability: ' + (advisory.get('id') or 'unknown'))
     known = {(item['id'], item['kind'], item['package'], item['version']) for item in baseline['findings']}
     for kind, entries in report['warnings'].items():
         for entry in entries:
-            finding = (entry['advisory']['id'], kind, entry['package']['name'], entry['package']['version'])
+            advisory = entry.get('advisory') or {}
+            finding = (advisory.get('id') or 'none', kind, entry['package']['name'], entry['package']['version'])
             print('audit warning:', ' / '.join(finding))
             if finding not in known:
                 errors.append('new warning: ' + ' / '.join(finding))
