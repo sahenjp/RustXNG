@@ -2739,6 +2739,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "http-body-util",
+ "hyper-util",
  "mongodb",
  "mysql",
  "percent-encoding",

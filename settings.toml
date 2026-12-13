@@ -188,10 +188,11 @@ using_tor_proxy = false
 
 # 上流へ出るときのプロキシ。指定した scheme のリクエストがこのプロキシを通る。
 # 認可された社内・運用ネットワークに接続する場合の設定。検索元の制限・規約を回避するために使わない。
-# 注意: 現状は全エンジン共通で、エンジン個別の指定には未対応。
+# 検索には社内アドレスのプロキシも使えます。接続先を検証する信頼済みのプロキシを指定してください。
+# エンジンごとの proxy 設定を優先します。共通設定がなければ環境変数と NO_PROXY を参照します。
 # [outgoing.proxies]
-# https = "socks5h://127.0.0.1:9050"
-# http = "socks5h://127.0.0.1:9050"
+# all = "http://proxy.example:3128"
+# プロトコル別に指定する場合は all の代わりに http と https を使います。
 
 # Response cache.
 # backend = "memory" keeps entries inside the process; backend = "valkey"
