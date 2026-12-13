@@ -505,6 +505,44 @@ impl Searcher {
         selected
     }
 
+    /// Reorder the selected engines best first by their routing score
+    /// (health + latency). The sort is stable, so registry order is kept
+    /// inside one score band; no engine is dropped.
+    fn rank_engines_by_health(&self, engines: &mut [EngineHandle]) {
+        let names: Vec<String> = engines
+            .iter()
+            .map(|engine| engine.name().to_string())
+            .collect();
+        let ranked = self.states.rank_engines(&names, &self.settings.search);
+        let position: std::collections::HashMap<String, usize> = ranked
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| (name, index))
+            .collect();
+        engines.sort_by_key(|engine| position.get(engine.name()).copied().unwrap_or(usize::MAX));
+    }
+
+    /// Healthy engines of the default selection that a failed run did not
+    /// try yet, best first. This is the automatic fallback when every
+    /// selected engine failed or was skipped (suspended, circuit open).
+    fn fallback_engines(&self, request: &SearchRequest, tried: &[String]) -> Vec<EngineHandle> {
+        let mut default_request = request.clone();
+        default_request.engines = Vec::new();
+        default_request.query.engine_refs = Vec::new();
+        let candidates = self.select_engines(&default_request);
+        let mut backups: Vec<EngineHandle> = candidates
+            .into_iter()
+            .filter(|engine| {
+                let name = engine.name();
+                !tried.iter().any(|tried| tried.eq_ignore_ascii_case(name))
+                    && engine.is_applicable(&request.query)
+                    && self.states.is_available(name)
+            })
+            .collect();
+        self.rank_engines_by_health(&mut backups);
+        backups
+    }
+
     fn index_is_selected(&self, request: &SearchRequest, name: &str) -> bool {
         if request
             .disabled_engines
@@ -695,6 +733,12 @@ impl Searcher {
         // engine failure.
         engines.retain(|engine| engine.is_applicable(&request.query));
 
+        // Adaptive routing: healthiest engines first. Degraded or slow
+        // engines stay in the set — as fallback — but move to the back, so
+        // the staged and bounded strategies spend their first tiers on
+        // providers that are actually answering.
+        self.rank_engines_by_health(&mut engines);
+
         // All providers share one deadline; completed results are retained.
         // `try_from_secs_f64` keeps an unrepresentable configured value
         // (settings validation normally rejects those) from panicking here.
@@ -788,6 +832,38 @@ impl Searcher {
             outcome.weight *= ROUTED_WEIGHT;
             outcome
         }));
+
+        // Automatic fallback: when every engine that ran failed or was
+        // skipped (suspended, circuit open), retry once with the healthy
+        // engines of the default selection that this run did not try.
+        // Requests pinned to a local index never fall back to the network.
+        let pinned_local = request
+            .explicit_engines()
+            .iter()
+            .any(|name| is_local_source(name));
+        let any_results = outcomes
+            .iter()
+            .any(|outcome| outcome.items.as_ref().is_ok_and(|items| !items.is_empty()));
+        if !any_results && !request.strict_engines && !pinned_local {
+            let tried: Vec<String> = outcomes
+                .iter()
+                .map(|outcome| outcome.engine.clone())
+                .collect();
+            let backups = self.fallback_engines(&request, &tried);
+            if !backups.is_empty() {
+                tracing::debug!(
+                    engines = ?backups.iter().map(|engine| engine.name().to_string()).collect::<Vec<_>>(),
+                    "every selected engine failed, falling back to healthy backups"
+                );
+                let backup_outcomes = futures::future::join_all(
+                    backups
+                        .iter()
+                        .map(|engine| self.run_engine_catching(engine, &request, deadline)),
+                )
+                .await;
+                outcomes.extend(backup_outcomes);
+            }
+        }
 
         // Staged searches did not start the lookup while running.
         for outcome in &outcomes {
@@ -1160,8 +1236,15 @@ impl Searcher {
             };
         }
 
-        // engine ごとの timeout は残り時間で上限を切る。締め切りを過ぎていれば走らせない。
-        let Some(timeout) = engine_budget(engine.timeout(), deadline, Instant::now()) else {
+        // engine ごとの timeout は観測レイテンシから動的に決め、残り時間で上限を切る。
+        // 締め切りを過ぎていれば走らせない。
+        let now = Instant::now();
+        let Some(timeout) = adaptive_engine_budget(
+            self.states.latency_ewma(&name),
+            engine.timeout(),
+            deadline,
+            now,
+        ) else {
             return EngineOutcome {
                 engine: name,
                 weight,
@@ -1364,10 +1447,10 @@ impl Searcher {
     ) -> Vec<EngineOutcome> {
         let tier = self.settings.search.staged_tier.max(1);
         let target = self.settings.search.staged_min_results.max(1);
-        let ordered = self.order_engines_by_health(engines);
+        // `engines` arrives already ranked best first by `search_inner`.
         let mut outcomes = Vec::new();
         let mut collected = 0usize;
-        for chunk in ordered.chunks(tier) {
+        for chunk in engines.chunks(tier) {
             if Instant::now() >= deadline {
                 break;
             }
@@ -1388,40 +1471,6 @@ impl Searcher {
             }
         }
         outcomes
-    }
-
-    /// Order engines for the staged strategy.
-    ///
-    /// Proven engines (requests with results) go first, fastest first; engines
-    /// that have not been tried yet keep their registry order; engines that
-    /// failed or are suspended go last.
-    fn order_engines_by_health(&self, engines: &[EngineHandle]) -> Vec<EngineHandle> {
-        use std::collections::HashMap;
-        let mut ranks: HashMap<String, (u8, u64)> = HashMap::new();
-        for snapshot in self.states.snapshot() {
-            let stats = &snapshot.stats;
-            let rank = if snapshot.suspended {
-                3
-            } else if snapshot.circuit == CircuitState::Open {
-                // The circuit skips it anyway; do not spend a tier on it.
-                4
-            } else if stats.requests == 0 {
-                1
-            } else if stats.results > 0 {
-                0
-            } else {
-                2
-            };
-            let millis = if stats.requests == 0 {
-                0
-            } else {
-                (stats.average_time() * 1000.0) as u64
-            };
-            ranks.insert(snapshot.engine, (rank, millis));
-        }
-        let mut ordered: Vec<EngineHandle> = engines.to_vec();
-        ordered.sort_by_key(|engine| ranks.get(engine.name()).copied().unwrap_or((1, 0)));
-        ordered
     }
 
     /// Fetch readable page text for the first few results (raw content).
@@ -1857,6 +1906,35 @@ fn engine_budget(engine_timeout: Duration, deadline: Instant, now: Instant) -> O
         return None;
     }
     Some(engine_timeout.min(remaining))
+}
+
+/// An engine that answered within the latency EWMA usually answers within
+/// this multiple of it; the engine's own timeout stays the ceiling.
+const ADAPTIVE_TIMEOUT_FACTOR: f64 = 2.0;
+
+/// Lower clamp of the adaptive per-engine timeout, so a fast engine is not
+/// cut off before it can answer.
+const MIN_ADAPTIVE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Adaptive per-engine timeout: the observed latency EWMA scaled by
+/// [`ADAPTIVE_TIMEOUT_FACTOR`], clamped into `[MIN_ADAPTIVE_TIMEOUT,
+/// engine_timeout]` (an engine timeout below the floor is its own floor),
+/// and finally cut by the whole-search deadline through [`engine_budget`].
+/// `ewma_secs == 0` (the engine never answered) keeps the engine's own
+/// timeout. Returns `None` when the deadline has already passed.
+fn adaptive_engine_budget(
+    ewma_secs: f64,
+    engine_timeout: Duration,
+    deadline: Instant,
+    now: Instant,
+) -> Option<Duration> {
+    let adaptive = if ewma_secs > 0.0 {
+        Duration::try_from_secs_f64(ewma_secs * ADAPTIVE_TIMEOUT_FACTOR).unwrap_or(engine_timeout)
+    } else {
+        engine_timeout
+    };
+    let floor = MIN_ADAPTIVE_TIMEOUT.min(engine_timeout);
+    engine_budget(adaptive.clamp(floor, engine_timeout), deadline, now)
 }
 
 #[cfg(test)]
@@ -2848,6 +2926,108 @@ mod orchestration_tests {
         );
     }
 
+    /// No observation yet: the engine's own timeout stays the ceiling.
+    #[test]
+    fn adaptive_budget_without_observations_uses_the_engine_timeout() {
+        let now = Instant::now();
+        assert_eq!(
+            adaptive_engine_budget(
+                0.0,
+                Duration::from_secs(4),
+                now + Duration::from_secs(30),
+                now
+            ),
+            Some(Duration::from_secs(4))
+        );
+    }
+
+    /// The observed latency scaled by the safety factor decides the budget.
+    #[test]
+    fn adaptive_budget_scales_with_the_observed_latency() {
+        let now = Instant::now();
+        assert_eq!(
+            adaptive_engine_budget(
+                1.0,
+                Duration::from_secs(4),
+                now + Duration::from_secs(30),
+                now
+            ),
+            Some(Duration::from_secs(2)),
+            "ewma 1.0s * factor 2.0"
+        );
+    }
+
+    /// A fast engine is not cut below the safe floor.
+    #[test]
+    fn adaptive_budget_clamps_to_the_floor() {
+        let now = Instant::now();
+        assert_eq!(
+            adaptive_engine_budget(
+                0.05,
+                Duration::from_secs(4),
+                now + Duration::from_secs(30),
+                now
+            ),
+            Some(MIN_ADAPTIVE_TIMEOUT),
+            "ewma 0.05s * 2.0 = 0.1s is below the floor"
+        );
+    }
+
+    /// A slow engine never gets more than its own configured timeout.
+    #[test]
+    fn adaptive_budget_is_capped_by_the_engine_timeout() {
+        let now = Instant::now();
+        assert_eq!(
+            adaptive_engine_budget(
+                30.0,
+                Duration::from_secs(4),
+                now + Duration::from_secs(60),
+                now
+            ),
+            Some(Duration::from_secs(4))
+        );
+    }
+
+    /// An engine timeout below the floor is its own floor.
+    #[test]
+    fn adaptive_budget_below_the_floor_uses_the_engine_timeout() {
+        let now = Instant::now();
+        assert_eq!(
+            adaptive_engine_budget(
+                0.01,
+                Duration::from_millis(200),
+                now + Duration::from_secs(30),
+                now
+            ),
+            Some(Duration::from_millis(200))
+        );
+    }
+
+    /// The whole-search deadline still cuts the adaptive budget short, and a
+    /// passed deadline means the engine does not run at all.
+    #[test]
+    fn adaptive_budget_respects_the_search_deadline() {
+        let now = Instant::now();
+        assert_eq!(
+            adaptive_engine_budget(
+                1.0,
+                Duration::from_secs(4),
+                now + Duration::from_millis(300),
+                now
+            ),
+            Some(Duration::from_millis(300))
+        );
+        assert_eq!(
+            adaptive_engine_budget(
+                1.0,
+                Duration::from_secs(4),
+                now,
+                now + Duration::from_millis(1)
+            ),
+            None
+        );
+    }
+
     /// Below the result target the search keeps waiting: a category with few
     /// engines must not answer with nothing just because one engine is slow.
     #[tokio::test]
@@ -2917,6 +3097,155 @@ mod orchestration_tests {
         assert!(response.results.is_empty());
         assert_eq!(response.unresponsive_engines.len(), 1);
         assert_eq!(response.unresponsive_engines[0].engine, "broken");
+    }
+
+    /// Health-aware ranking: a degraded engine moves behind a healthy one in
+    /// the run order instead of ahead of it.
+    #[tokio::test]
+    async fn degraded_engines_run_behind_healthy_ones() {
+        let searcher = searcher(vec![
+            FakeEngine::build("bad", &["general"], 2, false),
+            FakeEngine::build("good", &["general"], 2, false),
+        ]);
+        // Degrade "bad" (two soft failures suspend it briefly) and make
+        // "good" look fast and healthy.
+        searcher
+            .states
+            .record_failure("bad", FailureKind::Other, &searcher.settings.search);
+        searcher
+            .states
+            .record_failure("bad", FailureKind::Other, &searcher.settings.search);
+        searcher.states.record_success(
+            "good",
+            2,
+            Duration::from_millis(40),
+            &searcher.settings.search,
+        );
+
+        let request = SearchRequest::new(query("cats", &searcher.registry));
+        let response = searcher.search(request).await;
+        assert_eq!(
+            response.engines.first().map(String::as_str),
+            Some("good"),
+            "the healthy engine is ranked first, got {response:?}"
+        );
+        assert!(
+            response.engines.contains(&"bad".to_string()),
+            "the degraded engine still ran as fallback"
+        );
+    }
+
+    /// Automatic fallback: when the pinned primary fails, a healthy engine of
+    /// the default selection answers instead.
+    #[tokio::test]
+    async fn a_failed_primary_falls_back_to_a_healthy_backup() {
+        let searcher = searcher(vec![
+            FakeEngine::build("primary", &["general"], 0, true),
+            FakeEngine::build("backup", &["general"], 3, false),
+        ]);
+        let mut request = SearchRequest::new(query("cats", &searcher.registry));
+        request.engines = vec!["primary".to_string()];
+
+        let response = searcher.search(request).await;
+        assert!(response.error.is_none());
+        assert_eq!(response.results.len(), 3, "the backup engine answered");
+        assert!(response.engines.contains(&"backup".to_string()));
+        assert!(
+            response
+                .unresponsive_engines
+                .iter()
+                .any(|engine| engine.engine == "primary"),
+            "the failed primary is still reported"
+        );
+    }
+
+    /// A circuit-broken primary is skipped and the healthy backup answers.
+    #[tokio::test]
+    async fn a_circuit_broken_primary_falls_back_to_a_healthy_backup() {
+        let mut searcher = searcher(vec![
+            FakeEngine::build("primary", &["general"], 0, false),
+            FakeEngine::build("backup", &["general"], 2, false),
+        ]);
+        searcher.settings = Arc::new({
+            let mut settings = (*searcher.settings).clone();
+            settings.search.circuit = crate::settings::CircuitSettings {
+                window: 2,
+                minimum_samples: 2,
+                failure_ratio: 1.0,
+                ..Default::default()
+            };
+            settings
+        });
+        // Open the primary's circuit.
+        searcher
+            .states
+            .record_failure("primary", FailureKind::Timeout, &searcher.settings.search);
+        searcher
+            .states
+            .record_failure("primary", FailureKind::Timeout, &searcher.settings.search);
+
+        let mut request = SearchRequest::new(query("cats", &searcher.registry));
+        request.engines = vec!["primary".to_string()];
+        let response = searcher.search(request).await;
+        assert_eq!(response.results.len(), 2, "the backup engine answered");
+        assert!(response.engines.contains(&"backup".to_string()));
+        let primary = response
+            .unresponsive_engines
+            .iter()
+            .find(|engine| engine.engine == "primary")
+            .expect("the skipped primary is reported");
+        assert!(
+            primary.error_type.contains("circuit"),
+            "the circuit skip is the reported reason, got {}",
+            primary.error_type
+        );
+    }
+
+    /// No fallback when the primary answered: the backup is not queried.
+    #[tokio::test]
+    async fn a_successful_primary_does_not_trigger_fallback() {
+        let searcher = searcher(vec![
+            FakeEngine::build("primary", &["general"], 2, false),
+            FakeEngine::build("backup", &["general"], 3, false),
+        ]);
+        let mut request = SearchRequest::new(query("cats", &searcher.registry));
+        request.engines = vec!["primary".to_string()];
+
+        let response = searcher.search(request).await;
+        assert_eq!(response.results.len(), 2);
+        assert!(
+            !response.engines.contains(&"backup".to_string()),
+            "the backup must not run when the primary answered"
+        );
+    }
+
+    /// Strict requests keep SearXNG semantics: no silent fallback.
+    #[tokio::test]
+    async fn strict_requests_do_not_fall_back() {
+        let searcher = searcher(vec![
+            FakeEngine::build("primary", &["general"], 0, true),
+            FakeEngine::build("backup", &["general"], 3, false),
+        ]);
+        let mut request = SearchRequest::new(query("cats", &searcher.registry));
+        request.engines = vec!["primary".to_string()];
+        request.strict_engines = true;
+
+        let response = searcher.search(request).await;
+        assert!(response.results.is_empty());
+        assert!(!response.engines.contains(&"backup".to_string()));
+    }
+
+    /// A request pinned to the local index never falls back to the network.
+    #[tokio::test]
+    async fn a_local_index_request_does_not_fall_back_to_network_engines() {
+        let (directory, searcher) =
+            with_local_index(vec![FakeEngine::build("web", &["general"], 5, false)]);
+        let request = SearchRequest::new(query("!local_index needle", &searcher.registry));
+        let response = searcher.search(request).await;
+        assert!(response.error.is_none());
+        assert_eq!(response.engines, ["local_index"]);
+        assert_eq!(response.results.len(), 1);
+        drop(directory);
     }
 
     #[tokio::test]
