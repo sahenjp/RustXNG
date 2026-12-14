@@ -40,18 +40,46 @@ agreement = consensus_weight * consensus * normalized_rrf
 エンティティを合わせ、重複を除いた集合である。
 
 ```text
-text_match = text_match_weight * (coverage(terms) + 0.2 * coverage(focus))
+text_match = text_match_weight * (coverage(terms) + 0.2 * focus_coverage + 0.15 * expansion + 0.15 * balance)
 freshness = text_match * recency_weight * 2^(-age_days / 30)
 spam_penalty = text_match_weight * (content_flag + 0.5 * domain_flag)
 ```
 
-- 既定の重みは 0.1 で、テキスト一致だけで最大 0.12 点を加える。
+- 既定の重みは 0.1 で、テキスト一致だけで最大 0.15 点を加える
+  （`coverage(terms)` 最大 1.0、`0.2 * focus_coverage` 最大 0.2、
+  `0.15 * expansion` 最大 0.15、`0.15 * balance` 最大 0.15）。
   重みを 0 にすると、この 3 項がすべて 0 になる。
+- `focus_coverage` は `focus` の平均だが、`ranking_hints` の対訳概念に含まれる
+  2 文字のラテン語略語（`ai` や `ml` など）には部分文字列一致を使わず、
+  `contains_concept`（英数字・`_` の境界判定）で `email` や `html` への誤一致を防ぐ。
 - 新しさを求める検索（`Freshness::Recent`）では `recency_weight` が 1、
   それ以外では 0.5 になる。公開日が欠落、解析不能、未来のいずれかなら加点しない。
 - 3 文字以上の同じ語が 4 回以上連続すると、タイトルまたはスニペット先頭 600 文字では
   `content_flag`、ホスト名のラベル内では `domain_flag` が 1 になる。
   それ以外は 0 とし、`xn--` で始まるラベルは検査から除く。
+
+### 有界な概念展開と質問分解（`QueryUnderstanding::ranking_hints`）
+
+`src/query.rs` の `ranking_hints` は**ローカル採点専用の補助信号**であり、
+外部検索エンジンへ送る検索語（`query.normalized`）は一切書き換えない。
+
+- **拒否条件（ヒント生成の停止）**: クエリが 512 バイトを超える場合、
+  空白・`?`・`？`・`,`・`、` 以外の記号（引用符、`-`、`site:`、`!`、`::`、
+  `()`、`_` など）を含む場合、または小文字化トークンに `not` / `or` /
+  `without` / `except`、あるいは大文字の `AND` を含む場合は、演算子だけを
+  落として除外語を復活させないため、`expansion` と `balance` の両方を 0 にする。
+- **有界な概念展開（`expansion`）**: 定義済み 10 グループの対訳・略語表
+  （日・英・韓・略語）から一致した概念を最大 4 件まで採る。各概念グループ内で
+  タイトル（0.7）＋スニペット先頭 600 文字（0.3）の境界付き一致 `evidence` の
+  最大値だけを採るため、1 ページに複数言語の表記が並んでも 1 概念 1 票を超えることはない。
+- **質問分解による均衡評価（`balance`）**: `?` / `？` 区切り、または
+  `" and "` で連結された英語疑問詞節（`how` / `what` / `where` / `when` /
+  `why` / `which` / `who`）が 2〜4 節ある場合のみ分解する。日韓の `?` / `？`
+  節では末尾の助詞・語尾（`とは` / `は` / `ですか` / `인가요` / `은` / `는`）を
+  除いた 2 文字以上の主題語を取り、英語疑問詞節では長さ 3 以上・ストップワード外の
+  語を 1〜8 語取る。全節に共通する共有主語は除き、固有語が残らない節があれば
+  分解を取り消す。採点時は各副質問の平均 `evidence` の**最小値**を採るため、
+  片方の質問だけを繰り返す候補は加点されない。
 
 ## 重複排除（`search.dedup_fuzzy`）
 
@@ -70,6 +98,28 @@ spam_penalty = text_match_weight * (content_flag + 0.5 * domain_flag)
   `merge_result` の規則に従う。
 - 既定 `dedup_fuzzy = true`。false で従来の URL 正規化だけに戻る
   （オフライン回帰の基準側はこの設定）。
+
+## エンジン間の相対品質重み付けと限界（`weight_by_quality`）
+
+`src/aggregator.rs` の `weight_by_quality` と `src/engine/state.rs` の
+`observe_quality` は、複数エンジンを統合する通常検索（`!single_source && !site_retry_done`）
+でのみ、各エンジンの有機検索結果先頭最大 5 件の `relevance_score` 平均を比較する。
+
+- **循環の回避と遅延更新**: `relevance_score` はエンジン重み・位置融合・推定意図から
+  独立して計算する。統合時の重みには過去の観測のみに基づく倍率
+  `1.0 + 0.1 * relative_quality` を先に掛け、その後に今回の平均との差
+  （`[-1.0, 1.0]` にクランプ）を平滑化係数 0.2 の EWMA へ記録する。
+- **変化幅の制限**: 初回比較時の重み倍率は常に `1.0`、1 回の比較が次回へ与える変化は
+  最大 ±2%、累積の重み倍率も `[0.9, 1.1]`（最大 ±10%）に制限される。深掘りページ
+  （`deep_pages`）は初回パスの重みを引き継ぐ。
+- **限界・適用外**:
+  - `relative_quality` は統合時の結果重みにのみ作用し、`EngineStates::routing_score`
+    による事前ルーティング順には影響しない。
+  - 比較対象は `relevance_score`（語一致・URL 深さ・識別子）の相対差であり、
+    内容の正確さや外部検索元の絶対品質は測れない。
+  - 単一エンジン指定、サイト再検索、`site_routes` による名指し専用追加検索、
+    比較可能な有効エンジンが 2 つ未満の場合、および 0 件応答（`empty_result_limit`
+    の休止ポリシー側で扱う）では更新も調整も行わない。
 
 ## 設定の検証
 
