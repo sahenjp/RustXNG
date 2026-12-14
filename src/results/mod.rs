@@ -2210,6 +2210,46 @@ mod tests {
     }
 
     #[test]
+    fn merged_scoring_rewards_aliases_and_balanced_answers_only_when_enabled() {
+        let shipped = crate::settings::Settings::defaults().search;
+        let options = RankingOptions {
+            relevance: shipped.relevance_weight,
+            authority: shipped.authority_weight,
+            consensus: shipped.consensus_weight,
+            text_match: shipped.text_match_weight,
+        };
+        for (text, first, second) in [
+            ("AI", "Email", "Artificial intelligence"),
+            ("機械学習", "Statistics", "Machine learning"),
+            ("가격", "Overview", "Pricing"),
+            (
+                "How to bake bread and how to brew coffee?",
+                "Bake bread",
+                "Bread coffee",
+            ),
+        ] {
+            let query = crate::query::QueryUnderstanding::analyze(text);
+            let rank = |analyze: bool, weights: &RankingOptions| {
+                let mut container = ResultContainer::new();
+                container.extend("a", 1.0, vec![result("https://a.test/x", first)]);
+                container.extend("b", 0.999, vec![result("https://b.test/y", second)]);
+                container.close_with_understanding(
+                    |_| 1.0,
+                    &query_terms(text),
+                    text,
+                    weights,
+                    analyze.then_some(&query),
+                    |_, _| {},
+                );
+                container.ordered()[0].title.clone()
+            };
+            assert_eq!(rank(false, &options), first, "{text}");
+            assert_eq!(rank(true, &options), second, "{text}");
+            assert_eq!(rank(true, &RankingOptions::default()), first, "{text}");
+        }
+    }
+
+    #[test]
     fn the_default_terms_do_not_reorder_position_fusion() {
         let shipped = crate::settings::Settings::defaults().search;
         let build = || {

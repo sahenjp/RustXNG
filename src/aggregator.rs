@@ -105,6 +105,27 @@ impl SearchRequest {
         }
     }
 
+    /// The script detector returns "en" for *any* unrecognized script.
+    /// Only a requested locale or a positive script match is evidence.
+    fn prefers_language_support(&self, inferred: &str) -> bool {
+        let requested = self.query.languages.first().map(String::as_str);
+        let locale = match requested {
+            Some("all") => return false,
+            Some("auto") => "",
+            Some(language) => language,
+            None if !self.locale.is_empty() => &self.locale,
+            None if self.language != inferred => &self.language,
+            None => "",
+        };
+        if locale.is_empty() || locale == "auto" {
+            return matches!(inferred, "ja" | "ko");
+        }
+        let tag = locale.replace('_', "-");
+        crate::locales::LOCALE_TAGS
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(&tag))
+    }
+
     fn explicit_engines(&self) -> Vec<String> {
         if self.engines.is_empty() {
             self.query.engine_ref_names()
@@ -505,9 +526,14 @@ impl Searcher {
         selected
     }
 
-    /// The stable health sort keeps intent preferences only on equal scores.
+    /// The stable health sort keeps language and intent preferences only on equal scores.
     /// Start with the selected set so a preference cannot add a provider.
-    fn rank_engines_by_health(&self, engines: &mut [EngineHandle], intent: SearchIntent) {
+    fn rank_engines_by_health(
+        &self,
+        engines: &mut [EngineHandle],
+        intent: SearchIntent,
+        prefer_language: bool,
+    ) {
         use crate::categories::{CODE, IT, NEWS, PACKAGES, QA, REPOSITORIES, SCIENCE};
         let preferred: &[&str] = match intent {
             SearchIntent::CodeTechnical => &[IT, CODE, REPOSITORIES, PACKAGES, QA],
@@ -515,11 +541,15 @@ impl Searcher {
             SearchIntent::Factual => &[SCIENCE],
             SearchIntent::Navigational | SearchIntent::Informational => &[],
         };
-        if !preferred.is_empty() {
+        if prefer_language || !preferred.is_empty() {
             engines.sort_by_cached_key(|engine| {
-                !engine.categories().iter().any(|category| {
+                let matches_intent = engine.categories().iter().any(|category| {
                     preferred.contains(&crate::categories::normalize(category).as_str())
-                })
+                });
+                (
+                    prefer_language && !engine.language_support(),
+                    !matches_intent,
+                )
             });
         }
         let names: Vec<String> = engines
@@ -533,6 +563,42 @@ impl Searcher {
             .map(|(index, name)| (name, index))
             .collect();
         engines.sort_by_key(|engine| position.get(engine.name()).copied().unwrap_or(usize::MAX));
+    }
+
+    /// Compare a bounded sample of organic hits. Raw relevance is independent
+    /// of engine weight, position fusion and inferred intent, so the ranking
+    /// cannot reward itself. Empty answers are handled by the rest policy.
+    fn weight_by_quality(&self, outcomes: &mut [EngineOutcome], terms: &[String]) {
+        if terms.is_empty() || outcomes.len() < 2 {
+            return;
+        }
+        let mut samples = Vec::new();
+        for outcome in outcomes {
+            let Ok(items) = &outcome.items else { continue };
+            let mut sum = 0.0;
+            let mut count = 0;
+            for result in items
+                .iter()
+                .filter_map(|item| match item {
+                    EngineItem::Result(result) => Some(result),
+                    _ => None,
+                })
+                .take(5)
+            {
+                sum += crate::results::relevance_score(result, terms);
+                count += 1;
+            }
+            if count > 0 {
+                samples.push((outcome, sum / f64::from(count)));
+            }
+        }
+        if samples.len() < 2 {
+            return;
+        }
+        let mean = samples.iter().map(|(_, score)| score).sum::<f64>() / samples.len() as f64;
+        for (outcome, score) in samples {
+            outcome.weight *= self.states.observe_quality(&outcome.engine, score - mean);
+        }
     }
 
     fn index_is_selected(&self, request: &SearchRequest, name: &str) -> bool {
@@ -732,7 +798,11 @@ impl Searcher {
         // engines stay in the set — as fallback — but move to the back, so
         // the staged and bounded strategies spend their first tiers on
         // providers that are actually answering.
-        self.rank_engines_by_health(&mut engines, understanding.intent);
+        self.rank_engines_by_health(
+            &mut engines,
+            understanding.intent,
+            request.prefers_language_support(&understanding.language),
+        );
 
         // All providers share one deadline; completed results are retained.
         // `try_from_secs_f64` keeps an unrepresentable configured value
@@ -822,6 +892,13 @@ impl Searcher {
                 }
             };
         let (mut outcomes, extra_outcomes) = futures::join!(main, extra);
+        let query_terms = crate::results::query_terms(&request.query.query_text());
+        let single_source = request.is_single_source();
+        // Named routes search different terms. Compare only providers that
+        // answered the same main query, once per search, before fusion.
+        if !single_source && !request.site_retry_done {
+            self.weight_by_quality(&mut outcomes, &query_terms);
+        }
         // The query named these sources: their own results are what was asked for.
         outcomes.extend(extra_outcomes.into_iter().map(|mut outcome| {
             outcome.weight *= ROUTED_WEIGHT;
@@ -838,10 +915,10 @@ impl Searcher {
 
         // Remember which engines answered before the outcomes are consumed;
         // the deep-page pass only asks those again.
-        let healthy: Vec<String> = outcomes
+        let healthy: BTreeMap<String, f64> = outcomes
             .iter()
             .filter(|outcome| outcome.items.is_ok())
-            .map(|outcome| outcome.engine.clone())
+            .map(|outcome| (outcome.engine.clone(), outcome.weight))
             .collect();
 
         let mut container = ResultContainer::new();
@@ -868,10 +945,10 @@ impl Searcher {
         // Extra result pages: coverage, not ranking, is what limits recall for
         // documentation questions, so page 2 is worth fetching when asked for.
         let deep_pages = self.settings.search.deep_pages;
-        if deep_pages > 0 && !request.is_single_source() && Instant::now() < deadline {
+        if deep_pages > 0 && !single_source && Instant::now() < deadline {
             let paging: Vec<EngineHandle> = engines
                 .iter()
-                .filter(|engine| engine.paging() && healthy.contains(&engine.name().to_string()))
+                .filter(|engine| engine.paging() && healthy.contains_key(engine.name()))
                 .cloned()
                 .collect();
             for extra in 1..=deep_pages {
@@ -888,17 +965,20 @@ impl Searcher {
                 .await;
                 for outcome in page_outcomes {
                     if let Ok(items) = outcome.items {
-                        container.extend_from_page(&outcome.engine, outcome.weight, items, extra);
+                        container.extend_from_page(
+                            &outcome.engine,
+                            healthy[&outcome.engine],
+                            items,
+                            extra,
+                        );
                     }
                 }
             }
         }
 
-        let query_terms = crate::results::query_terms(&request.query.query_text());
         // Relevance re-ranking only applies when the response merges several
         // engines (the general search). A single pinned engine keeps the
         // engine's own order, which preserves exact SearXNG overlap@10.
-        let single_source = request.is_single_source();
         let relevance_weight = if single_source {
             0.0
         } else {
@@ -2197,6 +2277,70 @@ mod orchestration_tests {
                 query_range
             );
         }
+    }
+
+    #[tokio::test]
+    async fn staged_language_preference_respects_scope_and_neutral_fallback() {
+        for (text, locale, expected) in [
+            ("ocean tides", "", "plain"),
+            ("海の潮汐", "", "localized"),
+            ("바다 조수", "", "localized"),
+            ("ocean tides", "fr_CA", "localized"),
+            ("海の潮汐", "unknown", "plain"),
+            ("海の潮汐", "all", "plain"),
+        ] {
+            let mut localized = FakeEngine::build("localized", &["general"], 1, false);
+            Arc::get_mut(&mut localized).unwrap().meta.language_support = true;
+            let mut searcher = searcher(vec![
+                FakeEngine::build("plain", &["general"], 1, false),
+                localized,
+                FakeEngine::build("excluded", &["general"], 1, false),
+            ]);
+            let settings = &mut Arc::make_mut(&mut searcher.settings).search;
+            settings.staged_tier = 1;
+            settings.staged_min_results = 1;
+            let mut query = query(text, &searcher.registry);
+            query.locale = locale.into();
+            let mut request = SearchRequest::new(query);
+            request.engines = vec!["plain".into(), "localized".into()];
+            request.strict_engines = true;
+            request.strategy = crate::settings::SearchStrategy::Staged;
+            assert_eq!(
+                searcher.search(request).await.engines,
+                [expected],
+                "{text} {locale}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn comparable_hits_adjust_fusion_even_when_intent_is_misleading() {
+        let mut waves = FakeEngine::build("waves", &["general", "science"], 1, false);
+        Arc::get_mut(&mut waves).unwrap().meta.weight = 2.0;
+        let mut headlines = FakeEngine::build("headlines", &["general", "news"], 1, false);
+        Arc::get_mut(&mut headlines).unwrap().meta.weight = 2.0;
+        let mut searcher = searcher(vec![waves, headlines]);
+        let settings = &mut Arc::make_mut(&mut searcher.settings).search;
+        settings.relevance_weight = 0.0;
+        settings.authority_weight = 0.0;
+        settings.consensus_weight = 0.0;
+        settings.text_match_weight = 0.0;
+        let mut request = SearchRequest::new(query("breaking waves", &searcher.registry));
+        request.engines = vec!["waves".into(), "headlines".into()];
+        request.strict_engines = true;
+        let cold = searcher.search(request.clone()).await;
+        assert_eq!(cold.engines[0], "headlines");
+        assert_eq!(cold.results.len(), 2);
+        assert!(cold.results.iter().all(|hit| hit.score == 2.0));
+
+        let warm = searcher.search(request.clone()).await;
+        assert_eq!(warm.results[0].engine, "waves");
+        assert!(warm.results[0].score > 2.0 && warm.results[0].score <= 2.04);
+        assert!(warm.results[1].score < 2.0 && warm.results[1].score >= 1.96);
+        request.engines = vec!["waves".into()];
+        let pinned = searcher.search(request).await;
+        assert_eq!(pinned.engines, ["waves"]);
+        assert_eq!(pinned.results[0].score, 2.0);
     }
 
     #[tokio::test]

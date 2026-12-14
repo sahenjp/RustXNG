@@ -266,6 +266,9 @@ fn observe_circuit(state: &mut EngineState, failed: bool, counted: bool, setting
 
 #[derive(Debug, Clone, Default)]
 struct EngineState {
+    /// Smoothed relevance relative to peers answering the same queries.
+    /// Zero is neutral, including before the first comparable response.
+    relative_quality: f64,
     consecutive_failures: u64,
     /// Successful answers that carried no results. An engine that keeps
     /// answering nothing is costing every search its timeout for free.
@@ -481,6 +484,16 @@ impl EngineStates {
             .collect();
         scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         scored.into_iter().map(|(_, engine)| engine).collect()
+    }
+
+    /// Use only prior observations for this merge. The first comparison
+    /// adjusts the next weight by at most 2%, and the total by at most 10%.
+    pub(crate) fn observe_quality(&self, engine: &str, difference: f64) -> f64 {
+        self.with_state(engine, |state| {
+            let factor = 1.0 + 0.1 * state.relative_quality;
+            state.relative_quality += 0.2 * (difference.clamp(-1.0, 1.0) - state.relative_quality);
+            factor
+        })
     }
 
     /// Record a successful request.
@@ -1256,6 +1269,22 @@ mod tests {
             .unwrap();
         assert!(!snap.suspended);
         assert!(snap.suspension_reason.is_none());
+    }
+
+    #[test]
+    fn quality_is_bounded_and_can_recover_without_changing_health() {
+        let states = EngineStates::new();
+        let settings = Search::default();
+        let health = states.routing_score("eng", &settings);
+        assert_eq!(states.observe_quality("eng", -1.0), 1.0);
+        for _ in 0..100 {
+            assert!((0.9..1.0).contains(&states.observe_quality("eng", -1.0)));
+        }
+        for _ in 0..100 {
+            assert!((0.9..=1.1).contains(&states.observe_quality("eng", 1.0)));
+        }
+        assert!(states.observe_quality("eng", 0.0) > 1.09);
+        assert_eq!(states.routing_score("eng", &settings), health);
     }
 
     #[test]

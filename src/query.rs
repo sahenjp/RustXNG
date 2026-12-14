@@ -667,6 +667,147 @@ impl QueryUnderstanding {
     }
 }
 
+/// Local ranking hints only. Never substitute these terms into an engine request.
+#[derive(Default, Debug, PartialEq)]
+pub(crate) struct RankingHints {
+    pub aliases: Vec<&'static [&'static str]>,
+    pub questions: Vec<Vec<String>>,
+}
+
+// One vote per concept, regardless of the number of translations on a page.
+const CONCEPTS: &[&[&str]] = &[
+    &["ai", "artificial intelligence", "人工知能", "인공지능"],
+    &["ml", "machine learning", "機械学習", "머신러닝"],
+    &[
+        "llm",
+        "large language model",
+        "大規模言語モデル",
+        "대규모 언어 모델",
+    ],
+    &[
+        "gpu",
+        "graphics processing unit",
+        "画像処理装置",
+        "그래픽 처리 장치",
+    ],
+    &[
+        "cpu",
+        "central processing unit",
+        "中央処理装置",
+        "중앙 처리 장치",
+    ],
+    &["database", "databases", "データベース", "데이터베이스"],
+    &["documentation", "docs", "ドキュメント", "문서화"],
+    &["installation", "install", "インストール", "설치"],
+    &["configuration", "configure", "設定", "설정"],
+    &["price", "pricing", "価格", "가격"],
+];
+
+/// Do not match short Latin aliases inside words such as "email" or "html".
+pub(crate) fn contains_concept(text: &str, term: &str) -> bool {
+    if !term.is_ascii() {
+        return text.contains(term);
+    }
+    let boundary = |c: char| !c.is_alphanumeric() && c != '_';
+    text.match_indices(term).any(|(start, _)| {
+        text[..start].chars().next_back().is_none_or(boundary)
+            && text[start + term.len()..]
+                .chars()
+                .next()
+                .is_none_or(boundary)
+    })
+}
+
+impl QueryUnderstanding {
+    pub(crate) fn ranking_hints(&self) -> RankingHints {
+        // Decline the entire rewrite for literal, negated, structured or code
+        // queries. Dropping just the operator could reintroduce excluded terms.
+        if self.normalized.len() > 512
+            || self
+                .normalized
+                .chars()
+                .any(|c| !c.is_alphanumeric() && !matches!(c, ' ' | '?' | '？' | ',' | '、'))
+        {
+            return RankingHints::default();
+        }
+        let text = self.normalized.to_lowercase();
+        if text
+            .split_whitespace()
+            .any(|word| matches!(word, "not" | "or" | "without" | "except"))
+            || self.normalized.split_whitespace().any(|word| word == "AND")
+        {
+            return RankingHints::default();
+        }
+        let aliases = CONCEPTS
+            .iter()
+            .copied()
+            .filter(|group| group.iter().any(|term| contains_concept(&text, term)))
+            .take(4)
+            .collect();
+        RankingHints {
+            aliases,
+            questions: subquestions(&text),
+        }
+    }
+}
+
+/// Only split explicit questions or coordinated interrogatives. Shared subjects
+/// cannot by themselves prove that both parts of a question were answered.
+fn subquestions(text: &str) -> Vec<Vec<String>> {
+    let text = text.trim_end_matches(['?', '？']);
+    let parts: Vec<_> = if text.contains(['?', '？']) {
+        text.split(['?', '？']).take(5).collect()
+    } else {
+        text.split(" and ").take(5).collect()
+    };
+    if !(2..=4).contains(&parts.len()) {
+        return vec![];
+    }
+    let mut questions = Vec::new();
+    for part in parts {
+        let part = part.trim().trim_start_matches("and ");
+        let first = part.split_whitespace().next().unwrap_or_default();
+        let interrogative = matches!(
+            first,
+            "how" | "what" | "where" | "when" | "why" | "which" | "who"
+        );
+        let mut terms = Vec::new();
+        if interrogative {
+            for word in part.split([' ', ',']) {
+                if word.len() >= 3 && !is_stopword(word) && !terms.iter().any(|t| t == word) {
+                    terms.push(word.to_owned());
+                }
+            }
+        } else if text.contains(['?', '？']) && part.chars().any(is_cjk) {
+            // Keep the head of short Japanese and Korean topic questions.
+            let topic = ["とは", "は", "ですか", "인가요", "은", "는"]
+                .iter()
+                .find_map(|suffix| part.strip_suffix(suffix))
+                .unwrap_or(part);
+            if topic.chars().count() >= 2 {
+                terms.push(topic.to_owned());
+            }
+        }
+        if terms.is_empty() || terms.len() > 8 {
+            return vec![];
+        }
+        questions.push(terms);
+    }
+    let mut distinct = questions.clone();
+    for (index, terms) in distinct.iter_mut().enumerate() {
+        terms.retain(|term| {
+            !questions
+                .iter()
+                .enumerate()
+                .any(|(i, other)| i != index && other.contains(term))
+        });
+        if terms.is_empty() {
+            return vec![];
+        }
+    }
+    distinct
+}
+
 /// Collapse every whitespace run into a single space.
 fn normalize_query(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -1370,6 +1511,85 @@ mod tests {
 
     fn understand(text: &str) -> QueryUnderstanding {
         QueryUnderstanding::analyze(text)
+    }
+
+    #[test]
+    fn multilingual_concepts_are_bounded_and_do_not_rewrite_literals() {
+        for text in [
+            "AI",
+            "Artificial intelligence",
+            "人工知能とは？",
+            "인공지능은",
+        ] {
+            let query = understand(text);
+            assert_eq!(query.ranking_hints().aliases, [CONCEPTS[0]]);
+            assert_eq!(query.normalized, text);
+        }
+        for text in [
+            "email html",
+            r#""artificial intelligence""#,
+            "「人工知能」",
+            "install -configuration",
+            "docs NOT install",
+            "docs OR install",
+            "site:docs.example install",
+            "!wiki AI",
+            "AI::install()",
+            "install_config",
+        ] {
+            assert_eq!(
+                understand(text).ranking_hints(),
+                RankingHints::default(),
+                "{text}"
+            );
+        }
+        let query = understand("AI ai ML llm GPU CPU installation");
+        assert_eq!(query.ranking_hints().aliases, &CONCEPTS[..4]);
+        assert_eq!(query.ranking_hints(), query.ranking_hints());
+        assert_eq!(
+            understand(&"ai ".repeat(200)).ranking_hints(),
+            RankingHints::default()
+        );
+    }
+
+    #[test]
+    fn decomposition_requires_distinct_questions_and_drops_shared_subjects() {
+        for (text, left, right) in [
+            (
+                "How to install Rust and how to update Rust?",
+                "install",
+                "update",
+            ),
+            (
+                "What is latency? What is bandwidth?",
+                "latency",
+                "bandwidth",
+            ),
+            ("価格は？発売日は？", "価格", "発売日"),
+            ("가격은? 출시일은?", "가격", "출시일"),
+        ] {
+            assert_eq!(
+                understand(text).ranking_hints().questions,
+                [vec![left], vec![right]],
+                "{text}"
+            );
+        }
+        for text in [
+            "rock and roll",
+            "How to buy bread and butter?",
+            "What is Rust and why?",
+            "What is latency? What is latency?",
+            "https://example.org/?x=y",
+            r#""What is latency? What is bandwidth?""#,
+            "What is Rust? -what is cargo?",
+            "価格と発売日は？",
+            "What one? What two? What three? What four? What five?",
+        ] {
+            assert!(
+                understand(text).ranking_hints().questions.is_empty(),
+                "{text}"
+            );
+        }
     }
 
     fn weight_of(understanding: &QueryUnderstanding, term: &str) -> f64 {
