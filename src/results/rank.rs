@@ -2,14 +2,14 @@
 //! authority, page-language preference and de-duplication grouping.
 //!
 //! Everything here is a pure function over a result (or a slice of results):
-//! no I/O, no configuration lookup, no container state. The scoring weights and
-//! the decision of when to apply them stay in ResultContainer::close, which is
-//! the only caller.
+//! no I/O, configuration lookup or container state. The caller supplies one
+//! reference time for the entire batch.
 
 use std::collections::HashMap;
 
-use super::{SearchResult, domain_matches, host_of};
+use super::{RankingOptions, SearchResult, domain_matches, host_of};
 use crate::query::query_language;
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 
 /// Lowercase query terms (latin words of 3+, plus CJK bigrams) used by
 /// [`relevance`].
@@ -131,6 +131,143 @@ pub(crate) fn consensus(source_count: usize) -> f64 {
         return 0.0;
     }
     (source_count as f64 - 1.0) / source_count as f64
+}
+
+/// RRF with k=60, normalized by the maximum sum for this many sources.
+/// The consensus term already rewards more votes, so only discount late hits.
+fn normalized_rrf(positions: &[u32]) -> f64 {
+    if positions.is_empty() {
+        return 0.0;
+    }
+    positions
+        .iter()
+        .map(|&p| 61.0 / (60.0 + f64::from(p.max(1))))
+        .sum::<f64>()
+        / positions.len() as f64
+}
+
+/// UTC for dates without a zone. Unknown, future and partial dates are neutral.
+fn freshness(date: Option<&str>, now: DateTime<Utc>) -> f64 {
+    let Some(raw) = date else { return 0.0 };
+    let published = DateTime::parse_from_rfc3339(raw)
+        .or_else(|_| DateTime::parse_from_rfc2822(raw))
+        .map(|date| date.to_utc())
+        .or_else(|_| {
+            NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S").map(|date| date.and_utc())
+        })
+        .or_else(|_| {
+            NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+                .map(|date| date.and_time(chrono::NaiveTime::MIN).and_utc())
+        });
+    let Ok(date) = published else { return 0.0 };
+    if date > now {
+        return 0.0;
+    }
+    // Thirty-day half-life.
+    (-((now - date).num_seconds() as f64) / (30.0 * 86400.0)).exp2()
+}
+
+/// Four consecutive copies of a word, ignoring case and punctuation.
+/// Restrict host checks to a single hyphenated label to spare normal subdomains.
+fn stuffed(text: &str) -> bool {
+    let mut previous = "";
+    let mut run = 0;
+    for word in text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        run = if word == previous { run + 1 } else { 1 };
+        if run >= 4 && word.chars().count() >= 3 {
+            return true;
+        }
+        previous = word;
+    }
+    false
+}
+
+fn spam_penalty(result: &SearchResult) -> f64 {
+    let title = result.title.to_lowercase();
+    let snippet = result
+        .content
+        .chars()
+        .take(600)
+        .collect::<String>()
+        .to_lowercase();
+    let content = stuffed(&title) || stuffed(&snippet);
+    let domain = host_of(&result.url).is_some_and(|host| {
+        host.split('.')
+            .any(|label| !label.starts_with("xn--") && stuffed(label))
+    });
+    f64::from(content) + 0.5 * f64::from(domain)
+}
+
+/// Weighted contributions before duplicate consolidation. The page factor
+/// discounts the first six terms, including adjustments to text coverage.
+#[derive(Debug, Clone, Copy)]
+pub struct ScoreBreakdown {
+    pub position: f64,
+    pub relevance: f64,
+    pub agreement: f64,
+    pub text_match: f64,
+    pub freshness: f64,
+    pub spam_penalty: f64,
+    pub page_factor: f64,
+    pub authority: f64,
+    pub language: f64,
+}
+
+impl ScoreBreakdown {
+    pub fn total(&self) -> f64 {
+        (self.position + self.relevance + self.agreement + self.text_match + self.freshness
+            - self.spam_penalty)
+            * self.page_factor
+            + self.authority
+            + self.language
+    }
+}
+
+pub(super) fn score_candidate(
+    result: &SearchResult,
+    position: f64,
+    terms: &[String],
+    query: &str,
+    options: &RankingOptions,
+    now: DateTime<Utc>,
+) -> (f64, ScoreBreakdown) {
+    let rel = relevance_score(result, terms);
+    let mut score = ScoreBreakdown {
+        position,
+        relevance: options.relevance * rel,
+        agreement: 0.0,
+        text_match: 0.0,
+        freshness: 0.0,
+        spam_penalty: 0.0,
+        page_factor: 0.5f64.powf(f64::from(result.deep_page)),
+        authority: 0.0,
+        language: 0.0,
+    };
+    if options.consensus > 0.0 {
+        score.agreement =
+            options.consensus * consensus(result.engines.len()) * normalized_rrf(&result.positions);
+    }
+    if options.text_match > 0.0 {
+        score.text_match = options.text_match * text_match(&result.title, &result.content, terms);
+        // Recency can add at most half the earned text match.
+        score.freshness = 0.5 * score.text_match * freshness(result.published_date.as_deref(), now);
+        score.spam_penalty = options.text_match * spam_penalty(result);
+    }
+    if options.authority > 0.0 {
+        score.authority = options.authority * (authority(query, &result.url) - 0.5);
+    }
+    let adjustment = page_language_adjustment(query, &result.url);
+    let language = wikipedia_language_penalty(query, &result.url)
+        + if adjustment > 0.0 {
+            adjustment * rel
+        } else {
+            adjustment
+        };
+    score.language = options.relevance * language;
+    (rel, score)
 }
 
 /// A brand/site the user names in the query, with its canonical hosts.
@@ -654,6 +791,143 @@ struct GroupState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use super::super::ResultContainer;
+    use crate::engine::EngineItem;
+
+    #[test]
+    fn reciprocal_ranks_discount_late_votes_without_counting_sources_twice() {
+        assert_eq!(normalized_rrf(&[]), 0.0);
+        assert_eq!(normalized_rrf(&[1, 1]), 1.0);
+        assert_eq!(normalized_rrf(&[1, 62]), 0.75);
+        assert_eq!(normalized_rrf(&[62, 1]), 0.75);
+        assert!(normalized_rrf(&[5, 5]) > normalized_rrf(&[6, 6]));
+    }
+
+    #[test]
+    fn freshness_decays_and_rejects_unknown_or_future_dates() {
+        let now = "2026-05-01T00:00:00Z".parse().unwrap();
+        for raw in [
+            "2026-05-01",
+            "2026-05-01T00:00:00",
+            "2026-05-01T09:00:00+09:00",
+            "Fri, 01 May 2026 00:00:00 GMT",
+        ] {
+            assert_eq!(freshness(Some(raw), now), 1.0, "{raw}");
+        }
+        assert_eq!(freshness(Some("2026-04-01"), now), 0.5);
+        for raw in [
+            None,
+            Some("2026"),
+            Some("2026-02-30"),
+            Some("2026-05-01T00:00:01Z"),
+        ] {
+            assert_eq!(freshness(raw, now), 0.0);
+        }
+    }
+
+    #[test]
+    fn freshness_rewards_only_matching_text() {
+        let now = "2026-05-01T00:00:00Z".parse().unwrap();
+        let options = RankingOptions {
+            text_match: 1.0,
+            ..Default::default()
+        };
+        let mut hit = SearchResult::new("https://a.test", "runtime");
+        hit.published_date = Some("2026-05-01".into());
+        let score = |query| score_candidate(&hit, 1.0, &query_terms(query), query, &options, now).1;
+        assert_eq!(score("runtime").freshness, 0.35);
+        assert_eq!(score("other").freshness, 0.0);
+    }
+
+    #[test]
+    fn stuffing_is_bounded_and_requires_repeated_whole_words() {
+        let mut hit = SearchResult::new(
+            "https://a.test/free-free-free-free",
+            "free free free software",
+        );
+        assert_eq!(spam_penalty(&hit), 0.0);
+        hit.title = "Free! FREE-free free".into();
+        assert_eq!(spam_penalty(&hit), 1.0);
+        hit.url = "https://free-free-free-free.test/".into();
+        assert_eq!(spam_penalty(&hit), 1.5);
+        hit.title.clear();
+        assert_eq!(spam_penalty(&hit), 0.5);
+        hit.content = "無料版 ".repeat(10);
+        assert_eq!(spam_penalty(&hit), 1.5);
+    }
+
+    #[test]
+    fn quality_breaks_ties_across_hosts_only_when_enabled() {
+        let rank = |text_match| {
+            let mut container = ResultContainer::new();
+            for host in ["spam", "clean", "other"] {
+                let title = match host {
+                    "spam" => "rust rust rust rust",
+                    "clean" => "rust tutorial",
+                    _ => "rust reference",
+                };
+                container.extend(
+                    host,
+                    1.0,
+                    vec![EngineItem::Result(SearchResult::new(
+                        format!("https://{host}.test/"),
+                        title,
+                    ))],
+                );
+            }
+            container.close_with(
+                |_| 1.0,
+                &query_terms("rust"),
+                "rust",
+                &RankingOptions {
+                    text_match,
+                    ..Default::default()
+                },
+            );
+            container
+                .ordered()
+                .iter()
+                .map(|r| r.engines[0].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rank(0.0), ["spam", "clean", "other"]);
+        assert_eq!(rank(0.1), ["clean", "other", "spam"]);
+    }
+
+    #[test]
+    fn explanations_follow_merged_votes_and_stay_out_of_json() {
+        let mut container = ResultContainer::new();
+        let item = || EngineItem::Result(SearchResult::new("https://example.test/", "runtime"));
+        container.extend("a", 1.0, vec![item(), item()]);
+        let other = EngineItem::Result(SearchResult::new("https://other.test/", "other"));
+        container.extend("b", 1.0, vec![other, item()]);
+        let mut reports = Vec::new();
+        container.close_with_explanations(
+            |_| 1.0,
+            &query_terms("runtime"),
+            "runtime",
+            &RankingOptions {
+                consensus: 1.0,
+                text_match: 1.0,
+                ..Default::default()
+            },
+            |hit, score| {
+                assert_eq!(hit.score, score.total());
+                reports.push(score);
+            },
+        );
+        assert_eq!(reports.len(), 2);
+        let score = reports[0];
+        assert_eq!(score.position, 3.0);
+        assert_eq!(score.agreement, 0.5 * (1.0 + 61.0 / 62.0) / 2.0);
+        assert_eq!(score.text_match, 0.7);
+        let hit = &container.ordered()[0];
+        assert_eq!(hit.score, score.position + score.agreement + 0.7);
+        let json = serde_json::to_value(hit).unwrap();
+        assert!(json.get("agreement").is_none());
+        assert!(json.get("breakdown").is_none());
+    }
 
     #[test]
     fn order_results_keeps_one_category_together() {
