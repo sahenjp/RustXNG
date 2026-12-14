@@ -560,8 +560,8 @@ impl Freshness {
         !matches!(self, Self::Any)
     }
 
-    /// A `time_range` filter hint for routing: recency words map to a week,
-    /// an explicit year has no fixed window so it stays engine-side.
+    /// An advisory window for recency. Never apply this as a provider filter
+    /// without an explicit user selection.
     pub fn suggested_time_range(self) -> Option<TimeRange> {
         match self {
             Self::Recent => Some(TimeRange::Week),
@@ -604,36 +604,46 @@ impl QueryUnderstanding {
     pub fn analyze(text: &str) -> Self {
         let normalized = normalize_query(text);
         let lower = normalized.to_lowercase();
-        let (phrases, rest) = extract_quoted_phrases(&normalized);
-        let tokens: Vec<String> = rest.split_whitespace().filter_map(clean_token).collect();
-        let lower_tokens: Vec<String> = tokens.iter().map(|token| token.to_lowercase()).collect();
-        let freshness = detect_freshness(&lower, &lower_tokens);
-        let intent = classify_intent(&lower, &lower_tokens, &tokens, freshness);
-
         let mut terms = Vec::new();
-        let mut entities: Vec<String> = Vec::new();
-        for phrase in &phrases {
-            let text = phrase.to_lowercase();
-            if !entities.contains(&text) {
-                entities.push(text.clone());
+        let mut lower_tokens = Vec::new();
+        let mut has_code = false;
+        let mut parts = normalized.split('"').enumerate().peekable();
+        while let Some((index, part)) = parts.next() {
+            // A final unmatched quote leaves its contents as ordinary text.
+            if index % 2 == 1 && parts.peek().is_some() {
+                let phrase = part.trim();
+                if !phrase.is_empty() {
+                    has_code |= phrase
+                        .split_whitespace()
+                        .any(|word| is_code_token(word, &word.to_lowercase()));
+                    terms.push(QueryTerm {
+                        text: phrase.to_lowercase(),
+                        weight: 0.9,
+                        is_entity: true,
+                    });
+                }
+                continue;
             }
-            terms.push(QueryTerm {
-                text,
-                weight: 0.9,
-                is_entity: true,
-            });
-        }
-        for (original, lower_token) in tokens.iter().zip(&lower_tokens) {
-            let (weight, is_entity) = term_weight(original, lower_token);
-            if is_entity && !entities.contains(lower_token) {
-                entities.push(lower_token.clone());
+            for original in part.split_whitespace().filter_map(clean_token) {
+                let text = original.to_lowercase();
+                has_code |= is_code_token(&original, &text);
+                let (weight, is_entity) = term_weight(&original, &text);
+                lower_tokens.push(text.clone());
+                terms.push(QueryTerm {
+                    text,
+                    weight,
+                    is_entity,
+                });
             }
-            terms.push(QueryTerm {
-                text: lower_token.clone(),
-                weight,
-                is_entity,
-            });
         }
+        let mut entities = Vec::new();
+        for term in &terms {
+            if term.is_entity && !entities.contains(&term.text) {
+                entities.push(term.text.clone());
+            }
+        }
+        let freshness = detect_freshness(&lower, &lower_tokens);
+        let intent = classify_intent(&lower, &lower_tokens, has_code, freshness);
 
         Self {
             language: query_language(&normalized).to_string(),
@@ -660,40 +670,6 @@ impl QueryUnderstanding {
 /// Collapse every whitespace run into a single space.
 fn normalize_query(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Split `"quoted phrases"` out of the text; returns the phrases (original
-/// case) and the remaining text with the quotes replaced by spaces.
-fn extract_quoted_phrases(text: &str) -> (Vec<String>, String) {
-    let mut phrases = Vec::new();
-    let mut rest = String::with_capacity(text.len());
-    let mut current = String::new();
-    let mut in_quote = false;
-    for c in text.chars() {
-        if c == '"' {
-            if in_quote {
-                let phrase = current.trim().to_string();
-                if !phrase.is_empty() {
-                    phrases.push(phrase);
-                }
-                current.clear();
-                in_quote = false;
-                rest.push(' ');
-            } else {
-                in_quote = true;
-                current.clear();
-            }
-        } else if in_quote {
-            current.push(c);
-        } else {
-            rest.push(c);
-        }
-    }
-    if in_quote {
-        // Unterminated quote: keep what was typed as ordinary text.
-        rest.push_str(&current);
-    }
-    (phrases, rest)
 }
 
 /// Trim punctuation from the edges of a whitespace token; `None` when nothing
@@ -869,7 +845,6 @@ fn detect_freshness(lower: &str, lower_tokens: &[String]) -> Freshness {
         "latest",
         "recent",
         "recently",
-        "new",
         "today",
         "tonight",
         "breaking",
@@ -911,7 +886,7 @@ fn detect_freshness(lower: &str, lower_tokens: &[String]) -> Freshness {
 fn classify_intent(
     lower: &str,
     lower_tokens: &[String],
-    original_tokens: &[String],
+    has_code: bool,
     freshness: Freshness,
 ) -> SearchIntent {
     const NEWS_TOKENS: &[&str] = &[
@@ -1037,11 +1012,7 @@ fn classify_intent(
     if contains(CODE_SUBSTRINGS_JA_KO) {
         code += 2;
     }
-    if original_tokens
-        .iter()
-        .zip(lower_tokens.iter())
-        .any(|(original, low)| is_code_token(original, low))
-    {
+    if has_code {
         code += 2;
     }
 
@@ -1490,6 +1461,19 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_new_does_not_imply_recency() {
+        for text in ["new york hotels", "New Zealand flights"] {
+            let u = understand(text);
+            assert_eq!(u.freshness, Freshness::Any);
+            assert_eq!(u.intent, SearchIntent::Informational);
+        }
+        assert_eq!(
+            understand("new york hotels today").freshness,
+            Freshness::Recent
+        );
+    }
+
+    #[test]
     fn freshness_any_without_signals() {
         let u = understand("rust async runtime");
         assert_eq!(u.freshness, Freshness::Any);
@@ -1566,6 +1550,21 @@ mod tests {
         assert!(weight_of(&u, "the") < weight_of(&u, "rust"));
         assert!(weight_of(&u, "what") < weight_of(&u, "rust"));
         assert!(!u.terms.iter().any(|t| t.is_entity && t.text == "the"));
+    }
+
+    #[test]
+    fn quoted_code_preserves_intent_and_entity_order() {
+        let u = understand(r#"Tokio "std::io" example.com "Tokio""#);
+        assert_eq!(u.intent, SearchIntent::CodeTechnical);
+        assert_eq!(u.entities, ["tokio", "std::io", "example.com"]);
+        assert_eq!(
+            u.terms.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
+            ["tokio", "std::io", "example.com", "tokio"]
+        );
+        assert_eq!(
+            understand(r#""parseJson()""#).intent,
+            SearchIntent::CodeTechnical
+        );
     }
 
     #[test]
