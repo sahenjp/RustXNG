@@ -565,6 +565,18 @@ impl ResultContainer {
         query_terms: &[String],
         query_text: &str,
         options: &RankingOptions,
+        explain: impl FnMut(&SearchResult, ScoreBreakdown),
+    ) {
+        self.close_with_understanding(weight_of, query_terms, query_text, options, None, explain);
+    }
+
+    pub(crate) fn close_with_understanding(
+        &mut self,
+        weight_of: impl Fn(&str) -> f64,
+        query_terms: &[String],
+        query_text: &str,
+        options: &RankingOptions,
+        understanding: Option<&crate::query::QueryUnderstanding>,
         mut explain: impl FnMut(&SearchResult, ScoreBreakdown),
     ) {
         if self.closed {
@@ -574,6 +586,7 @@ impl ResultContainer {
         self.infoboxes
             .sort_by_key(|infobox| infobox.img_src.is_none());
 
+        let signals = rank::RankingSignals::new(understanding);
         let now = chrono::Utc::now();
         for (result, ranks) in self.main.iter_mut().zip(&self.source_ranks) {
             let mut weight = 1.0;
@@ -592,8 +605,15 @@ impl ResultContainer {
                     Priority::Medium => score += weight / (*position as f64),
                 }
             }
-            let (relevance, breakdown) =
-                rank::score_candidate(result, score, query_terms, query_text, options, now);
+            let (relevance, breakdown) = rank::score_candidate(
+                result,
+                score,
+                query_terms,
+                query_text,
+                options,
+                &signals,
+                now,
+            );
             result.relevance_score = Some(relevance);
             result.score = breakdown.total();
             explain(result, breakdown);
@@ -2187,6 +2207,46 @@ mod tests {
             },
         );
         assert_eq!(boosted.ordered()[0].url, "https://docs.e.test/two");
+    }
+
+    #[test]
+    fn merged_scoring_rewards_aliases_and_balanced_answers_only_when_enabled() {
+        let shipped = crate::settings::Settings::defaults().search;
+        let options = RankingOptions {
+            relevance: shipped.relevance_weight,
+            authority: shipped.authority_weight,
+            consensus: shipped.consensus_weight,
+            text_match: shipped.text_match_weight,
+        };
+        for (text, first, second) in [
+            ("AI", "Email", "Artificial intelligence"),
+            ("機械学習", "Statistics", "Machine learning"),
+            ("가격", "Overview", "Pricing"),
+            (
+                "How to bake bread and how to brew coffee?",
+                "Bake bread",
+                "Bread coffee",
+            ),
+        ] {
+            let query = crate::query::QueryUnderstanding::analyze(text);
+            let rank = |analyze: bool, weights: &RankingOptions| {
+                let mut container = ResultContainer::new();
+                container.extend("a", 1.0, vec![result("https://a.test/x", first)]);
+                container.extend("b", 0.999, vec![result("https://b.test/y", second)]);
+                container.close_with_understanding(
+                    |_| 1.0,
+                    &query_terms(text),
+                    text,
+                    weights,
+                    analyze.then_some(&query),
+                    |_, _| {},
+                );
+                container.ordered()[0].title.clone()
+            };
+            assert_eq!(rank(false, &options), first, "{text}");
+            assert_eq!(rank(true, &options), second, "{text}");
+            assert_eq!(rank(true, &RankingOptions::default()), first, "{text}");
+        }
     }
 
     #[test]

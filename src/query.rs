@@ -560,8 +560,8 @@ impl Freshness {
         !matches!(self, Self::Any)
     }
 
-    /// A `time_range` filter hint for routing: recency words map to a week,
-    /// an explicit year has no fixed window so it stays engine-side.
+    /// An advisory window for recency. Never apply this as a provider filter
+    /// without an explicit user selection.
     pub fn suggested_time_range(self) -> Option<TimeRange> {
         match self {
             Self::Recent => Some(TimeRange::Week),
@@ -604,36 +604,46 @@ impl QueryUnderstanding {
     pub fn analyze(text: &str) -> Self {
         let normalized = normalize_query(text);
         let lower = normalized.to_lowercase();
-        let (phrases, rest) = extract_quoted_phrases(&normalized);
-        let tokens: Vec<String> = rest.split_whitespace().filter_map(clean_token).collect();
-        let lower_tokens: Vec<String> = tokens.iter().map(|token| token.to_lowercase()).collect();
-        let freshness = detect_freshness(&lower, &lower_tokens);
-        let intent = classify_intent(&lower, &lower_tokens, &tokens, freshness);
-
         let mut terms = Vec::new();
-        let mut entities: Vec<String> = Vec::new();
-        for phrase in &phrases {
-            let text = phrase.to_lowercase();
-            if !entities.contains(&text) {
-                entities.push(text.clone());
+        let mut lower_tokens = Vec::new();
+        let mut has_code = false;
+        let mut parts = normalized.split('"').enumerate().peekable();
+        while let Some((index, part)) = parts.next() {
+            // A final unmatched quote leaves its contents as ordinary text.
+            if index % 2 == 1 && parts.peek().is_some() {
+                let phrase = part.trim();
+                if !phrase.is_empty() {
+                    has_code |= phrase
+                        .split_whitespace()
+                        .any(|word| is_code_token(word, &word.to_lowercase()));
+                    terms.push(QueryTerm {
+                        text: phrase.to_lowercase(),
+                        weight: 0.9,
+                        is_entity: true,
+                    });
+                }
+                continue;
             }
-            terms.push(QueryTerm {
-                text,
-                weight: 0.9,
-                is_entity: true,
-            });
-        }
-        for (original, lower_token) in tokens.iter().zip(&lower_tokens) {
-            let (weight, is_entity) = term_weight(original, lower_token);
-            if is_entity && !entities.contains(lower_token) {
-                entities.push(lower_token.clone());
+            for original in part.split_whitespace().filter_map(clean_token) {
+                let text = original.to_lowercase();
+                has_code |= is_code_token(&original, &text);
+                let (weight, is_entity) = term_weight(&original, &text);
+                lower_tokens.push(text.clone());
+                terms.push(QueryTerm {
+                    text,
+                    weight,
+                    is_entity,
+                });
             }
-            terms.push(QueryTerm {
-                text: lower_token.clone(),
-                weight,
-                is_entity,
-            });
         }
+        let mut entities = Vec::new();
+        for term in &terms {
+            if term.is_entity && !entities.contains(&term.text) {
+                entities.push(term.text.clone());
+            }
+        }
+        let freshness = detect_freshness(&lower, &lower_tokens);
+        let intent = classify_intent(&lower, &lower_tokens, has_code, freshness);
 
         Self {
             language: query_language(&normalized).to_string(),
@@ -657,43 +667,150 @@ impl QueryUnderstanding {
     }
 }
 
+/// Local ranking hints only. Never substitute these terms into an engine request.
+#[derive(Default, Debug, PartialEq)]
+pub(crate) struct RankingHints {
+    pub aliases: Vec<&'static [&'static str]>,
+    pub questions: Vec<Vec<String>>,
+}
+
+// One vote per concept, regardless of the number of translations on a page.
+const CONCEPTS: &[&[&str]] = &[
+    &["ai", "artificial intelligence", "人工知能", "인공지능"],
+    &["ml", "machine learning", "機械学習", "머신러닝"],
+    &[
+        "llm",
+        "large language model",
+        "大規模言語モデル",
+        "대규모 언어 모델",
+    ],
+    &[
+        "gpu",
+        "graphics processing unit",
+        "画像処理装置",
+        "그래픽 처리 장치",
+    ],
+    &[
+        "cpu",
+        "central processing unit",
+        "中央処理装置",
+        "중앙 처리 장치",
+    ],
+    &["database", "databases", "データベース", "데이터베이스"],
+    &["documentation", "docs", "ドキュメント", "문서화"],
+    &["installation", "install", "インストール", "설치"],
+    &["configuration", "configure", "設定", "설정"],
+    &["price", "pricing", "価格", "가격"],
+];
+
+/// Do not match short Latin aliases inside words such as "email" or "html".
+pub(crate) fn contains_concept(text: &str, term: &str) -> bool {
+    if !term.is_ascii() {
+        return text.contains(term);
+    }
+    let boundary = |c: char| !c.is_alphanumeric() && c != '_';
+    text.match_indices(term).any(|(start, _)| {
+        text[..start].chars().next_back().is_none_or(boundary)
+            && text[start + term.len()..]
+                .chars()
+                .next()
+                .is_none_or(boundary)
+    })
+}
+
+impl QueryUnderstanding {
+    pub(crate) fn ranking_hints(&self) -> RankingHints {
+        // Decline the entire rewrite for literal, negated, structured or code
+        // queries. Dropping just the operator could reintroduce excluded terms.
+        if self.normalized.len() > 512
+            || self
+                .normalized
+                .chars()
+                .any(|c| !c.is_alphanumeric() && !matches!(c, ' ' | '?' | '？' | ',' | '、'))
+        {
+            return RankingHints::default();
+        }
+        let text = self.normalized.to_lowercase();
+        if text
+            .split_whitespace()
+            .any(|word| matches!(word, "not" | "or" | "without" | "except"))
+            || self.normalized.split_whitespace().any(|word| word == "AND")
+        {
+            return RankingHints::default();
+        }
+        let aliases = CONCEPTS
+            .iter()
+            .copied()
+            .filter(|group| group.iter().any(|term| contains_concept(&text, term)))
+            .take(4)
+            .collect();
+        RankingHints {
+            aliases,
+            questions: subquestions(&text),
+        }
+    }
+}
+
+/// Only split explicit questions or coordinated interrogatives. Shared subjects
+/// cannot by themselves prove that both parts of a question were answered.
+fn subquestions(text: &str) -> Vec<Vec<String>> {
+    let text = text.trim_end_matches(['?', '？']);
+    let parts: Vec<_> = if text.contains(['?', '？']) {
+        text.split(['?', '？']).take(5).collect()
+    } else {
+        text.split(" and ").take(5).collect()
+    };
+    if !(2..=4).contains(&parts.len()) {
+        return vec![];
+    }
+    let mut questions = Vec::new();
+    for part in parts {
+        let part = part.trim().trim_start_matches("and ");
+        let first = part.split_whitespace().next().unwrap_or_default();
+        let interrogative = matches!(
+            first,
+            "how" | "what" | "where" | "when" | "why" | "which" | "who"
+        );
+        let mut terms = Vec::new();
+        if interrogative {
+            for word in part.split([' ', ',']) {
+                if word.len() >= 3 && !is_stopword(word) && !terms.iter().any(|t| t == word) {
+                    terms.push(word.to_owned());
+                }
+            }
+        } else if text.contains(['?', '？']) && part.chars().any(is_cjk) {
+            // Keep the head of short Japanese and Korean topic questions.
+            let topic = ["とは", "は", "ですか", "인가요", "은", "는"]
+                .iter()
+                .find_map(|suffix| part.strip_suffix(suffix))
+                .unwrap_or(part);
+            if topic.chars().count() >= 2 {
+                terms.push(topic.to_owned());
+            }
+        }
+        if terms.is_empty() || terms.len() > 8 {
+            return vec![];
+        }
+        questions.push(terms);
+    }
+    let mut distinct = questions.clone();
+    for (index, terms) in distinct.iter_mut().enumerate() {
+        terms.retain(|term| {
+            !questions
+                .iter()
+                .enumerate()
+                .any(|(i, other)| i != index && other.contains(term))
+        });
+        if terms.is_empty() {
+            return vec![];
+        }
+    }
+    distinct
+}
+
 /// Collapse every whitespace run into a single space.
 fn normalize_query(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Split `"quoted phrases"` out of the text; returns the phrases (original
-/// case) and the remaining text with the quotes replaced by spaces.
-fn extract_quoted_phrases(text: &str) -> (Vec<String>, String) {
-    let mut phrases = Vec::new();
-    let mut rest = String::with_capacity(text.len());
-    let mut current = String::new();
-    let mut in_quote = false;
-    for c in text.chars() {
-        if c == '"' {
-            if in_quote {
-                let phrase = current.trim().to_string();
-                if !phrase.is_empty() {
-                    phrases.push(phrase);
-                }
-                current.clear();
-                in_quote = false;
-                rest.push(' ');
-            } else {
-                in_quote = true;
-                current.clear();
-            }
-        } else if in_quote {
-            current.push(c);
-        } else {
-            rest.push(c);
-        }
-    }
-    if in_quote {
-        // Unterminated quote: keep what was typed as ordinary text.
-        rest.push_str(&current);
-    }
-    (phrases, rest)
 }
 
 /// Trim punctuation from the edges of a whitespace token; `None` when nothing
@@ -869,7 +986,6 @@ fn detect_freshness(lower: &str, lower_tokens: &[String]) -> Freshness {
         "latest",
         "recent",
         "recently",
-        "new",
         "today",
         "tonight",
         "breaking",
@@ -911,7 +1027,7 @@ fn detect_freshness(lower: &str, lower_tokens: &[String]) -> Freshness {
 fn classify_intent(
     lower: &str,
     lower_tokens: &[String],
-    original_tokens: &[String],
+    has_code: bool,
     freshness: Freshness,
 ) -> SearchIntent {
     const NEWS_TOKENS: &[&str] = &[
@@ -1037,11 +1153,7 @@ fn classify_intent(
     if contains(CODE_SUBSTRINGS_JA_KO) {
         code += 2;
     }
-    if original_tokens
-        .iter()
-        .zip(lower_tokens.iter())
-        .any(|(original, low)| is_code_token(original, low))
-    {
+    if has_code {
         code += 2;
     }
 
@@ -1401,6 +1513,85 @@ mod tests {
         QueryUnderstanding::analyze(text)
     }
 
+    #[test]
+    fn multilingual_concepts_are_bounded_and_do_not_rewrite_literals() {
+        for text in [
+            "AI",
+            "Artificial intelligence",
+            "人工知能とは？",
+            "인공지능은",
+        ] {
+            let query = understand(text);
+            assert_eq!(query.ranking_hints().aliases, [CONCEPTS[0]]);
+            assert_eq!(query.normalized, text);
+        }
+        for text in [
+            "email html",
+            r#""artificial intelligence""#,
+            "「人工知能」",
+            "install -configuration",
+            "docs NOT install",
+            "docs OR install",
+            "site:docs.example install",
+            "!wiki AI",
+            "AI::install()",
+            "install_config",
+        ] {
+            assert_eq!(
+                understand(text).ranking_hints(),
+                RankingHints::default(),
+                "{text}"
+            );
+        }
+        let query = understand("AI ai ML llm GPU CPU installation");
+        assert_eq!(query.ranking_hints().aliases, &CONCEPTS[..4]);
+        assert_eq!(query.ranking_hints(), query.ranking_hints());
+        assert_eq!(
+            understand(&"ai ".repeat(200)).ranking_hints(),
+            RankingHints::default()
+        );
+    }
+
+    #[test]
+    fn decomposition_requires_distinct_questions_and_drops_shared_subjects() {
+        for (text, left, right) in [
+            (
+                "How to install Rust and how to update Rust?",
+                "install",
+                "update",
+            ),
+            (
+                "What is latency? What is bandwidth?",
+                "latency",
+                "bandwidth",
+            ),
+            ("価格は？発売日は？", "価格", "発売日"),
+            ("가격은? 출시일은?", "가격", "출시일"),
+        ] {
+            assert_eq!(
+                understand(text).ranking_hints().questions,
+                [vec![left], vec![right]],
+                "{text}"
+            );
+        }
+        for text in [
+            "rock and roll",
+            "How to buy bread and butter?",
+            "What is Rust and why?",
+            "What is latency? What is latency?",
+            "https://example.org/?x=y",
+            r#""What is latency? What is bandwidth?""#,
+            "What is Rust? -what is cargo?",
+            "価格と発売日は？",
+            "What one? What two? What three? What four? What five?",
+        ] {
+            assert!(
+                understand(text).ranking_hints().questions.is_empty(),
+                "{text}"
+            );
+        }
+    }
+
     fn weight_of(understanding: &QueryUnderstanding, term: &str) -> f64 {
         understanding
             .terms
@@ -1490,6 +1681,19 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_new_does_not_imply_recency() {
+        for text in ["new york hotels", "New Zealand flights"] {
+            let u = understand(text);
+            assert_eq!(u.freshness, Freshness::Any);
+            assert_eq!(u.intent, SearchIntent::Informational);
+        }
+        assert_eq!(
+            understand("new york hotels today").freshness,
+            Freshness::Recent
+        );
+    }
+
+    #[test]
     fn freshness_any_without_signals() {
         let u = understand("rust async runtime");
         assert_eq!(u.freshness, Freshness::Any);
@@ -1566,6 +1770,21 @@ mod tests {
         assert!(weight_of(&u, "the") < weight_of(&u, "rust"));
         assert!(weight_of(&u, "what") < weight_of(&u, "rust"));
         assert!(!u.terms.iter().any(|t| t.is_entity && t.text == "the"));
+    }
+
+    #[test]
+    fn quoted_code_preserves_intent_and_entity_order() {
+        let u = understand(r#"Tokio "std::io" example.com "Tokio""#);
+        assert_eq!(u.intent, SearchIntent::CodeTechnical);
+        assert_eq!(u.entities, ["tokio", "std::io", "example.com"]);
+        assert_eq!(
+            u.terms.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
+            ["tokio", "std::io", "example.com", "tokio"]
+        );
+        assert_eq!(
+            understand(r#""parseJson()""#).intent,
+            SearchIntent::CodeTechnical
+        );
     }
 
     #[test]

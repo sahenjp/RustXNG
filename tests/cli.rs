@@ -151,81 +151,87 @@ fn check_config_cannot_be_combined_with_mcp() {
 }
 
 #[cfg(unix)]
-#[test]
-fn sigterm_stops_the_server_gracefully() {
-    use std::io::Write as _;
-    use std::net::TcpStream;
+struct Server(std::process::Child);
+
+#[cfg(unix)]
+impl Drop for Server {
+    fn drop(&mut self) {
+        // A failed assertion must not leave a server listening after the test.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(unix)]
+fn start_server<T>(settings: &std::path::Path, configure: impl FnOnce(u16) -> T) -> (Server, T) {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::time::{Duration, Instant};
 
-    let dir = tempfile::tempdir().expect("temp dir");
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("pick a port");
-        listener.local_addr().expect("local addr").port()
-    };
-    let settings = dir.path().join("settings.toml");
-    let mut file = std::fs::File::create(&settings).expect("create settings");
-    write!(
-        file,
-        "use_default_settings = false\n[server]\nbind_address = \"127.0.0.1\"\nport = {port}\nsecret_key = \"cli-test-secret\"\n[search]\nlocal_index_path = \"\"\n"
-    )
-    .expect("write settings");
-    drop(file);
+    // Keep parallel tests from picking the same port between release and bind.
+    static STARTUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _startup = STARTUP.lock().unwrap_or_else(|error| error.into_inner());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("pick a port");
+    let port = listener.local_addr().expect("local addr").port();
+    let fixture = configure(port);
+    drop(listener);
+    let mut server = Server(
+        binary()
+            .args(["--config", settings.to_str().expect("utf-8 path")])
+            .env("RUST_LOG", "error")
+            .env("RUSTXNG_IDLE_TIMEOUT", "0")
+            .spawn()
+            .expect("start the server"),
+    );
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rustxng"))
-        .args(["--config", settings.to_str().expect("utf-8 path")])
-        .env("RUST_LOG", "error")
-        .env("RUSTXNG_IDLE_TIMEOUT", "0")
-        .spawn()
-        .expect("start the server");
-
-    // Wait for a real HTTP answer: the shutdown future is polled by the same
-    // server future, so answering requests means SIGTERM is already watched.
+    // A TCP connection can succeed before the HTTP server is serving requests.
     let deadline = Instant::now() + Duration::from_secs(30);
-    let mut ready = false;
     while Instant::now() < deadline {
+        if let Some(status) = server.0.try_wait().expect("check server startup") {
+            panic!("server exited before readiness on port {port}: {status}");
+        }
         if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
-            use std::io::{Read as _, Write as _};
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set health timeout");
             let request = b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-            if stream.write_all(request).is_ok() {
-                let mut answer = String::new();
-                if stream.read_to_string(&mut answer).is_ok() && answer.contains(" 200 ") {
-                    ready = true;
-                    break;
-                }
+            let mut answer = String::new();
+            if stream.write_all(request).is_ok()
+                && stream.read_to_string(&mut answer).is_ok()
+                && answer.starts_with("HTTP/1.1 200 ")
+            {
+                return (server, fixture);
             }
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    if !ready {
-        let _ = child.kill();
-        panic!("the server did not answer /healthz on port {port}");
-    }
+    panic!("the server did not answer /healthz on port {port}");
+}
 
+#[cfg(unix)]
+#[test]
+fn sigterm_stops_the_server_gracefully() {
+    use std::io::Write as _;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let settings = dir.path().join("settings.toml");
+    let (mut server, _) = start_server(&settings, |port| {
+        let mut file = std::fs::File::create(&settings).expect("create settings");
+        write!(
+            file,
+            "use_default_settings = false\n[server]\nbind_address = \"127.0.0.1\"\nport = {port}\nsecret_key = \"cli-test-secret\"\n[search]\nlocal_index_path = \"\"\n"
+        )
+        .expect("write settings");
+    });
     let status = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
+        .args(["-TERM", &server.0.id().to_string()])
         .status()
         .expect("send SIGTERM");
     assert!(status.success(), "kill -TERM failed");
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        match child.try_wait().expect("wait for the server") {
-            Some(status) => {
-                assert_eq!(
-                    status.code(),
-                    Some(0),
-                    "SIGTERM must stop the server cleanly"
-                );
-                return;
-            }
-            None if Instant::now() >= deadline => {
-                let _ = child.kill();
-                panic!("the server did not exit within 15s of SIGTERM");
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
+    let exit = wait_for_exit(&mut server.0, Duration::from_secs(15));
+    assert_eq!(exit.code(), Some(0), "SIGTERM must stop the server cleanly");
 }
 
 /// A fake Mwmbl engine that answers only after `delay`.
@@ -274,20 +280,6 @@ fn shutdown_settings(path: &std::path::Path, engine_url: &str, port: u16, grace:
 }
 
 #[cfg(unix)]
-fn wait_for_healthz(port: u16) {
-    use std::net::TcpStream;
-    use std::time::{Duration, Instant};
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < deadline {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("the server did not listen on port {port}");
-}
-
-#[cfg(unix)]
 fn start_search(port: u16) -> std::thread::JoinHandle<String> {
     std::thread::spawn(move || {
         use std::io::{Read, Write};
@@ -316,7 +308,6 @@ fn wait_for_exit(
         match child.try_wait().expect("wait for the server") {
             Some(status) => return status,
             None if Instant::now() >= deadline => {
-                let _ = child.kill();
                 panic!("the server did not exit within {limit:?}");
             }
             None => std::thread::sleep(Duration::from_millis(50)),
@@ -329,19 +320,12 @@ fn wait_for_exit(
 fn sigterm_drains_an_in_flight_request() {
     use std::time::Duration;
     let dir = tempfile::tempdir().expect("temp dir");
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("pick a port");
-        listener.local_addr().expect("local addr").port()
-    };
     let settings = dir.path().join("settings.toml");
-    let (engine_url, accepted, engine) = spawn_delayed_engine(Duration::from_millis(800));
-    shutdown_settings(&settings, &engine_url, port, 8);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rustxng"))
-        .args(["--config", settings.to_str().expect("utf-8 path")])
-        .env("RUST_LOG", "error")
-        .spawn()
-        .expect("start the server");
-    wait_for_healthz(port);
+    let (mut server, (port, accepted, engine)) = start_server(&settings, |port| {
+        let (engine_url, accepted, engine) = spawn_delayed_engine(Duration::from_millis(800));
+        shutdown_settings(&settings, &engine_url, port, 8);
+        (port, accepted, engine)
+    });
 
     let search = start_search(port);
     // Signal only once the engine really has the request, so a slow runner
@@ -350,7 +334,7 @@ fn sigterm_drains_an_in_flight_request() {
         .recv_timeout(Duration::from_secs(5))
         .expect("the engine received the search");
     let status = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
+        .args(["-TERM", &server.0.id().to_string()])
         .status()
         .expect("send SIGTERM");
     assert!(status.success());
@@ -360,7 +344,7 @@ fn sigterm_drains_an_in_flight_request() {
         answer.starts_with("HTTP/1.1 200"),
         "the in-flight request must finish: {answer:.200}"
     );
-    let exit = wait_for_exit(&mut child, Duration::from_secs(6));
+    let exit = wait_for_exit(&mut server.0, Duration::from_secs(6));
     assert_eq!(exit.code(), Some(0));
     engine.join().expect("engine thread");
 }
@@ -370,19 +354,12 @@ fn sigterm_drains_an_in_flight_request() {
 fn sigterm_stops_after_the_shutdown_grace() {
     use std::time::{Duration, Instant};
     let dir = tempfile::tempdir().expect("temp dir");
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("pick a port");
-        listener.local_addr().expect("local addr").port()
-    };
     let settings = dir.path().join("settings.toml");
-    let (engine_url, accepted, engine) = spawn_delayed_engine(Duration::from_secs(10));
-    shutdown_settings(&settings, &engine_url, port, 1);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rustxng"))
-        .args(["--config", settings.to_str().expect("utf-8 path")])
-        .env("RUST_LOG", "error")
-        .spawn()
-        .expect("start the server");
-    wait_for_healthz(port);
+    let (mut server, (port, accepted, engine)) = start_server(&settings, |port| {
+        let (engine_url, accepted, engine) = spawn_delayed_engine(Duration::from_secs(10));
+        shutdown_settings(&settings, &engine_url, port, 1);
+        (port, accepted, engine)
+    });
 
     let _search = start_search(port);
     accepted
@@ -390,12 +367,12 @@ fn sigterm_stops_after_the_shutdown_grace() {
         .expect("the engine received the search");
     let started = Instant::now();
     let status = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
+        .args(["-TERM", &server.0.id().to_string()])
         .status()
         .expect("send SIGTERM");
     assert!(status.success());
 
-    let exit = wait_for_exit(&mut child, Duration::from_secs(6));
+    let exit = wait_for_exit(&mut server.0, Duration::from_secs(6));
     let elapsed = started.elapsed();
     assert_eq!(exit.code(), Some(0));
     assert!(
