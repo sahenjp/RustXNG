@@ -1,45 +1,59 @@
-# 検索ランキングの品質改善（2026-11-21）
+# 検索ランキングの採点とオフライン回帰
 
-対象: `src/results/`（スコア計算と重複排除）、`src/settings.rs`、`settings.toml`。
-検索は `ResultContainer::extend_from_page` で結果を集約し、`close`
-（new: `close_with`）でスコアを確定して並べ替える。従来のスコアは
-「エンジン重み ÷ 順位」の総和に関連度と権威度を足したもので、次の弱点があった。
-
-- 同じ URL を複数エンジンが返しても、`positions.len()` による重み付け以上の
-  「一致」の評価がない。
-- タイトル・スニペットが問いにどれだけ合っているかを、URL を含む関連度とは
-  別の係数で調整できない。
-- 重複排除はスキーム・フラグメント・トラッキングパラメータの正規化だけで、
-  AMP・モバイル版・印刷版や、同一ホストでパスだけ違う同一記事が残る。
-
-## 変更内容
-
-### 1. 複数ソース一致ボーナス（`search.consensus_weight`）
-
-`close_with` の位置融合スコアに、次の項を加算する（既存の項は変更しない）。
+本番の集約処理は `Query::understanding()` で検索語を解析し、
+`ResultContainer::close_with_understanding` に解析結果を渡す。
+以下は `src/results/mod.rs` と `src/results/rank.rs` で、近接重複や転載を
+統合する前に各候補へ付けるスコアである。
 
 ```text
-consensus(n) = (n - 1) / n        （n = その結果を返したエンジン数）
-score += consensus_weight * consensus(n)
+score = (position + relevance + agreement + text_match + freshness - spam_penalty)
+        * 0.5^deep_page + authority + language
 ```
 
-- n = 1 は 0、n = 2 で 0.5、n = 3 で 0.667。上限は 1.0 未満なので、
-  エンジン数だけで位置融合を打ち消すことはない。
-- 単一エンジン指定（`!engine` など）では 0 にする。既存の relevance/authority と
-  同じ扱いで、エンジン自身の順序を尊重する。
-- 既定 `consensus_weight = 0.5`。0 で無効。
+- 通常の優先度では、エンジン重みの積に順位の個数と順位の逆数の総和を掛けて
+  `position` を求める。高優先度では各順位の逆数を 1、低優先度では 0 とする。
+- `relevance` は URL・タイトル・スニペットなどから求めた関連度に
+  `relevance_weight` を掛けた値である。言語補正にも同じ重みを使う。
+  `authority` は公式サイトの評価から 0.5 を引き、`authority_weight` を掛けた値である。
+- 単一エンジン指定では、集約処理が関連度、権威度、複数ソース一致、
+  テキスト一致の重みをすべて 0 にする。
 
-### 2. タイトル/スニペット一致（`search.text_match_weight`）
+## 複数ソースの一致（`search.consensus_weight`）
 
-URL を含む既存の `relevance_weight` とは別に、タイトル（7 割）と
-スニペット先頭 600 文字（3 割）がクエリ語を含む割合を 0〜1 で計算し、
-`text_match_weight` を掛けて加算する。
+候補を返したエンジン数を n とする。複数のエンジンが同じ候補を返すと加点し、
+各エンジンでの順位 p が低いほど加点を小さくする。
 
-- クエリ語は既存の `query_terms`（3 文字以上の語 + CJK バイグラム）を使う。
-- 単一エンジン指定では 0。
-- 既定 `text_match_weight = 0.1`。0 で無効。
+```text
+consensus = (n - 1) / n                           (n <= 1 なら 0)
+normalized_rrf = mean(61 / (60 + max(p, 1)))      (順位がなければ 0)
+agreement = consensus_weight * consensus * normalized_rrf
+```
 
-### 3. 重複排除の強化（`search.dedup_fuzzy`）
+既定の重みは 0.5。たとえば 2 エンジンがともに 1 位で返すと 0.25 点、
+ともに 5 位で返すと約 0.235 点を加える。重みを 0 にすると無効になる。
+
+## テキスト一致と公開日（`search.text_match_weight`）
+
+語ごとにタイトルに含まれれば 0.7、スニペットの先頭 600 文字に含まれれば
+0.3 を加える。語の集合ごとの平均を `coverage` とし、空集合では 0 とする。
+`terms` は `query_terms` が抽出した語、`focus` は解析で重要度が 0.7 以上の語と
+エンティティを合わせ、重複を除いた集合である。
+
+```text
+text_match = text_match_weight * (coverage(terms) + 0.2 * coverage(focus))
+freshness = text_match * recency_weight * 2^(-age_days / 30)
+spam_penalty = text_match_weight * (content_flag + 0.5 * domain_flag)
+```
+
+- 既定の重みは 0.1 で、テキスト一致だけで最大 0.12 点を加える。
+  重みを 0 にすると、この 3 項がすべて 0 になる。
+- 新しさを求める検索（`Freshness::Recent`）では `recency_weight` が 1、
+  それ以外では 0.5 になる。公開日が欠落、解析不能、未来のいずれかなら加点しない。
+- 3 文字以上の同じ語が 4 回以上連続すると、タイトルまたはスニペット先頭 600 文字では
+  `content_flag`、ホスト名のラベル内では `domain_flag` が 1 になる。
+  それ以外は 0 とし、`xn--` で始まるラベルは検査から除く。
+
+## 重複排除（`search.dedup_fuzzy`）
 
 `dedup_key` にコピー判定を足し、さらに本文類似による統合を 1 パス追加した。
 
@@ -63,11 +77,11 @@ URL を含む既存の `relevance_weight` とは別に、タイトル（7 割）
   有限かつ 0〜100 であることを検査する。
 - `Settings::warnings` は 20 を超える値に対して「位置融合を打ち消し得る」と
   警告する。既定値では警告しない（既存の警告テストも維持）。
-- `close` の既存シグネチャは残し、新しい項を 0 として従来と同じスコアを返す。
-  新しい項を使う呼び出しは `close_with` と `RankingOptions` を使う。
+- `close` は複数ソース一致とテキスト一致の重みを 0 にする。
+  `close_with` では重みを指定できるが、クエリ解析結果は渡さない。
 - `dedup_key` はコピーマーカーのない URL に対して従来と同じ文字列を返す。
 
-## 既定値の根拠（オフライン回帰）
+## 現行のオフライン回帰
 
 `tests/fixtures/quality/engine-snapshots.json` は、リポジトリに記録済みの
 検索実行（`bench/results/issue-resolution-2026-11-05/coverage/standard-1.json.gz`）
@@ -76,8 +90,31 @@ URL を含む既存の `relevance_weight` とは別に、タイトル（7 割）
 `tools/build_quality_fixture.py` に書いた。実プロバイダーへの問い合わせは
 行っていない。
 
-`cargo test --lib results::quality -- --nocapture` の実測（この変更の
-スナップショット上。91 問 = 英語 60・日本語 31）:
+英語 60 問と日本語 31 問について、以下の 2 構成を比較する。
+
+- 基準側はクエリ解析とあいまいな重複排除を無効にし、複数ソース一致と
+  テキスト一致の重みを 0 にする。関連度と権威度には既定値を使う。
+- 現行側は記録済みの検索語を本番と同じ `QueryUnderstanding::analyze` で解析し、
+  解析結果と既定の重みを採点に使う。固定入力には公開日がないため、
+  重要語の一致は評価できるが、公開日による加点は検証できない。
+
+全体と各言語で Hit@1、Hit@5、MRR@10 が基準を下回らないことを検査する。
+MRR@10 の比較では 1e-9 までの誤差を許容する。
+
+クエリ解析を有効にして再測定した結果は次のとおり。矢印は基準側から現行側への変化を示す。
+
+| 対象 | Hit@1 | Hit@5 | MRR@10 |
+| --- | ---: | ---: | ---: |
+| 全体（91 問） | 48 → 49 | 58 → 58 | 0.5750 → 0.5804 |
+| 英語（60 問） | 33 → 34 | 42 → 42 | 0.6141 → 0.6224 |
+| 日本語（31 問） | 15 → 15 | 16 → 16 | 0.4992 → 0.4992 |
+
+この比較では重みや重複排除の設定も異なるため、差をクエリ解析だけの効果とはみなせない。
+
+## 既定値を選んだ当時の測定（2026-11-21）
+
+以下の表と重みの比較は、当時の採点式で同じ 91 問を評価した記録である。
+現行の採点式による実測値は末尾の回帰テストで確認できる。
 
 | 構成 | Hit@1 | Hit@5 | MRR@10 |
 | --- | ---: | ---: | ---: |
@@ -112,18 +149,16 @@ MRR 0.6141 → 0.6224。日本語は 15/31・16/31・0.4992 で不変。
 - 変更前の実プロバイダー比較は行っていない（変更後のライブ測定は
   [BENCHMARK-MULTILINGUAL.md](BENCHMARK-MULTILINGUAL.md) に記録）。60 問の
   Hit@1 は en 8 / ja 2 / ko 1 で、英語以外は検索元の被覆が先に足りない。
-- 韓国語の記録済み実行が存在しないため、オフライン回帰に韓国語の設問は入っていない。
-  多言語 60 問のうち韓国語 20 問は未測定。
+- このオフライン回帰の固定入力には韓国語の設問がない。
 - 重複排除の強化が実結果集合で誤統合を起こさないかは、記録済みスナップショットでは
   検証できていない。規則を保守的にした理由は上記のとおり。
-- レイテンシ・メモリへの影響は測っていない。追加は文字列比較と 1 パスの
-  グルーピングだけで、I/O は増えない。
+- この回帰テストではレイテンシやメモリへの影響は測っていない。
 
 ## 再現
 
 ```bash
 python3 tools/build_quality_fixture.py          # フィクスチャの再生成（決定的）
-cargo test --lib results::quality -- --nocapture  # 変更前後の数値と回帰検査
+CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked -j 2 --lib results::quality -- --nocapture
 cargo test --lib results::tests                    # スコア項と重複排除の単体テスト
 ```
 
