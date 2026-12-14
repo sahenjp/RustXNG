@@ -7,9 +7,9 @@
       "id": "RUSTSEC-2026-0543",
       "kind": "unmaintained",
       "package": "chrono",
-      "version": "0.4.45",
-      "reviewed_at": "2026-11-21",
-      "why_it_stays": "rmcp 3.9.0 and 3.11.0 both declare chrono as a non-optional dependency; schemars 1.x does the same. Dropping our direct dependency does not remove it from the tree.",
+      "version": "0.4.46",
+      "reviewed_at": "2026-12-14",
+      "why_it_stays": "rmcp 3.9.0, 3.11.0, and 3.13.0 all declare chrono as a non-optional dependency; schemars 1.x does the same. Dropping our direct dependency does not remove it from the tree.",
       "exit_condition": "rmcp publishes a release without chrono, or the advisory is withdrawn."
     }
   ]
