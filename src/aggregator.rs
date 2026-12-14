@@ -467,13 +467,6 @@ impl Searcher {
             let mut selected = Vec::new();
             for engine in self.registry.iter() {
                 let name = engine.name().to_string();
-                if request
-                    .disabled_engines
-                    .iter()
-                    .any(|disabled| disabled.eq_ignore_ascii_case(&name))
-                {
-                    continue;
-                }
                 if !explicit.is_empty() {
                     if explicit
                         .iter()
@@ -495,13 +488,20 @@ impl Searcher {
             }
             selected
         };
-        let selected = run(&explicit);
+        let mut selected = run(&explicit);
         if selected.is_empty()
             && !explicit.is_empty()
             && !explicit.iter().any(|name| is_local_source(name))
         {
-            return run(&[]);
+            selected = run(&[]);
         }
+        // A disabled match is still a known name and must not trigger defaults.
+        selected.retain(|engine| {
+            !request
+                .disabled_engines
+                .iter()
+                .any(|disabled| disabled.eq_ignore_ascii_case(engine.name()))
+        });
         selected
     }
 
@@ -533,32 +533,6 @@ impl Searcher {
             .map(|(index, name)| (name, index))
             .collect();
         engines.sort_by_key(|engine| position.get(engine.name()).copied().unwrap_or(usize::MAX));
-    }
-
-    /// Healthy engines of the default selection that a failed run did not
-    /// try yet, best first. This is the automatic fallback when every
-    /// selected engine failed or was skipped (suspended, circuit open).
-    fn fallback_engines(
-        &self,
-        request: &SearchRequest,
-        tried: &[String],
-        intent: SearchIntent,
-    ) -> Vec<EngineHandle> {
-        let mut default_request = request.clone();
-        default_request.engines = Vec::new();
-        default_request.query.engine_refs = Vec::new();
-        let candidates = self.select_engines(&default_request);
-        let mut backups: Vec<EngineHandle> = candidates
-            .into_iter()
-            .filter(|engine| {
-                let name = engine.name();
-                !tried.iter().any(|tried| tried.eq_ignore_ascii_case(name))
-                    && engine.is_applicable(&request.query)
-                    && self.states.is_available(name)
-            })
-            .collect();
-        self.rank_engines_by_health(&mut backups, intent);
-        backups
     }
 
     fn index_is_selected(&self, request: &SearchRequest, name: &str) -> bool {
@@ -853,38 +827,6 @@ impl Searcher {
             outcome.weight *= ROUTED_WEIGHT;
             outcome
         }));
-
-        // Automatic fallback: when every engine that ran failed or was
-        // skipped (suspended, circuit open), retry once with the healthy
-        // engines of the default selection that this run did not try.
-        // Requests pinned to a local index never fall back to the network.
-        let pinned_local = request
-            .explicit_engines()
-            .iter()
-            .any(|name| is_local_source(name));
-        let any_results = outcomes
-            .iter()
-            .any(|outcome| outcome.items.as_ref().is_ok_and(|items| !items.is_empty()));
-        if !any_results && !request.strict_engines && !pinned_local {
-            let tried: Vec<String> = outcomes
-                .iter()
-                .map(|outcome| outcome.engine.clone())
-                .collect();
-            let backups = self.fallback_engines(&request, &tried, understanding.intent);
-            if !backups.is_empty() {
-                tracing::debug!(
-                    engines = ?backups.iter().map(|engine| engine.name().to_string()).collect::<Vec<_>>(),
-                    "every selected engine failed, falling back to healthy backups"
-                );
-                let backup_outcomes = futures::future::join_all(
-                    backups
-                        .iter()
-                        .map(|engine| self.run_engine_catching(engine, &request, deadline)),
-                )
-                .await;
-                outcomes.extend(backup_outcomes);
-            }
-        }
 
         // Staged searches did not start the lookup while running.
         for outcome in &outcomes {
@@ -3111,6 +3053,47 @@ mod orchestration_tests {
         );
     }
 
+    #[tokio::test]
+    async fn timeout_restores_configured_budget_until_a_new_success() {
+        let mut engine = FakeEngine::build("slow", &["general"], 1, false);
+        let fake = Arc::get_mut(&mut engine).unwrap();
+        fake.delay = Some(Duration::from_millis(600));
+        fake.meta.timeout = Duration::from_secs(2);
+        let searcher = searcher(vec![engine]);
+        searcher.states.record_success(
+            "slow",
+            1,
+            Duration::from_millis(100),
+            &searcher.settings.search,
+        );
+        let request = SearchRequest::new(query("cats", &searcher.registry));
+
+        let now = Instant::now();
+        let budget = |remaining| {
+            adaptive_engine_budget(
+                searcher.states.latency_ewma("slow"),
+                Duration::from_secs(2),
+                now + remaining,
+                now,
+            )
+        };
+        assert_eq!(
+            budget(Duration::from_secs(3)),
+            Some(Duration::from_millis(500))
+        );
+        let first = searcher.search(request.clone()).await;
+        assert_eq!(first.unresponsive_engines[0].error_type, "timeout");
+        assert_eq!(budget(Duration::from_secs(3)), Some(Duration::from_secs(2)));
+        assert_eq!(
+            budget(Duration::from_millis(200)),
+            Some(Duration::from_millis(200))
+        );
+        let recovered = searcher.search(request).await;
+        assert_eq!(recovered.results.len(), 1);
+        assert!(recovered.unresponsive_engines.is_empty());
+        assert!(searcher.states.latency_ewma("slow") >= 0.6);
+    }
+
     /// Below the result target the search keeps waiting: a category with few
     /// engines must not answer with nothing just because one engine is slow.
     #[tokio::test]
@@ -3218,37 +3201,81 @@ mod orchestration_tests {
         );
     }
 
-    /// Automatic fallback: when the pinned primary fails, a healthy engine of
-    /// the default selection answers instead.
     #[tokio::test]
-    async fn a_failed_primary_falls_back_to_a_healthy_backup() {
-        let searcher = searcher(vec![
-            FakeEngine::build("primary", &["general"], 0, true),
-            FakeEngine::build("backup", &["general"], 3, false),
-        ]);
-        let mut request = SearchRequest::new(query("cats", &searcher.registry));
-        request.engines = vec!["primary".to_string()];
-
-        let response = searcher.search(request).await;
-        assert!(response.error.is_none());
-        assert_eq!(response.results.len(), 3, "the backup engine answered");
-        assert!(response.engines.contains(&"backup".to_string()));
-        assert!(
-            response
-                .unresponsive_engines
-                .iter()
-                .any(|engine| engine.engine == "primary"),
-            "the failed primary is still reported"
-        );
+    async fn pinned_offline_failure_or_empty_answer_stays_scoped() {
+        for fails in [true, false] {
+            let primary = FakeEngine::build("primary", &["general"], 0, fails);
+            let backup = FakeEngine::build("backup", &["general"], 3, false);
+            let searcher = searcher(vec![primary.clone(), backup.clone()]);
+            let mut request = SearchRequest::new(query("cats", &searcher.registry));
+            request.engines = vec!["primary".into(), "unknown".into()];
+            let response = searcher.search(request).await;
+            assert!(response.error.is_none());
+            assert!(response.results.is_empty());
+            assert_eq!(response.engines, ["primary"]);
+            assert_eq!(response.unresponsive_engines.len(), usize::from(fails));
+            assert_eq!(primary.queries.lock().unwrap().len(), 1);
+            assert!(backup.queries.lock().unwrap().is_empty());
+        }
     }
 
-    /// A circuit-broken primary is skipped and the healthy backup answers.
     #[tokio::test]
-    async fn a_circuit_broken_primary_falls_back_to_a_healthy_backup() {
-        let mut searcher = searcher(vec![
-            FakeEngine::build("primary", &["general"], 0, false),
-            FakeEngine::build("backup", &["general"], 2, false),
+    async fn disabled_known_engine_does_not_select_defaults() {
+        let backup = FakeEngine::build("backup", &["general"], 3, false);
+        let searcher = searcher(vec![
+            FakeEngine::build("primary", &["general"], 1, false),
+            backup.clone(),
         ]);
+        let mut request = SearchRequest::new(query("cats", &searcher.registry));
+        request.engines = vec!["PRIMARY".into()];
+        request.disabled_engines = vec!["primary".into()];
+        let response = searcher.search(request).await;
+        assert!(response.error.is_some());
+        assert!(response.engines.is_empty());
+        assert!(backup.queries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn staged_failure_advances_only_to_selected_engines() {
+        let other = FakeEngine::build("other", &["general"], 3, false);
+        let mut searcher = searcher(vec![
+            FakeEngine::build("primary", &["general"], 0, true),
+            FakeEngine::build("backup", &["general"], 2, false),
+            other.clone(),
+        ]);
+        Arc::make_mut(&mut searcher.settings).search.staged_tier = 1;
+        let mut request = SearchRequest::new(query("cats", &searcher.registry));
+        request.engines = vec!["primary".into(), "backup".into()];
+        request.strategy = crate::settings::SearchStrategy::Staged;
+        let response = searcher.search(request).await;
+        assert_eq!(response.engines, ["primary", "backup"]);
+        assert_eq!(response.unresponsive_engines[0].engine, "primary");
+        assert_eq!(response.results.len(), 2);
+        assert!(other.queries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn staged_deadline_does_not_report_an_unstarted_tier() {
+        let mut slow = FakeEngine::build("slow", &["general"], 1, false);
+        Arc::get_mut(&mut slow).unwrap().delay = Some(Duration::from_millis(300));
+        let backup = FakeEngine::build("backup", &["general"], 1, false);
+        let mut searcher = searcher(vec![slow, backup.clone()]);
+        Arc::make_mut(&mut searcher.settings).search.staged_tier = 1;
+        let mut request = SearchRequest::new(query("cats", &searcher.registry));
+        request.strategy = crate::settings::SearchStrategy::Staged;
+        request.timeout_limit = Some(0.1);
+        let response = searcher.search(request).await;
+        assert_eq!(response.engines, ["slow"]);
+        assert_eq!(response.unresponsive_engines.len(), 1);
+        assert_eq!(response.unresponsive_engines[0].error_type, "timeout");
+        assert!(backup.queries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn circuit_broken_bang_does_not_contact_other_engines() {
+        let primary = FakeEngine::build("primary", &["general"], 0, false);
+        let backup = FakeEngine::build("backup", &["general"], 2, false);
+        let mut searcher = searcher(vec![primary.clone(), backup.clone()]);
         searcher.settings = Arc::new({
             let mut settings = (*searcher.settings).clone();
             settings.search.circuit = crate::settings::CircuitSettings {
@@ -3267,11 +3294,13 @@ mod orchestration_tests {
             .states
             .record_failure("primary", FailureKind::Timeout, &searcher.settings.search);
 
-        let mut request = SearchRequest::new(query("cats", &searcher.registry));
-        request.engines = vec!["primary".to_string()];
+        let request = SearchRequest::new(query("!primary cats", &searcher.registry));
+        assert_eq!(request.explicit_engines(), ["primary"]);
         let response = searcher.search(request).await;
-        assert_eq!(response.results.len(), 2, "the backup engine answered");
-        assert!(response.engines.contains(&"backup".to_string()));
+        assert!(response.results.is_empty());
+        assert_eq!(response.engines, ["primary"]);
+        assert!(primary.queries.lock().unwrap().is_empty());
+        assert!(backup.queries.lock().unwrap().is_empty());
         let primary = response
             .unresponsive_engines
             .iter()
