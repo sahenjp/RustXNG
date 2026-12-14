@@ -3,6 +3,20 @@
 
 このファイルの形式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に従います。バージョニング方針は本文末尾の「セマンティックバージョニング」を参照してください。
 
+## [0.41.0](https://github.com/sahenjp/RustXNG/compare/v0.40.1...v0.41.0) (2026-12-14)
+
+
+### Features
+
+* **pipeline:** wire QueryUnderstanding, Adaptive Routing, and Advanced Ranking ([#17](https://github.com/sahenjp/RustXNG/issues/17)) ([ea0f50b](https://github.com/sahenjp/RustXNG/commit/ea0f50bd71dabd40a7e889f63117d6961490211a))
+* **query:** add LLM-independent query understanding and intent analysis ([#15](https://github.com/sahenjp/RustXNG/issues/15)) ([9ec18d2](https://github.com/sahenjp/RustXNG/commit/9ec18d241aca1f4c60d2ad53a8dc497039c4d490))
+* **ranking:** add RRF fusion, freshness boost, spam penalty, and explainability ([#16](https://github.com/sahenjp/RustXNG/issues/16)) ([ebf1ed6](https://github.com/sahenjp/RustXNG/commit/ebf1ed6e7e29730568210976c69d3fcc1c81e551))
+
+
+### Bug Fixes
+
+* **network:** allow private proxies for engine requests ([#2](https://github.com/sahenjp/RustXNG/issues/2)) ([58bcce3](https://github.com/sahenjp/RustXNG/commit/58bcce3f17e5097106acce1b61183e8750696059)), closes [#1](https://github.com/sahenjp/RustXNG/issues/1)
+
 ## [0.40.1](https://github.com/RustXNG/RustXNG/compare/v0.40.0...v0.40.1) (2026-11-25)
 
 ### Bug Fixes

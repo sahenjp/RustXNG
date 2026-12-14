@@ -34,7 +34,7 @@ RustXNG는 여러 검색 제공자의 결과를 하나의 순위 목록으로 �
 
 <!-- x-release-please-start-version -->
 ```bash
-cargo install --git https://github.com/sahenjp/rustxng.git --tag v0.40.1 --locked
+cargo install --git https://github.com/sahenjp/rustxng.git --tag v0.41.0 --locked
 ```
 <!-- x-release-please-end -->
 
