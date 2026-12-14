@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use super::{RankingOptions, SearchResult, domain_matches, host_of};
-use crate::query::{Freshness, QueryUnderstanding, query_language};
+use crate::query::{Freshness, QueryUnderstanding, RankingHints, contains_concept, query_language};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 
 /// Lowercase query terms (latin words of 3+, plus CJK bigrams) used by
@@ -101,6 +101,7 @@ pub fn relevance_score(result: &SearchResult, terms: &[String]) -> f64 {
 pub(super) struct RankingSignals<'a> {
     recent: bool,
     focus: Vec<&'a str>,
+    hints: RankingHints,
 }
 
 impl<'a> RankingSignals<'a> {
@@ -115,13 +116,14 @@ impl<'a> RankingSignals<'a> {
         Self {
             recent: query.freshness == Freshness::Recent,
             focus,
+            hints: query.ranking_hints(),
         }
     }
 }
 
-/// Title and snippet coverage, with up to 20% extra credit for covering
-/// entities and high-importance terms (including whole quoted phrases).
-fn text_match(title: &str, content: &str, terms: &[String], focus: &[&str]) -> f64 {
+/// Title and snippet coverage plus at most 0.2 for focus terms and 0.15
+/// each for equivalent concepts and balanced coverage of subquestions.
+fn text_match(title: &str, content: &str, terms: &[String], signals: &RankingSignals) -> f64 {
     let title = title.to_lowercase();
     let snippet: String = content.chars().take(600).collect::<String>().to_lowercase();
     let coverage = |term: &str| {
@@ -130,8 +132,40 @@ fn text_match(title: &str, content: &str, terms: &[String], focus: &[&str]) -> f
         heading + body
     };
     let base = terms.iter().map(|term| coverage(term)).sum::<f64>() / terms.len().max(1) as f64;
-    let bonus = focus.iter().map(|term| coverage(term)).sum::<f64>() / focus.len().max(1) as f64;
-    base + 0.2 * bonus
+    // Match each concept once, including the original spelling (especially
+    // two-letter abbreviations omitted by query_terms). Credit the least
+    // covered question so repeated evidence for one cannot cover another.
+    let hints = &signals.hints;
+    let evidence = |term: &str| {
+        0.7 * f64::from(contains_concept(&title, term))
+            + 0.3 * f64::from(contains_concept(&snippet, term))
+    };
+    // A focus match on "AI" in "email" would outweigh a real synonym.
+    let bonus = signals
+        .focus
+        .iter()
+        .map(|term| {
+            if term.len() == 2 && hints.aliases.iter().any(|group| group.contains(term)) {
+                evidence(term)
+            } else {
+                coverage(term)
+            }
+        })
+        .sum::<f64>()
+        / signals.focus.len().max(1) as f64;
+    let expansion = hints
+        .aliases
+        .iter()
+        .map(|group| group.iter().map(|term| evidence(term)).fold(0.0, f64::max))
+        .sum::<f64>()
+        / hints.aliases.len().max(1) as f64;
+    let balance = hints
+        .questions
+        .iter()
+        .map(|terms| terms.iter().map(|term| evidence(term)).sum::<f64>() / terms.len() as f64)
+        .reduce(f64::min)
+        .unwrap_or_default();
+    base + 0.2 * bonus + 0.15 * expansion + 0.15 * balance
 }
 
 /// Agreement of independent sources, in 0.0 ..= 1.0.
@@ -266,7 +300,7 @@ pub(super) fn score_candidate(
     }
     if options.text_match > 0.0 {
         score.text_match =
-            options.text_match * text_match(&result.title, &result.content, terms, &signals.focus);
+            options.text_match * text_match(&result.title, &result.content, terms, signals);
         let recency_weight = if signals.recent { 1.0 } else { 0.5 };
         score.freshness =
             recency_weight * score.text_match * freshness(result.published_date.as_deref(), now);
@@ -1149,25 +1183,37 @@ mod tests {
     }
 
     #[test]
+    fn alias_credit_is_capped_per_concept_and_obeys_snippet_limit() {
+        let query = QueryUnderstanding::analyze("ai");
+        let signals = RankingSignals::new(Some(&query));
+        let score = |title, body| text_match(title, body, &[], &signals);
+        assert_eq!(score("Email", "html"), 0.0);
+        assert_eq!(score("人工知能", ""), score("人工知能 인공지능", ""));
+        assert_eq!(score("", "Artificial intelligence"), 0.15 * 0.3);
+        assert_eq!(score("", &format!("{} AI", "x".repeat(600))), 0.0);
+    }
+
+    #[test]
     fn title_and_snippet_matches_are_counted_separately_from_the_url() {
         let terms = query_terms("async runtime tutorial");
+        let signals = RankingSignals::default();
         let titled = text_match(
             "Async runtime tutorial",
             "how to use the runtime",
             &terms,
-            &[],
+            &signals,
         );
         let snippet_only = text_match(
             "Some page",
             "an async runtime tutorial for beginners",
             &terms,
-            &[],
+            &signals,
         );
-        let missing = text_match("Unrelated", "nothing here", &terms, &[]);
+        let missing = text_match("Unrelated", "nothing here", &terms, &signals);
         assert!(titled > snippet_only, "{titled} vs {snippet_only}");
         assert!(snippet_only > missing);
         assert_eq!(missing, 0.0);
-        assert_eq!(text_match("anything", "anything", &[], &[]), 0.0);
+        assert_eq!(text_match("anything", "anything", &[], &signals), 0.0);
     }
 
     #[test]
