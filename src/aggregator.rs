@@ -720,12 +720,8 @@ impl Searcher {
             }
         }
         let understanding = request.query.understanding();
-        // Keep the inferred window off the shared query. Only engines that
-        // advertise time filtering receive it at dispatch.
-        request.time_range = request
-            .time_range
-            .or(request.query.time_range)
-            .or_else(|| understanding.freshness.suggested_time_range());
+        // Inferred recency influences ranking. Only explicit ranges restrict providers.
+        request.time_range = request.time_range.or(request.query.time_range);
         let mut engines = self.select_engines(&request);
         if request.strict_engines {
             let explicit = request.explicit_engines();
@@ -2234,15 +2230,16 @@ mod orchestration_tests {
     }
 
     #[tokio::test]
-    async fn recent_search_hints_only_capable_engines_and_preserves_explicit_ranges() {
+    async fn recent_search_dispatches_only_explicit_ranges_with_request_precedence() {
         let mut capable = FakeEngine::build("capable", &["general"], 1, false);
         Arc::get_mut(&mut capable).unwrap().meta.time_range_support = true;
         let plain = FakeEngine::build("plain", &["general"], 1, false);
         let searcher = searcher(vec![plain.clone(), capable.clone()]);
-        for (query_range, request_range, expected) in [
-            (None, None, TimeRange::Week),
-            (Some(TimeRange::Month), None, TimeRange::Month),
-            (None, Some(TimeRange::Day), TimeRange::Day),
+        for (query_range, request_range) in [
+            (None, None),
+            (Some(TimeRange::Month), None),
+            (None, Some(TimeRange::Day)),
+            (Some(TimeRange::Month), Some(TimeRange::Day)),
         ] {
             let mut request = SearchRequest::new(query("latest rust release", &searcher.registry));
             request.query.time_range = query_range;
@@ -2251,7 +2248,7 @@ mod orchestration_tests {
             assert!(response.error.is_none());
             assert_eq!(
                 capable.queries.lock().unwrap().pop().unwrap().time_range,
-                Some(expected)
+                request_range.or(query_range)
             );
             assert_eq!(
                 plain.queries.lock().unwrap().pop().unwrap().time_range,
