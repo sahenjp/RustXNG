@@ -418,7 +418,7 @@ impl EngineStates {
         })
     }
 
-    /// Observed latency EWMA of one engine in seconds (0 when it never ran).
+    /// Observed latency EWMA of one engine in seconds (0 before a success or after a timeout).
     pub fn latency_ewma(&self, engine: &str) -> f64 {
         self.with_state(engine, |state| state.stats.latency_ewma)
     }
@@ -531,6 +531,9 @@ impl EngineStates {
             state.stats.errors += 1;
             if kind == FailureKind::Timeout {
                 state.stats.timeouts += 1;
+                // A stale fast sample can cut off every subsequent response.
+                // Relearn latency with the configured budget on the next run.
+                state.stats.latency_ewma = 0.0;
             }
             if kind == FailureKind::Http {
                 state.stats.http_errors += 1;
