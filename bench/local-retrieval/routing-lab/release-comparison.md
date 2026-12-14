@@ -5,8 +5,10 @@ and first-place hits rose from 72 to 78 out of 108 searches. Misleading
 signals cost nine extra calls in sparse searches and lost all six previous
 hits in dense searches. The aggregate depends on the mix of queries.
 
-Each cell shows v0.40.1 (`a7968c9`) followed by `797044c`. Each group
-contains 18 searches per condition.
+Each cell shows the `v0.40.0` (`d77aa82`) and `v0.40.1` (`a7968c9`)
+baseline (both revisions produce identical counts) followed by the candidate
+revision containing this document. Each group contains 18 searches per
+condition.
 
 | Intent signal | Sparse calls | Sparse hits@1 | Dense calls | Dense hits@1 |
 | --- | ---: | ---: | ---: | ---: |
@@ -43,15 +45,17 @@ frequencies, warm-engine behavior, network latency or live relevance.
 ## Reproduce
 
 Run from the repository root with locked dependencies cached locally.
-Use a fresh temporary directory per revision and the same test file for both.
+Use a fresh temporary directory per archived revision (`v0.40.0`, `v0.40.1`,
+and `HEAD` for the revision containing this document) with the same test file.
 
 ```sh
 set -eu
 export CARGO_NET_OFFLINE=true
-for rev in v0.40.1 797044c5767ee9b0e69406785f770e3c82def0f8; do
+for rev in v0.40.0 v0.40.1 HEAD; do
     dir=$(mktemp -d)
     git archive "$rev" | tar -x -C "$dir"
     cp tests/routing_efficiency.rs "$dir/tests/"
     (cd "$dir" && CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked -j2 --test routing_efficiency -- --nocapture)
+    rm -rf "$dir"
 done
 ```
