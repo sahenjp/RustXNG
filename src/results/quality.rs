@@ -13,6 +13,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use super::{DedupPolicy, EngineItem, RankingOptions, ResultContainer, SearchResult, query_terms};
+use crate::query::QueryUnderstanding;
 use crate::settings::Settings;
 
 const FIXTURE: &str = "tests/fixtures/quality/engine-snapshots.json";
@@ -69,6 +70,7 @@ struct FixtureResult {
 
 #[derive(Debug, Clone, Copy)]
 struct Config {
+    analyze_query: bool,
     url_variants: bool,
     near_duplicates: bool,
     relevance: f64,
@@ -78,11 +80,11 @@ struct Config {
 }
 
 impl Config {
-    /// The behaviour before this change: the shipped relevance and authority
-    /// terms, URL-only deduplication, and no consensus or title/snippet term.
+    /// Preserve the recorded baseline without query understanding or fuzzy deduplication.
     fn baseline() -> Self {
         let search = Settings::defaults().search;
         Self {
+            analyze_query: false,
             url_variants: false,
             near_duplicates: false,
             relevance: search.relevance_weight,
@@ -95,6 +97,7 @@ impl Config {
     fn shipped() -> Self {
         let search = Settings::defaults().search;
         Self {
+            analyze_query: true,
             url_variants: search.dedup_fuzzy,
             near_duplicates: search.dedup_fuzzy,
             relevance: search.relevance_weight,
@@ -172,7 +175,11 @@ fn run(fixture: &Fixture, config: Config) -> Run {
             container.extend_at_positions(&engine.name, engine.weight, items);
         }
         let terms = query_terms(&query.query);
-        container.close_with(
+        // Analyze the recorded search text just as Query::understanding does.
+        let understanding = config
+            .analyze_query
+            .then(|| QueryUnderstanding::analyze(&query.query));
+        container.close_with_understanding(
             |_| 1.0,
             &terms,
             &query.query,
@@ -182,6 +189,8 @@ fn run(fixture: &Fixture, config: Config) -> Run {
                 consensus: config.consensus,
                 text_match: config.text_match,
             },
+            understanding.as_ref(),
+            |_, _| {},
         );
         let urls: Vec<&str> = container
             .ordered()
@@ -364,8 +373,15 @@ fn the_shipped_defaults_do_not_lower_the_recorded_snapshot() {
     let baseline = run(&fixture, Config::baseline());
     let shipped = run(&fixture, Config::shipped());
     println!(
-        "offline fixture (reconstructed recording, not live quality): {} questions",
-        baseline.all.questions
+        "offline fixture (reconstructed recording, not live quality): {} questions\n\
+         all: before hit@1={} hit@5={} mrr@10={:.4} | after hit@1={} hit@5={} mrr@10={:.4}",
+        baseline.all.questions,
+        baseline.all.hit1,
+        baseline.all.hit5,
+        baseline.all.mrr,
+        shipped.all.hit1,
+        shipped.all.hit5,
+        shipped.all.mrr,
     );
     for (lang, before) in &baseline.by_language {
         let after = &shipped.by_language[lang];

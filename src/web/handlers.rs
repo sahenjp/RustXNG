@@ -1583,6 +1583,7 @@ mod tests {
                 timeouts: 1,
                 http_errors: 1,
                 total_time: 1.5,
+                latency_ewma: 0.15,
             },
             consecutive_failures: 2,
             suspended: true,

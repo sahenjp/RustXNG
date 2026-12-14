@@ -25,7 +25,7 @@ LLMや特定の外部検索サービスを必須とせず、低リソース環�
 | `v0.32.0` | Existing Release | メタ検索基盤 | リリース済み |
 | `v0.40.0` | Foundation | 既存機能の完成・内部基盤の成熟化 | リリース済み |
 | `v0.40.1` | Foundation Patch | 抽出・プライバシー・MCP保護・韓国語索引・文書整合 | リリース済み |
-| `v0.50.0` | Search Intelligence | 独自ルーティング・ランキング・検索意図理解 | 計画 |
+| `v0.50.0` | Search Intelligence | 独自ルーティング・ランキング・検索意図理解 | 実装済み（未リリース） |
 | `v0.60.0` | Independent Search | クローラー・ネイティブ索引・ハイブリッド検索 | 計画 |
 | `v0.70.0` | Agent Infrastructure | AI向けAPI・MCP・根拠管理 | 計画 |
 | `v0.80.0` | Performance & Quality | 性能・検索品質の実証 | 計画 |
@@ -97,46 +97,46 @@ LLMや特定の外部検索サービスを必須とせず、低リソース環�
 
 ### 5.1 Adaptive Search Routing
 
-v0.40.0 の `engine/state.rs` は検索元ごとの失敗率、休止、サーキットブレーカーを管理する。これらの観測値をルーティングの評価に使う。
+`src/engine/state.rs` が検索元ごとの失敗率・連続失敗・休止・サーキット状態・`latency_ewma`・相対品質 `relative_quality` を管理し、`src/aggregator.rs` が健全性順並べ替え、言語・意図優先、段階実行・境界付き並列実行、動的タイムアウト、フォールバック、統合重み調整を行う。
 
-- [ ] クエリに応じた検索エンジンの自動選択
-- [ ] 言語・カテゴリ・検索意図によるルーティング
-- [ ] エンジン成功率の学習
-- [ ] レイテンシの動的評価
-- [ ] 検索品質に基づくエンジン重み付け
-- [ ] 不要な検索リクエストの削減
-- [ ] 動的タイムアウト
-- [ ] 障害発生時の自動フォールバック
+- [x] クエリに応じた検索エンジンの自動選択（`site_routes` による名指し専門検索元ルーティング、`is_applicable` 判定、`site_scoped_retry`、`rank_engines_by_health`）
+- [x] 言語・カテゴリ・検索意図によるルーティング（`prefers_language_support` と `SearchIntent` による健全性同点時の優先順位付け、カテゴリ選択）
+- [x] エンジン成功率の学習（`routing_score` におけるローリング失敗率 `failure_ratio`、連続失敗数、サーキット状態の反映）
+- [x] レイテンシの動的評価（`latency_ewma` の EWMA 更新、タイムアウト時の 0 リセットによる再学習、`routing_score` での反映）
+- [x] 検索品質に基づくエンジン重み付け（`weight_by_quality` / `observe_quality` による `relevance_score` 相対差 EWMA と `[0.9, 1.1]` 範囲内の統合重み調整）
+- [x] 不要な検索リクエストの削減（`run_staged` 段階打ち切り、`run_parallel_bounded` の `early_stop_grace`、`is_applicable` 除外、`empty_result_limit` 休止）
+- [x] 動的タイムアウト（`adaptive_engine_budget` による `latency_ewma * 2.0` の `[500ms, engine.timeout]` クランプと検索期限上限）
+- [x] 障害発生時の自動フォールバック（`rank_engines` が劣化・休止・サーキット開放エンジンを除外せず後尾に残し、一次失敗・不足時に段階実行等でフォールバック）
 
 ### 5.2 Query Understanding
 
-v0.40.0 の `query.rs` は文字種から言語を判定する。韓国語はハングルの検出で判定する。
+`src/query.rs` の `QueryUnderstanding::analyze` と `ranking_hints` が、外部検索語を書き換えずにローカルの意図分類・鮮度判定・語重み付け・有界概念展開・副質問分解を行う。
 
-- [ ] クエリ分類
-- [ ] 検索意図の推定
-- [ ] 多言語クエリ解析
-- [ ] クエリ正規化
-- [ ] クエリ展開
-- [ ] 複雑な質問の分解
-- [ ] 検索語の重要度推定
-- [ ] 時事性・鮮度要求の判定
-- [ ] エンティティ抽出
-- [ ] LLM非依存のクエリ理解
+- [x] クエリ分類（`SearchIntent` 5 区分、`Freshness` 3 区分、文字種に基づく言語判定）
+- [x] 検索意図の推定（語彙スコアによる `News` / `CodeTechnical` / `Factual` / `Navigational` / `Informational` 分類）
+- [x] 多言語クエリ解析（日・英・韓のストップワード、CJK バイグラム、多言語の意図・鮮度・概念辞書・質問分解）
+- [x] クエリ正規化（空白正規化、前後句読点トリム、引用符フレーズおよびコード・ドメイン内記号の保持）
+- [x] クエリ展開（`ranking_hints` によるローカル採点限定の有界対訳概念展開：10 概念グループ・最大 4 概念・境界一致・演算子やコードクエリ時は停止）
+- [x] 複雑な質問の分解（`subquestions` による 2〜4 節の疑問分解・共有主語除去と、`text_match` での最小被覆 `balance` 加点）
+- [x] 検索語の重要度推定（`term_weight` による `0.0..=1.0` 重み付けと `important_terms(0.7)` による `focus` 抽出）
+- [x] 時事性・鮮度要求の判定（西暦年・相対年・日英韓の新着語句による `Freshness::Recent` / `Year` 判定と採点重み倍化）
+- [x] エンティティ抽出（大文字語・数値・ドメイン/URL・コード識別子・引用フレーズを `entities` に重複除去抽出）
+- [x] LLM非依存のクエリ理解（外部モデルやネットワークを使わない語彙・規則ベースの解析）
 
 ### 5.3 Advanced Ranking
 
-v0.40.0 の `results/rank.rs` にはエンジン間の一致、タイトル・スニペットの検索語被覆、情報源の重み付けがある。ローカル索引の BM25 と意味スコアの合成は `localindex.rs` と `aggregator.rs` を参照。
+`src/results/rank.rs` と `src/results/mod.rs`、`src/aggregator.rs` が候補スコアリングと重複排除・統合を行う。ローカル索引の BM25 と意味スコアの合成は `localindex.rs` と `aggregator.rs` を参照。
 
-- [ ] BM25ベースの関連度評価
-- [ ] RRFなどのランキング統合方式の比較
-- [ ] セマンティックスコアとの統合
-- [ ] 情報の鮮度評価
-- [ ] 情報源の品質評価
-- [ ] コンテンツ品質評価
-- [ ] 検索結果の多様性確保
-- [ ] SEOスパム対策
-- [ ] 言語別ランキング最適化
-- [ ] ランキング根拠の説明可能性
+- [x] BM25ベースの関連度評価（本番のローカル索引 `localindex.rs` で Tantivy BM25 を使用。外部 Web メタ検索結果全体のグローバル BM25 採点は未実装）
+- [x] RRFなどのランキング統合方式の比較（`examples/fusion_lab.rs` と `bench/local-retrieval/fusion-lab/` で既存方式・RRF・正規化和・多様性を比較し、`results/rank.rs` の `agreement` に `normalized_rrf` を導入）
+- [x] セマンティックスコアとの統合（`blend_index_hits` / `semantic_weights` および任意設定の `rerank_by_embedding` によるコサイン類似度統合）
+- [x] 情報の鮮度評価（`freshness` による 30 日半減期減衰、`text_match` 乗算、`Freshness::Recent` 時の重み倍化）
+- [x] 情報源の品質評価（`authority` による正規サイト優遇とミラー降格、エンジン重み、および `weight_by_quality` による相対品質重み調整）
+- [x] コンテンツ品質評価（`quality::inspect` による偽装応答除外と `relevance` のパス深さ・スニペット採点を実装。ページ本文単位の一般品質評価は未実装）
+- [x] 検索結果の多様性確保（ローカル索引の `cap_per_host` と `order_results` のカテゴリグルーピングを実装。一般 Web 結果全体のドメイン多様性再配列は未採用）
+- [x] SEOスパム対策（`spam_penalty` によるタイトル・スニペット・ドメイン内の連続語詰め込み減点、ミラー降格、近接重複・転載統合）
+- [x] 言語別ランキング最適化（`page_language_adjustment`・`wikipedia_language_penalty`・`prefers_language_support`・CJK バイグラム・多言語概念展開）
+- [x] ランキング根拠の説明可能性（公開 Rust コールバック `close_with_explanations` と `ScoreBreakdown` を実装。HTTP JSON / MCP 出力への根拠付与は未実装で、公開コールバックはクエリ理解情報を使用しない）
 
 ### 5.4 目標検索パイプライン
 
