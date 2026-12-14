@@ -17,6 +17,9 @@ use crate::settings::{CircuitSettings, Search};
 /// successful request resets the ladder.
 const SUSPENSION_BACKOFF_SECONDS: [u64; 4] = [3_600, 21_600, 86_400, 604_800];
 
+/// Weight of the newest latency sample in the per-engine EWMA.
+const LATENCY_EWMA_ALPHA: f64 = 0.3;
+
 /// Counters kept per engine.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EngineStats {
@@ -26,6 +29,11 @@ pub struct EngineStats {
     pub timeouts: u64,
     pub http_errors: u64,
     pub total_time: f64,
+    /// Exponentially weighted moving average of the response time in seconds;
+    /// `LATENCY_EWMA_ALPHA` weights the newest sample. Drives latency-aware
+    /// routing and the dynamic per-engine timeout.
+    #[serde(default)]
+    pub latency_ewma: f64,
 }
 
 impl EngineStats {
@@ -258,6 +266,9 @@ fn observe_circuit(state: &mut EngineState, failed: bool, counted: bool, setting
 
 #[derive(Debug, Clone, Default)]
 struct EngineState {
+    /// Smoothed relevance relative to peers answering the same queries.
+    /// Zero is neutral, including before the first comparable response.
+    relative_quality: f64,
     consecutive_failures: u64,
     /// Successful answers that carried no results. An engine that keeps
     /// answering nothing is costing every search its timeout for free.
@@ -410,6 +421,81 @@ impl EngineStates {
         })
     }
 
+    /// Observed latency EWMA of one engine in seconds (0 before a success or after a timeout).
+    pub fn latency_ewma(&self, engine: &str) -> f64 {
+        self.with_state(engine, |state| state.stats.latency_ewma)
+    }
+
+    /// Whether the engine may be picked as a routing target right now: not
+    /// suspended or resting, and its circuit is not open. A half-open circuit
+    /// still counts as available; its trial is granted when the engine runs.
+    pub fn is_available(&self, engine: &str) -> bool {
+        if self.suspension(engine).is_some() {
+            return false;
+        }
+        self.with_state(engine, |state| {
+            state.circuit.report_state(Instant::now()) != CircuitState::Open
+        })
+    }
+
+    /// Health- and latency-aware routing score in `[0.0, 1.0]`; higher is
+    /// healthier. Combines the rolling failure rate, the consecutive-failure
+    /// streak, the circuit phase and the latency EWMA measured against the
+    /// whole-search budget. Suspended engines score 0 but are still listed by
+    /// [`EngineStates::rank_engines`], so they remain available as fallback.
+    pub fn routing_score(&self, engine: &str, settings: &Search) -> f64 {
+        self.with_state(engine, |state| {
+            let now = Instant::now();
+            let suspended = state.suspended_until.is_some_and(|until| until > now)
+                || state.quiet_until.is_some_and(|until| until > now);
+            if suspended {
+                return 0.0;
+            }
+            // An engine without observations is a neutral candidate: below a
+            // proven fast one, above a degraded one.
+            let mut score = if state.stats.requests == 0 { 0.9 } else { 1.0 };
+            if !state.circuit.outcomes.is_empty() {
+                score -= 0.6 * state.circuit.failure_ratio();
+            }
+            score -= 0.03 * state.consecutive_failures.min(10) as f64;
+            match state.circuit.report_state(now) {
+                CircuitState::Open => score *= 0.05,
+                CircuitState::HalfOpen => score *= 0.7,
+                CircuitState::Closed => {}
+            }
+            let ewma = state.stats.latency_ewma;
+            if ewma > 0.0 {
+                // An engine that usually answers near the whole-search budget
+                // is slow even when it never fails.
+                score -= 0.3 * (ewma / settings.timeout_limit.max(0.1)).min(1.0);
+            }
+            score.clamp(0.0, 1.0)
+        })
+    }
+
+    /// Order engine names best first. The sort is stable, so engines with
+    /// equal scores keep their incoming (registry) order, and degraded
+    /// engines stay in the list at the back instead of being dropped: they
+    /// are the fallback when the healthy primaries fail.
+    pub fn rank_engines(&self, engines: &[String], settings: &Search) -> Vec<String> {
+        let mut scored: Vec<(f64, String)> = engines
+            .iter()
+            .map(|engine| (self.routing_score(engine, settings), engine.clone()))
+            .collect();
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        scored.into_iter().map(|(_, engine)| engine).collect()
+    }
+
+    /// Use only prior observations for this merge. The first comparison
+    /// adjusts the next weight by at most 2%, and the total by at most 10%.
+    pub(crate) fn observe_quality(&self, engine: &str, difference: f64) -> f64 {
+        self.with_state(engine, |state| {
+            let factor = 1.0 + 0.1 * state.relative_quality;
+            state.relative_quality += 0.2 * (difference.clamp(-1.0, 1.0) - state.relative_quality);
+            factor
+        })
+    }
+
     /// Record a successful request.
     pub fn record_success(
         &self,
@@ -440,7 +526,14 @@ impl EngineStates {
             state.suspension_reason = None;
             state.stats.requests += 1;
             state.stats.results += results as u64;
-            state.stats.total_time += elapsed.as_secs_f64();
+            let seconds = elapsed.as_secs_f64();
+            state.stats.total_time += seconds;
+            let ewma = &mut state.stats.latency_ewma;
+            *ewma = if *ewma <= 0.0 {
+                seconds
+            } else {
+                LATENCY_EWMA_ALPHA * seconds + (1.0 - LATENCY_EWMA_ALPHA) * *ewma
+            };
         });
     }
 
@@ -451,6 +544,9 @@ impl EngineStates {
             state.stats.errors += 1;
             if kind == FailureKind::Timeout {
                 state.stats.timeouts += 1;
+                // A stale fast sample can cut off every subsequent response.
+                // Relearn latency with the configured budget on the next run.
+                state.stats.latency_ewma = 0.0;
             }
             if kind == FailureKind::Http {
                 state.stats.http_errors += 1;
@@ -1173,5 +1269,112 @@ mod tests {
             .unwrap();
         assert!(!snap.suspended);
         assert!(snap.suspension_reason.is_none());
+    }
+
+    #[test]
+    fn quality_is_bounded_and_can_recover_without_changing_health() {
+        let states = EngineStates::new();
+        let settings = Search::default();
+        let health = states.routing_score("eng", &settings);
+        assert_eq!(states.observe_quality("eng", -1.0), 1.0);
+        for _ in 0..100 {
+            assert!((0.9..1.0).contains(&states.observe_quality("eng", -1.0)));
+        }
+        for _ in 0..100 {
+            assert!((0.9..=1.1).contains(&states.observe_quality("eng", 1.0)));
+        }
+        assert!(states.observe_quality("eng", 0.0) > 1.09);
+        assert_eq!(states.routing_score("eng", &settings), health);
+    }
+
+    #[test]
+    fn latency_ewma_weights_recent_responses_more() {
+        let states = EngineStates::new();
+        let settings = Search::default();
+        assert_eq!(states.latency_ewma("eng"), 0.0, "no observation yet");
+
+        states.record_success("eng", 1, Duration::from_millis(100), &settings);
+        assert!((states.latency_ewma("eng") - 0.1).abs() < 1e-9);
+
+        states.record_success("eng", 1, Duration::from_millis(300), &settings);
+        let expected = LATENCY_EWMA_ALPHA * 0.3 + (1.0 - LATENCY_EWMA_ALPHA) * 0.1;
+        assert!(
+            (states.latency_ewma("eng") - expected).abs() < 1e-9,
+            "the newer sample weighs {LATENCY_EWMA_ALPHA}"
+        );
+    }
+
+    #[test]
+    fn routing_ranks_fast_healthy_engines_first_and_keeps_degraded_ones() {
+        let states = EngineStates::new();
+        let settings = Search::default();
+        states.record_success("fast", 5, Duration::from_millis(50), &settings);
+        states.record_success("slow", 5, Duration::from_millis(2_900), &settings);
+        // Two soft failures suspend the engine briefly and mark the streak.
+        states.record_failure("flaky", FailureKind::Other, &settings);
+        states.record_failure("flaky", FailureKind::Other, &settings);
+
+        let names = ["slow", "flaky", "fast", "untried"]
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect::<Vec<_>>();
+        let ranked = states.rank_engines(&names, &settings);
+
+        assert_eq!(ranked[0], "fast", "fast and healthy goes first");
+        assert_eq!(
+            ranked[1], "untried",
+            "an unobserved engine is a neutral candidate"
+        );
+        // Degraded engines stay in the list as fallback, at the back.
+        assert_eq!(ranked.len(), 4);
+        assert!(ranked[2..].contains(&"slow".to_string()));
+        assert_eq!(
+            ranked[3], "flaky",
+            "the suspended engine is last but still listed"
+        );
+
+        assert!(states.routing_score("fast", &settings) > states.routing_score("slow", &settings));
+        assert!(states.routing_score("slow", &settings) > states.routing_score("flaky", &settings));
+        assert_eq!(states.routing_score("flaky", &settings), 0.0);
+    }
+
+    #[test]
+    fn a_circuit_broken_engine_ranks_last_and_is_unavailable() {
+        let states = EngineStates::new();
+        let settings = circuit_search(circuit(2, 2, 1.0));
+        states.record_failure("bad", FailureKind::Timeout, &settings);
+        states.record_failure("bad", FailureKind::Timeout, &settings);
+        states.record_success("good", 3, Duration::from_millis(80), &settings);
+
+        let names = vec!["bad".to_string(), "good".to_string()];
+        let ranked = states.rank_engines(&names, &settings);
+        assert_eq!(
+            ranked,
+            ["good", "bad"],
+            "the fallback order puts the healthy engine first"
+        );
+
+        assert!(
+            !states.is_available("bad"),
+            "an open circuit is not a routing target"
+        );
+        assert!(states.is_available("good"));
+        assert!(
+            states.is_available("never-ran"),
+            "an unobserved engine is available"
+        );
+    }
+
+    #[test]
+    fn a_suspended_engine_scores_zero_and_is_unavailable() {
+        let states = EngineStates::new();
+        let settings = Search::default();
+        states.record_failure("eng", FailureKind::AccessDenied, &settings);
+
+        assert_eq!(states.routing_score("eng", &settings), 0.0);
+        assert!(!states.is_available("eng"));
+
+        let names = vec!["eng".to_string(), "other".to_string()];
+        assert_eq!(states.rank_engines(&names, &settings), ["other", "eng"]);
     }
 }
