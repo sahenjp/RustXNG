@@ -7,6 +7,7 @@ carry a "// engine-id: <id>" comment. Both are supported.
 import glob
 import os
 import re
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MOD = os.path.join(ROOT, "src", "engines", "mod.rs")
@@ -21,7 +22,7 @@ def module_name(filename):
 
 def main():
     # module -> engine id, taken from the dispatch arms that exist today
-    mod = open(MOD, encoding="utf-8").read()
+    mod = Path(MOD).read_text(encoding="utf-8")
     existing_arm = {
         m.group(2): m.group(1)
         for m in re.finditer(
@@ -36,7 +37,7 @@ def main():
         if base == "mod.rs":
             continue
         module = module_name(base)
-        text = open(path, encoding="utf-8").read()
+        text = Path(path).read_text(encoding="utf-8")
         if "pub fn from_config" not in text or "impl Engine for" not in text:
             print("[skip incomplete]", base)
             continue
@@ -90,11 +91,11 @@ def main():
     )
     if new_arms:
         mod = mod.replace("        other => {", new_arms + "        other => {", 1)
-    open(MOD, "w", encoding="utf-8").write(mod)
+    Path(MOD).write_text(mod, encoding="utf-8")
     print("engine modules:", len(with_id), "| new modules:", len(add))
 
     # 3. settings.toml entries
-    settings = open(SETTINGS, encoding="utf-8").read()
+    settings = Path(SETTINGS).read_text(encoding="utf-8")
     have_names = set(re.findall(r'^name = "([^"]+)"', settings, flags=re.M))
     have_shortcuts = set(re.findall(r'^shortcut = "([^"]+)"', settings, flags=re.M))
     have_engine = set(re.findall(r'^engine = "([^"]+)"', settings, flags=re.M))
@@ -117,7 +118,7 @@ def main():
         have_names.add(e["module"])
     if blocks:
         settings = settings.rstrip("\n") + "\n\n" + "\n\n".join(blocks) + "\n"
-        open(SETTINGS, "w", encoding="utf-8").write(settings)
+        Path(SETTINGS).write_text(settings, encoding="utf-8")
     print("settings entries added:", len(blocks))
 
 
