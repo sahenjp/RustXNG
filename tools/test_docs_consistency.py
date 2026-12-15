@@ -51,7 +51,7 @@ class DocumentationConsistencyTests(unittest.TestCase):
 
     def test_clean_profile_runs_no_engine(self) -> None:
         clean = tomllib.loads((ROOT / "settings.clean.toml").read_text(encoding="utf-8"))
-        self.assertTrue(clean.get("use_default_settings") is False)
+        self.assertIs(clean.get("use_default_settings"), False)
         self.assertNotIn("engines", clean)
         docs = (ROOT / "docs/CLEAN-PROFILE.md").read_text(encoding="utf-8")
         self.assertIn("外部エンジン 0", docs)

@@ -272,15 +272,15 @@ def http_get(url: str, attempts: int = 3) -> tuple:
     surfaces as a platform-specific OSError on Windows (WSAENOTSOCK, 10038).
     Retrying with a fresh connection is the portable answer.
     """
-    last_error = None
-    for attempt in range(attempts):
+    if attempts < 1:
+        raise ValueError("attempts must be positive")
+    for attempt in range(1, attempts + 1):
         try:
             return _http_get_once(url)
-        except (OSError, http.client.HTTPException) as error:
-            last_error = error
-            if attempt + 1 < attempts:
-                time.sleep(0.2)
-    raise last_error
+        except (OSError, http.client.HTTPException):
+            if attempt == attempts:
+                raise
+            time.sleep(0.2)
 
 
 def _http_get_once(url: str) -> tuple:
@@ -309,8 +309,8 @@ def stop_child(process: subprocess.Popen) -> None:
             process.wait(timeout=STOP_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
             print(f"warning: child pid {process.pid} did not exit", file=sys.stderr)
-    except OSError:
-        pass
+    except OSError as error:
+        print(f"warning: could not stop child {process.pid}: {error}", file=sys.stderr)
 
 
 def read_log(path: str, limit: int = 20000) -> str:
