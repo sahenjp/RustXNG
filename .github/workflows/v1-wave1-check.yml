@@ -1,0 +1,68 @@
+name: RustXNG scoped checks
+on:
+  push:
+    branches: [uhen/rustxng-v1-wave1-ci]
+    paths: [.github/workflows/v1-wave1-check.yml]
+permissions:
+  contents: read
+jobs:
+  offline:
+    if: >-
+      github.repository == 'sahenjp/RustXNG' && github.run_attempt == '1' &&
+      github.event.before == 'a4a5bd6a540cfecd0e6216e9a55a474c0d09e8fa' &&
+      !github.event.created && !github.event.deleted && !github.event.forced
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Check the exact product and workflow-only change
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git show -s --format=%P HEAD)" = 'a4a5bd6a540cfecd0e6216e9a55a474c0d09e8fa'
+          test "$(git rev-parse 'HEAD^1^{tree}')" = baf2e2685f90edde345074d2b66fe60c02241ed1
+          printf '%s\n' "candidate=$(git rev-parse HEAD^)" "tree=$(git rev-parse 'HEAD^1^{tree}')" "workflow=$(git rev-parse HEAD)"
+          test "$(git diff --name-status HEAD^ HEAD)" = $'A\t.github/workflows/v1-wave1-check.yml'
+          test "$(git rev-parse HEAD:Cargo.lock)" = 5524ec4640e9b983b4ab0f97221f4fcaf910a221
+          git ls-tree HEAD^ -- Cargo.lock src/query.rs src/bin/rustxng-index.rs examples/{fusion,routing}_lab.rs
+      - name: Fetch locked dependencies and test on loopback only
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=docker.io/library/rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+          docker pull --platform linux/amd64 "$image"
+          work=$(mktemp -d)
+          opts=(--rm --platform linux/amd64 --pull=never --user "$(id -u):$(id -g)" --cap-drop ALL
+                --security-opt no-new-privileges --read-only --tmpfs /tmp:mode=1777
+                -v "$PWD:/src:ro" -w /src -v "$work:/work" -e HOME=/tmp
+                -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR=/work/target)
+          docker run "${opts[@]}" "$image" cargo fetch --locked --target x86_64-unknown-linux-gnu
+          docker run "${opts[@]}" --network none -i -e CARGO_NET_OFFLINE=true \
+            -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_INCREMENTAL=0 -e CARGO_BUILD_JOBS=2 \
+            "$image" bash -euo pipefail -s <<'TEST'
+          test "$(id -u)" != 0
+          rustc --version --verbose
+          failed=0
+          check() {
+            local count=$1 digest=$2 names
+            shift 2
+            printf '[scoped] %s: expected %s test names\n' "$*" "$count"
+            cargo test --locked --offline "$@" -- --test-threads=1 --color never | tee /tmp/tests || failed=1
+            names=$(sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' /tmp/tests | LC_ALL=C sort | sha256sum)
+            if [[ "${names%% *}" == "$digest" ]] &&
+               grep -Fq "test result: ok. $count passed; 0 failed; 0 ignored;" /tmp/tests; then
+              printf '[scoped] %s: %s passed; names sha256 %s\n' "$*" "$count" "$digest"
+            else
+              printf '[scoped] %s: test names or totals did not match; actual digest %s\n' "$*" "${names%% *}" >&2
+              failed=1
+            fi
+          }
+          check 46 9b9a97d3dd369f4d3222404bab29d5aea064e84cbb0e81e78ac316c448ffa916 --lib query::tests::
+          check 35 fdd8452f113c5759a55961aa57b2269298e517ae8e049b82759f3d7691e7f93e --bin rustxng-index
+          check 3 44a20995f11aa676a0a6178188a9d784afa4bc8f93c2e4e65ebbe099127f18b3 --example fusion_lab
+          check 8 bd26bc1f36b4bd9bfdf916a3075524ef849489ec2afdeab04f4164b03b2cae8c --example routing_lab
+          exit "$failed"
+          TEST
