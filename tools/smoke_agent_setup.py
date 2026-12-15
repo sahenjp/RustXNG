@@ -274,11 +274,12 @@ def http_get(url: str, attempts: int = 3) -> tuple:
     """
     if attempts < 1:
         raise ValueError("attempts must be positive")
-    for attempt in range(1, attempts + 1):
+    while True:
         try:
             return _http_get_once(url)
         except (OSError, http.client.HTTPException):
-            if attempt == attempts:
+            attempts -= 1
+            if attempts == 0:
                 raise
             time.sleep(0.2)
 
