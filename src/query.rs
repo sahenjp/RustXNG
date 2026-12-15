@@ -1199,21 +1199,44 @@ fn classify_intent(
     best
 }
 
-/// The language a query's script implies: Japanese kana/CJK, Korean hangul,
-/// or English for everything else. Used when neither the request nor the UI
-/// chose a language.
+/// Kana takes precedence over Hangul. Shared Han characters alone fall back
+/// to Japanese, but do not outweigh Hangul in Korean text containing Hanja.
 pub(crate) fn query_language(query: &str) -> &'static str {
-    if query.chars().any(|c| {
-        matches!(c as u32, 0x3040..=0x30ff | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff)
-    }) {
-        "ja"
-    } else if query.chars().any(|c| {
-        matches!(
-            c as u32,
-            0x1100..=0x11ff | 0x3130..=0x318f | 0xa960..=0xa97f | 0xac00..=0xd7af | 0xd7b0..=0xd7ff
-        )
-    }) {
+    let mut hangul = false;
+    let mut han = false;
+    for c in query.chars() {
+        match c as u32 {
+            // Kana letters, not shared punctuation (・), length or voicing marks.
+            0x3041..=0x3096
+            | 0x309f
+            | 0x30a1..=0x30fa
+            | 0x30ff
+            | 0x31f0..=0x31ff
+            | 0xff66..=0xff6f
+            | 0xff71..=0xff9d => return "ja",
+            // Syllables and jamo, including compatibility, extended and
+            // halfwidth forms, but not invisible fillers or unassigned slots.
+            0x1100..=0x115e
+            | 0x1161..=0x11ff
+            | 0x3131..=0x3163
+            | 0x3165..=0x318e
+            | 0xa960..=0xa97c
+            | 0xac00..=0xd7a3
+            | 0xd7b0..=0xd7c6
+            | 0xd7cb..=0xd7fb
+            | 0xffa1..=0xffbe
+            | 0xffc2..=0xffc7
+            | 0xffca..=0xffcf
+            | 0xffd2..=0xffd7
+            | 0xffda..=0xffdc => hangul = true,
+            0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfa6d | 0xfa70..=0xfad9 => han = true,
+            _ => {}
+        }
+    }
+    if hangul {
         "ko"
+    } else if han {
+        "ja"
     } else {
         "en"
     }
@@ -1309,6 +1332,60 @@ mod tests {
         assert_eq!(query_language("한국어"), "ko");
         assert_eq!(query_language("rust async"), "en");
         assert_eq!(query_language("気象庁"), "ja");
+    }
+
+    #[test]
+    fn mixed_scripts_use_letters_not_shared_punctuation() {
+        for (text, expected) in [
+            ("韓國 날씨", "ko"),
+            ("서울・부산", "ko"),
+            ("서울 旅行", "ko"),
+            ("韓國 나", "ko"),
+            ("韓國 ㄴ", "ko"),
+            ("韓國 \u{ffa1}", "ko"),
+            ("서울の天気", "ja"),
+            ("ソウル 서울", "ja"),
+            ("서울 ｿｳﾙ", "ja"),
+            ("気象庁", "ja"),
+            ("rust・async", "en"),
+            ("゠・ー･ｰ\u{3099}\u{ff9e}\u{3164}", "en"),
+        ] {
+            assert_eq!(query_language(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn mixed_script_detection_respects_request_overrides() {
+        let engines = registry();
+        let mut query = Query::parse("韓國 날씨", &engines, &[]);
+        query.locale = "en".into();
+        query.follow_query_script(false);
+        assert_eq!(query.engine_language(), "ko");
+
+        let mut query = Query::parse("韓國 날씨", &engines, &[]);
+        query.locale = "en-US".into();
+        query.follow_query_script(true);
+        assert_eq!(query.engine_language(), "en-US");
+
+        let mut query = Query::parse(":en 韓國 날씨", &engines, &[]);
+        query.follow_query_script(false);
+        assert_eq!(query.engine_language(), "en");
+        let analysis = query.understanding();
+        assert_eq!(analysis.language, "ko");
+        assert_eq!(analysis.normalized, "韓國 날씨");
+    }
+
+    #[test]
+    fn multilingual_benchmark_queries_keep_their_language() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../bench/quality-multilingual.json")).unwrap();
+        let queries = fixture["queries"].as_array().unwrap();
+        assert!(!queries.is_empty());
+        for case in queries {
+            let text = case["query"].as_str().unwrap();
+            let expected = case["lang"].as_str().unwrap();
+            assert_eq!(query_language(text), expected, "{text}");
+        }
     }
 
     use super::*;

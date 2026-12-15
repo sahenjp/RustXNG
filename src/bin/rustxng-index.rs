@@ -1228,22 +1228,22 @@ fn crawl_seeds(
     }
     writing?;
 
-    // Deletion sync. Only a complete pass over the scope may delete: a run
-    // that stopped at a limit leaves documents unvisited for a reason that is
-    // not a removal.
+    // Only prune after a complete pass. A page that failed or backed off
+    // counts as seen, but its links may be the only way to reach other pages.
     if options.prune_missing {
         let counters = &crawl.counters;
         let capped = truncated
             || counters.queue_capped.load(Ordering::Relaxed) > 0
             || counters.host_capped.load(Ordering::Relaxed) > 0;
         let failed = counters.failed.load(Ordering::Relaxed);
+        let backoffs = counters.backoffs.load(Ordering::Relaxed);
         if capped {
             println!(
                 "prune skipped: this run stopped at a limit (--max-pages, --max-per-host or --max-queue), so unvisited documents are not deletions"
             );
-        } else if failed > 0 {
+        } else if failed > 0 || backoffs > 0 {
             println!(
-                "prune skipped: {failed} page fetches failed, so unvisited documents may be unreachable rather than deleted"
+                "prune skipped: {failed} page fetches failed, {backoffs} backed off; unvisited documents may be unreachable rather than deleted"
             );
         } else {
             let seen = crawl
@@ -2238,40 +2238,60 @@ mod tests {
 
     #[test]
     fn failed_fetches_skip_pruning() {
-        let server = TestServer::new(|_, path, _| match path {
+        assert_incomplete_pass_keeps_unseen(500, 1, 0);
+    }
+
+    #[test]
+    fn rate_limited_fetches_skip_pruning() {
+        assert_incomplete_pass_keeps_unseen(429, 0, 1);
+    }
+
+    #[test]
+    fn unavailable_fetches_skip_pruning() {
+        assert_incomplete_pass_keeps_unseen(503, 0, 1);
+    }
+
+    fn assert_incomplete_pass_keeps_unseen(status: u16, failed: usize, backoffs: usize) {
+        let server = TestServer::new(move |_, path, _| match path {
             "/robots.txt" => reply(200, "", ""),
             "/" => reply(
                 200,
                 "Content-Type: text/html\r\n",
-                "<title>Root</title><a href='/failing'>failing</a>",
+                "<title>Root</title><a href='/failing'>failing</a><a href='/gone'>gone</a>",
             ),
-            "/failing" => reply(500, "Content-Type: text/html\r\n", "temporary failure"),
+            "/failing" => reply(status, "Retry-After: 0\r\n", "temporary failure"),
+            "/gone" => reply(410, "", "gone"),
             _ => panic!("unexpected request: {path}"),
         });
         let directory = tempfile::tempdir().unwrap();
         let mut options = crawl_options(&directory, server.url("/").as_str());
         options.prune_missing = true;
         let unseen = server.url("/unseen").to_string();
+        let gone = server.url("/gone").to_string();
         {
             let index = LocalIndex::open_for_write(&options.index).unwrap();
-            index
-                .add(&Page {
-                    url: &unseen,
-                    title: "Unseen",
-                    body: "unseenvalue",
-                    lang: "en",
-                    snippet: "",
-                })
-                .unwrap();
+            for url in [&unseen, &gone] {
+                index
+                    .add(&Page {
+                        url,
+                        title: "Old",
+                        body: "oldvalue",
+                        lang: "en",
+                        snippet: "",
+                    })
+                    .unwrap();
+            }
             index.commit().unwrap();
         }
 
-        crawl_with_client(&options, server.client()).unwrap();
+        let summary = crawl_with_client(&options, server.client()).unwrap();
+        assert_eq!(summary.indexed, 1);
+        assert_eq!(summary.failed, failed);
+        assert_eq!(summary.backoffs, backoffs);
 
-        assert!(
-            LocalIndex::open(&options.index).unwrap().has_url(&unseen),
-            "a run with failed fetches must not delete unvisited documents"
-        );
+        let index = LocalIndex::open(&options.index).unwrap();
+        assert!(index.has_url(&unseen), "HTTP {status} hid unvisited pages");
+        assert!(!index.has_url(&gone), "an explicit 410 must still remove");
     }
 
     #[test]

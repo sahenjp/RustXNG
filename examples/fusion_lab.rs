@@ -13,7 +13,10 @@
 //!
 //! * existing          - the shipping ResultContainer::close fusion
 //! * rrf60             - Reciprocal Rank Fusion, k = 60
-//! * rrf60_weighted    - RRF with a fixed, a-priori source weight table
+//! * rrf60_weighted    - RRF with a-priori weights and optional source overrides
+//!   (`--weights searxng=0,rustxng=1`); omitted sources retain their list weights.
+//!   Only sources in the selected datasets are valid. Zero excludes a list from
+//!   this strategy, not from the shared query cohort or any comparison strategy.
 //! * normsum           - rank-normalised score sum
 //! * base+diversity    - domain-diversity reordering on top of a base ranking
 //! * solo:<source>     - each source alone (per-source reference)
@@ -48,7 +51,7 @@ struct Options {
     limit: usize,
     rrf_k: f64,
     lambda: f64,
-    weights: BTreeMap<String, f64>,
+    weight_overrides: BTreeMap<String, f64>,
     relevance_weight: f64,
     authority_weight: f64,
     rows: bool,
@@ -56,6 +59,10 @@ struct Options {
 
 impl Options {
     fn parse() -> Result<Self, String> {
+        Self::from_args(std::env::args().skip(1))
+    }
+
+    fn from_args(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut options = Self {
             datasets: vec![
                 "providers3".to_string(),
@@ -67,12 +74,11 @@ impl Options {
             limit: DEFAULT_LIMIT,
             rrf_k: DEFAULT_RRF_K,
             lambda: DEFAULT_LAMBDA,
-            weights: default_weights(),
+            weight_overrides: BTreeMap::new(),
             relevance_weight: DEFAULT_RELEVANCE_WEIGHT,
             authority_weight: DEFAULT_AUTHORITY_WEIGHT,
             rows: false,
         };
-        let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             let value = args
                 .next()
@@ -92,7 +98,12 @@ impl Options {
                 }
                 "--rrf-k" => options.rrf_k = value.parse().map_err(|_| "invalid rrf-k")?,
                 "--lambda" => options.lambda = value.parse().map_err(|_| "invalid lambda")?,
-                "--weights" => options.weights = parse_weights(&value)?,
+                "--weights" => {
+                    if !options.weight_overrides.is_empty() {
+                        return Err("specify --weights once (comma-separated)".into());
+                    }
+                    options.weight_overrides = parse_weights(&value)?;
+                }
                 "--relevance-weight" => {
                     options.relevance_weight = value
                         .parse()
@@ -106,6 +117,9 @@ impl Options {
                 "--rows" => options.rows = value != "false",
                 other => return Err(format!("unknown option {other}")),
             }
+        }
+        if options.datasets.is_empty() {
+            return Err("select at least one dataset".into());
         }
         if options.limit == 0 {
             return Err("limit must be positive".to_string());
@@ -138,10 +152,17 @@ fn parse_weights(spec: &str) -> Result<BTreeMap<String, f64>, String> {
         let (name, value) = part
             .split_once('=')
             .ok_or_else(|| format!("invalid weight {part}"))?;
+        let name = name.trim();
         let parsed = value
+            .trim()
             .parse::<f64>()
             .map_err(|_| format!("invalid weight {part}"))?;
-        map.insert(name.trim().to_string(), parsed);
+        if name.is_empty() || !parsed.is_finite() || parsed < 0.0 {
+            return Err(format!("invalid weight {part}"));
+        }
+        if map.insert(name.to_string(), parsed).is_some() {
+            return Err(format!("duplicate weight for {name}"));
+        }
     }
     Ok(map)
 }
@@ -398,13 +419,20 @@ fn sign_test(wins: usize, losses: usize) -> f64 {
 
 // ------------------------------------------------------------------ fusion core
 
-fn rrf(lists: &[SourceList], k: f64, weighted: bool, limit: usize) -> Vec<(String, f64)> {
+fn rrf(
+    lists: &[SourceList],
+    k: f64,
+    overrides: Option<&BTreeMap<String, f64>>,
+    limit: usize,
+) -> Vec<(String, f64)> {
     let mut scores: HashMap<String, f64> = HashMap::new();
     let mut first_seen: HashMap<String, usize> = HashMap::new();
     let mut representative: HashMap<String, String> = HashMap::new();
     let mut sequence = 0usize;
     for list in lists {
-        let weight = if weighted { list.weight } else { 1.0 };
+        let weight = overrides.map_or(1.0, |map| {
+            map.get(&list.name).copied().unwrap_or(list.weight)
+        });
         if weight <= 0.0 {
             continue;
         }
@@ -956,11 +984,12 @@ fn measure(dataset: &Dataset, options: &Options) -> Value {
     ));
     definitions.push((
         "rrf60",
-        Box::new(move |case: &Case| rrf(&case.sources, rrf_k, false, limit)),
+        Box::new(move |case: &Case| rrf(&case.sources, rrf_k, None, limit)),
     ));
+    let overrides = options.weight_overrides.clone();
     definitions.push((
         "rrf60_weighted",
-        Box::new(move |case: &Case| rrf(&case.sources, rrf_k, true, limit)),
+        Box::new(move |case: &Case| rrf(&case.sources, rrf_k, Some(&overrides), limit)),
     ));
     definitions.push((
         "normsum",
@@ -985,7 +1014,7 @@ fn measure(dataset: &Dataset, options: &Options) -> Value {
     definitions.push((
         "rrf60+diversity",
         Box::new(move |case: &Case| {
-            diversify(&rrf(&case.sources, rrf_k, false, limit), lambda, limit)
+            diversify(&rrf(&case.sources, rrf_k, None, limit), lambda, limit)
         }),
     ));
     for source in &dataset.sources {
@@ -1112,6 +1141,61 @@ fn measure(dataset: &Dataset, options: &Options) -> Value {
     })
 }
 
+fn report(options: &Options) -> Result<Value, String> {
+    let root = &options.repo;
+    let questions = load_questions(root)?;
+    let mut unused: BTreeSet<_> = options.weight_overrides.keys().collect();
+    let mut reports = Vec::new();
+    for name in &options.datasets {
+        let dataset = match name.as_str() {
+            "providers" => provider_dataset(root, "providers", &["exa", "tavily"], &questions),
+            "providers4" => provider_dataset(
+                root,
+                "providers4",
+                &["exa", "tavily", "searxng", "rustxng"],
+                &questions,
+            ),
+            "providers3" => {
+                provider_dataset(root, "providers3", &["searxng", "rustxng"], &questions)
+            }
+            "dev40" => dev40_dataset(root, options.limit),
+            "recorded100" => recorded100_dataset(root, &questions),
+            other => return Err(format!("unknown dataset {other}")),
+        }?;
+        for source in &dataset.sources {
+            unused.remove(source);
+        }
+        if dataset
+            .sources
+            .iter()
+            .all(|source| options.weight_overrides.get(source) == Some(&0.0))
+        {
+            return Err(format!("all weights are zero for {name}"));
+        }
+        reports.push(measure(&dataset, options));
+    }
+    if let Some(source) = unused.first() {
+        return Err(format!("no source {source} in the selected datasets"));
+    }
+
+    let mut weights = default_weights();
+    weights.extend(options.weight_overrides.clone());
+    Ok(json!({
+        "harness": "fusion_lab",
+        "version": 1,
+        "scope": "Offline replay of fixtures already in the repository; no provider or network access.",
+        "parameters": {
+            "limit": options.limit,
+            "rrf_k": options.rrf_k,
+            "diversity_lambda": options.lambda,
+            "source_weights": weights,
+            "relevance_weight": options.relevance_weight,
+            "authority_weight": options.authority_weight,
+        },
+        "datasets": reports,
+    }))
+}
+
 fn main() {
     let options = match Options::parse() {
         Ok(options) => options,
@@ -1120,58 +1204,13 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let root = options.repo.clone();
-    let questions = match load_questions(&root) {
-        Ok(questions) => questions,
+    let report = match report(&options) {
+        Ok(report) => report,
         Err(message) => {
             eprintln!("fusion_lab: {message}");
             std::process::exit(2);
         }
     };
-
-    let mut reports = Vec::new();
-    for name in &options.datasets {
-        let dataset = match name.as_str() {
-            "providers" => provider_dataset(&root, "providers", &["exa", "tavily"], &questions),
-            "providers4" => provider_dataset(
-                &root,
-                "providers4",
-                &["exa", "tavily", "searxng", "rustxng"],
-                &questions,
-            ),
-            "providers3" => {
-                provider_dataset(&root, "providers3", &["searxng", "rustxng"], &questions)
-            }
-            "dev40" => dev40_dataset(&root, options.limit),
-            "recorded100" => recorded100_dataset(&root, &questions),
-            other => {
-                eprintln!("fusion_lab: unknown dataset {other}");
-                std::process::exit(2);
-            }
-        };
-        match dataset {
-            Ok(dataset) => reports.push(measure(&dataset, &options)),
-            Err(message) => {
-                eprintln!("fusion_lab: {message}");
-                std::process::exit(2);
-            }
-        }
-    }
-
-    let report = json!({
-        "harness": "fusion_lab",
-        "version": 1,
-        "scope": "Offline replay of fixtures already in the repository; no provider or network access.",
-        "parameters": {
-            "limit": options.limit,
-            "rrf_k": options.rrf_k,
-            "diversity_lambda": options.lambda,
-            "source_weights": options.weights,
-            "relevance_weight": options.relevance_weight,
-            "authority_weight": options.authority_weight,
-        },
-        "datasets": reports,
-    });
 
     let text = serde_json::to_string_pretty(&report).expect("report serialises");
     match &options.out {
@@ -1230,5 +1269,105 @@ fn main() {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn replay(extra: &[&str]) -> Result<Value, String> {
+        let args = ["--dataset", "providers3", "--rows", "true"]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(String::from);
+        report(&Options::from_args(args)?)
+    }
+
+    fn ranks(report: &Value, strategy: &str) -> Vec<u64> {
+        report["datasets"][0]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["strategy"] == strategy)
+            .map(|row| row["rank"].as_u64().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn rejects_invalid_or_unused_weights() {
+        for spec in [
+            "",
+            "=1",
+            "rustxng",
+            "rustxng=-1",
+            "rustxng=NaN",
+            "rustxng=inf",
+            "rustxng=1e999",
+            "rustxng=1, rustxng=0",
+        ] {
+            assert!(parse_weights(spec).is_err(), "{spec}");
+        }
+        for spec in ["typo=1", "exa=1", "rustxng=0,searxng=0"] {
+            assert!(replay(&["--weights", spec]).is_err(), "{spec}");
+        }
+        assert!(replay(&["--weights", "rustxng=1", "--weights", "rustxng=0"]).is_err());
+    }
+
+    #[test]
+    fn partial_override_keeps_list_weight_and_does_not_change_plain_rrf() {
+        let list = |name: &str, url: &str| SourceList {
+            name: name.into(),
+            weight: 0.6,
+            items: vec![Doc {
+                url: url.into(),
+                title: String::new(),
+                content: String::new(),
+            }],
+        };
+        let a = "https://a.test/";
+        let b = "https://b.test/";
+        let lists = [list("searxng", a), list("rustxng", b)];
+        let weights = parse_weights(" rustxng = 0.9 ").unwrap();
+        assert_eq!(
+            rrf(&lists, 60.0, Some(&weights), 10),
+            vec![(b.to_owned(), 0.9 / 61.0), (a.to_owned(), 0.6 / 61.0)]
+        );
+        assert_eq!(
+            rrf(&lists, 60.0, None, 10),
+            vec![(a.to_owned(), 1.0 / 61.0), (b.to_owned(), 1.0 / 61.0)]
+        );
+    }
+
+    #[test]
+    fn only_weighted_rank_changes_on_recorded_providers() {
+        let base = replay(&[]).unwrap();
+        let weighted = "rrf60_weighted";
+        // The 13 shared questions in fusion-lab/reproducible.json, in fixture order.
+        let original = [2_u64, 1, 1, 1, 1, 3, 1, 1, 1, 1, 1, 1, 1];
+        assert_eq!(ranks(&base, weighted), original);
+        for (spec, solo) in [
+            ("searxng=0,rustxng=1", "solo:rustxng"),
+            ("rustxng=0", "solo:searxng"),
+        ] {
+            let change = replay(&["--weights", spec]).unwrap();
+            assert_eq!(ranks(&change, weighted), ranks(&base, solo));
+            assert_ne!(ranks(&change, weighted), ranks(&base, weighted));
+            for strategy in [
+                "existing",
+                "normsum",
+                "rrf60",
+                "existing+diversity",
+                "rrf60+diversity",
+                "solo:rustxng",
+                "solo:searxng",
+            ] {
+                assert_eq!(ranks(&change, strategy), ranks(&base, strategy), "{strategy}");
+            }
+        }
+        let partial = replay(&["--weights", "rustxng=0"]).unwrap();
+        let weights = &partial["parameters"]["source_weights"];
+        assert_eq!(weights["searxng"], 0.6);
+        assert_eq!(weights["rustxng"], 0.0);
     }
 }

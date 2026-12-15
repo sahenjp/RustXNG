@@ -693,6 +693,7 @@ struct Sim<'a> {
     done: Vec<Done>,
     issued: usize,
     suspended_skips: usize,
+    failures: usize,
     seq: usize,
 }
 
@@ -719,6 +720,7 @@ impl<'a> Sim<'a> {
             done: Vec::new(),
             issued: 0,
             suspended_skips: 0,
+            failures: 0,
             seq: 0,
         }
     }
@@ -771,17 +773,12 @@ impl<'a> Sim<'a> {
                 Some("captcha") => FailureKind::Captcha,
                 _ => FailureKind::Other,
             };
-            self.push_done(provider, Resp::Fail(kind), self.now, self.now);
+            self.skip(provider, kind);
             return;
         }
         if self.now >= self.deadline {
             // engine_budget() (aggregator.rs:1563) refuses to start after the cutoff.
-            self.push_done(
-                provider,
-                Resp::Fail(FailureKind::Timeout),
-                self.now,
-                self.now,
-            );
+            self.skip(provider, FailureKind::Timeout);
             return;
         }
 
@@ -799,24 +796,20 @@ impl<'a> Sim<'a> {
         self.issued += 1;
 
         let start = self.now;
-        if start + latency > self.deadline {
-            // The deadline cuts the request short (engine_budget); the partial
-            // answer is lost, exactly like a timeout in production.
-            self.push_done(
-                provider,
-                Resp::Fail(FailureKind::Timeout),
-                start,
-                self.deadline,
-            );
-            return;
-        }
+        // A timeout is a completion at the deadline, not at dispatch. Until
+        // then the request is still in flight and early stop can cancel it.
+        let (end, resp) = if start + latency > self.deadline {
+            (self.deadline, Resp::Fail(FailureKind::Timeout))
+        } else {
+            (start + latency, resp)
+        };
         let seq = self.seq;
         self.seq += 1;
         self.inflight.push(Job {
             provider,
             seq,
             start,
-            end: start + latency,
+            end,
             resp,
         });
     }
@@ -871,18 +864,14 @@ impl<'a> Sim<'a> {
         Resp::Ok(slots.into_iter().flatten().collect())
     }
 
-    fn push_done(&mut self, provider: usize, resp: Resp, start: f64, end: f64) {
+    /// Show unresponsive engines in the merge, but learn only from issued requests.
+    fn skip(&mut self, provider: usize, kind: FailureKind) {
         let seq = self.seq;
         self.seq += 1;
-        let name = self.providers[provider].name;
-        match &resp {
-            Resp::Ok(docs) => self.states.record_success(name, docs.len(), end - start),
-            Resp::Fail(kind) => self.states.record_failure(name, *kind),
-        }
         self.done.push(Done {
             provider,
             seq,
-            resp,
+            resp: Resp::Fail(kind),
         });
     }
 
@@ -897,6 +886,7 @@ impl<'a> Sim<'a> {
             .map(|job| job.end)
             .fold(f64::INFINITY, f64::min);
         self.now = self.now.max(next);
+        self.states.set_now(self.now);
 
         let mut finished = Vec::new();
         let mut running = Vec::with_capacity(self.inflight.len());
@@ -914,7 +904,10 @@ impl<'a> Sim<'a> {
                 Resp::Ok(docs) => self
                     .states
                     .record_success(name, docs.len(), job.end - job.start),
-                Resp::Fail(kind) => self.states.record_failure(name, *kind),
+                Resp::Fail(kind) => {
+                    self.failures += 1;
+                    self.states.record_failure(name, *kind);
+                }
             }
             self.done.push(Done {
                 provider: job.provider,
@@ -936,17 +929,13 @@ impl<'a> Sim<'a> {
         self.inflight.clear();
         let mut done = self.done;
         done.sort_by_key(|entry| entry.seq);
-        let failures = done
-            .iter()
-            .filter(|entry| matches!(entry.resp, Resp::Fail(_)))
-            .count();
         RunResult {
             done,
             latency_ms: self.now,
             issued: self.issued,
             suspended_skips: self.suspended_skips,
             cancelled,
-            failures,
+            failures: self.failures,
             deadline_missed: self.now + 1e-9 >= self.deadline,
         }
     }
@@ -2074,6 +2063,79 @@ mod tests {
         assert!((observation.recall - 1.0).abs() < 1e-9);
     }
 
+    fn timed_providers() -> Vec<Provider> {
+        let mut providers = providers();
+        providers.truncate(2);
+        for (provider, latency) in providers.iter_mut().zip([3_600.0, 10.0]) {
+            provider.base_ms = latency;
+            provider.jitter_ms = 0.0;
+            provider.tail_prob = 0.0;
+            provider.fail_prob = 0.0;
+            provider.depth = 1;
+        }
+        providers
+    }
+
+    #[test]
+    fn staged_timeout_consumes_the_deadline_before_the_next_tier() {
+        let query = make_query(&mut Rng::new(7), 0);
+        let providers = timed_providers();
+        let mut states = VirtualStates::new(Search::default());
+        let mut budgets = [u32::MAX; 2];
+        let mut sim = Sim::new(&query, &providers, &mut states, &mut budgets, 3_000.0, 1.0);
+        staged(&mut sim, &[0, 1], 1, 1);
+        let run = sim.finish();
+
+        assert_eq!(run.latency_ms, 3_000.0);
+        assert!(run.deadline_missed);
+        assert_eq!(run.issued, 1);
+        assert_eq!(run.failures, 1);
+        assert!(matches!(run.done[0].resp, Resp::Fail(FailureKind::Timeout)));
+        assert_eq!(run.cancelled, 0);
+        assert_eq!(states.now, 3_000.0);
+        assert_eq!(states.state(providers[0].name).unwrap().stats.errors, 1);
+        assert!(states.state(providers[1].name).is_none());
+    }
+
+    #[test]
+    fn early_stop_cancels_pending_timeout_without_learning_a_failure() {
+        let query = make_query(&mut Rng::new(7), 0);
+        let providers = timed_providers();
+        let mut states = VirtualStates::new(Search::default());
+        let mut budgets = [u32::MAX; 2];
+        let mut sim = Sim::new(&query, &providers, &mut states, &mut budgets, 3_000.0, 1.0);
+        early_stop(&mut sim, &[0, 1], 1);
+        let run = sim.finish();
+
+        assert_eq!(run.latency_ms, 10.0);
+        assert!(!run.deadline_missed);
+        assert_eq!(run.issued, 2);
+        assert_eq!(run.done.len(), 1);
+        assert_eq!(run.done[0].provider, 1);
+        assert_eq!(run.cancelled, 1);
+        assert_eq!(run.failures, 0);
+        assert_eq!(states.now, 10.0);
+        assert!(states.state(providers[0].name).is_none());
+    }
+
+    #[test]
+    fn cutoff_refusal_is_not_a_provider_failure() {
+        let query = make_query(&mut Rng::new(7), 0);
+        let providers = timed_providers();
+        let mut states = VirtualStates::new(Search::default());
+        let mut budgets = [u32::MAX; 2];
+        let mut sim = Sim::new(&query, &providers, &mut states, &mut budgets, 0.0, 1.0);
+        sim.start(0);
+        let run = sim.finish();
+
+        assert_eq!(run.issued, 0);
+        assert!(run.deadline_missed);
+        assert_eq!(run.done.len(), 1);
+        assert!(matches!(run.done[0].resp, Resp::Fail(FailureKind::Timeout)));
+        assert_eq!(run.failures, 0);
+        assert!(states.state(providers[0].name).is_none());
+    }
+
     /// Production parity: a suspended engine costs no request (aggregator.rs:1021).
     #[test]
     fn suspended_engines_are_skipped_without_a_request() {
@@ -2096,5 +2158,15 @@ mod tests {
         let run = sim.finish();
         assert_eq!(run.issued, 0);
         assert_eq!(run.suspended_skips, 1);
+        assert_eq!(run.done.len(), 1);
+        assert!(matches!(run.done[0].resp, Resp::Fail(FailureKind::Captcha)));
+        assert_eq!(run.failures, 0);
+        let name = providers[0].name;
+        let state = states.state(name).unwrap();
+        assert_eq!(state.stats.errors, 0);
+        assert_eq!(state.consecutive_failures, 0);
+        assert_eq!(state.suspended_until, Some(10_000.0));
+        states.set_now(10_000.0);
+        assert!(states.suspension(name).is_none());
     }
 }
