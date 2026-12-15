@@ -12,6 +12,7 @@ import json
 import os
 import queue
 import subprocess
+import sys
 import threading
 import time
 
@@ -132,8 +133,8 @@ def run(binary, settings_path, workdir, env, query, known_url):
         finally:
             try:
                 process.stdin.close()
-            except OSError:
-                pass
+            except OSError as error:
+                print(f"warning: could not close MCP stdin: {error}", file=sys.stderr)
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:

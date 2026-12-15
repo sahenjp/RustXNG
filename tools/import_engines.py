@@ -126,9 +126,6 @@ def main() -> int:
     section = ["", BEGIN, f"# {imported} engines imported from SearXNG settings.yml", ""]
     section.extend(blocks)
     section.extend(["", END, ""])
-    header = ""
-    if not current.startswith("#"):
-        header = ""
     target.write_text(current.rstrip("\n") + "\n" + "\n".join(section), encoding="utf-8")
     print(f"imported {imported} engines, skipped {skipped} (name already ported), wrote {target}")
     return 0
