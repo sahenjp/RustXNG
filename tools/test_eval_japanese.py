@@ -12,13 +12,11 @@ from unittest.mock import patch
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from eval_japanese import broad_metrics, canonical_page, make_query, pinpoint_summary, rank_of
+import eval_japanese
 
 
 class JapaneseBenchmarkTests(unittest.TestCase):
     def test_additive_qiita_requires_a_baseline_without_qiita(self):
-        import eval_japanese
-
         for extra in ([], ["--engines", "qiita"], ["--engines", "wikipedia,qiita"]):
             with self.subTest(extra=extra), \
                     patch.object(sys, "argv", ["eval_japanese.py", "--dry-run", *extra]), \
@@ -32,8 +30,6 @@ class JapaneseBenchmarkTests(unittest.TestCase):
                 search.assert_not_called()
 
     def test_dry_run_counts_the_matrix_without_network_or_output_files(self):
-        import eval_japanese
-
         with tempfile.TemporaryDirectory() as directory:
             diagnostics = Path(directory) / "diagnostics.json"
             diagnostics.write_text(json.dumps({"cases": [
@@ -69,8 +65,6 @@ class JapaneseBenchmarkTests(unittest.TestCase):
                 self.assertEqual(plan["corpora"][group]["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
 
     def test_invalid_matrix_values_are_rejected_before_network_access(self):
-        import eval_japanese
-
         for option, value in (("--qiita", "of,on"), ("--variants", "raw,raw"),
                               ("--groups", "pinpiont"), ("--languages", "ja,")):
             with self.subTest(option=option, value=value), \
@@ -82,8 +76,6 @@ class JapaneseBenchmarkTests(unittest.TestCase):
                 snapshot.assert_not_called()
 
     def test_existing_evidence_is_not_overwritten(self):
-        import eval_japanese
-
         with tempfile.TemporaryDirectory() as directory:
             saved = Path(directory) / "metadata.json"
             saved.write_text("original evidence", encoding="utf-8")
@@ -111,15 +103,14 @@ class JapaneseBenchmarkTests(unittest.TestCase):
 
     def test_transforms_are_distinct_and_recordable(self):
         case = {"exact_error": "名前 'x' が見つかりません。", "keyword_terms": ["名前", "x"]}
-        self.assertEqual(make_query(case, "raw"), "名前 'x' が見つかりません。")
-        self.assertEqual(make_query(case, "quoted"), '"名前 \'x\' が見つかりません。"')
-        self.assertEqual(make_query(case, "keywords"), "名前 x")
+        self.assertEqual(eval_japanese.make_query(case, "raw"), "名前 'x' が見つかりません。")
+        self.assertEqual(eval_japanese.make_query(case, "quoted"), '"名前 \'x\' が見つかりません。"')
+        self.assertEqual(eval_japanese.make_query(case, "keywords"), "名前 x")
 
     def test_qiita_and_language_are_independent_request_conditions(self):
-        from eval_japanese import build_search_url
-        baseline = parse_qs(urlsplit(build_search_url("http://localhost", "query", "default", False, None, False, baseline_engines=["duckduckgo", "bing"])).query)
-        language = parse_qs(urlsplit(build_search_url("http://localhost", "query", "ja", False, None, False, baseline_engines=["duckduckgo", "bing"])).query)
-        qiita = parse_qs(urlsplit(build_search_url("http://localhost", "query", "default", True, None, False, baseline_engines=["duckduckgo", "bing"])).query)
+        baseline = parse_qs(urlsplit(eval_japanese.build_search_url("http://localhost", "query", "default", False, None, False, baseline_engines=["duckduckgo", "bing"])).query)
+        language = parse_qs(urlsplit(eval_japanese.build_search_url("http://localhost", "query", "ja", False, None, False, baseline_engines=["duckduckgo", "bing"])).query)
+        qiita = parse_qs(urlsplit(eval_japanese.build_search_url("http://localhost", "query", "default", True, None, False, baseline_engines=["duckduckgo", "bing"])).query)
         self.assertNotIn("language", baseline)
         self.assertEqual(language["language"], ["ja"])
         self.assertEqual(baseline["engines"], ["duckduckgo,bing"])
@@ -128,22 +119,20 @@ class JapaneseBenchmarkTests(unittest.TestCase):
         self.assertNotIn("language", qiita)
 
     def test_upstream_camel_case_publication_date_is_preserved(self):
-        from eval_japanese import search
-        from io import BytesIO
-        response = BytesIO(json.dumps({"results": [{"url": "https://example.org/", "publishedDate": "2026-11-02"}]}).encode())
+        response = io.BytesIO(json.dumps({"results": [{"url": "https://example.org/", "publishedDate": "2026-11-02"}]}).encode())
         response.status = 200
         with patch("urllib.request.urlopen", return_value=response):
-            row = search("http://localhost", "test", "ja", False, None, False, 1)
+            row = eval_japanese.search("http://localhost", "test", "ja", False, None, False, 1)
         self.assertEqual(row["results"][0]["published_date"], "2026-11-02")
 
     def test_canonical_rank_requires_same_page(self):
-        self.assertEqual(rank_of(["https://www.example.org/a/#frag"], ["http://example.org/a"]), 1)
-        self.assertIsNone(rank_of(["https://example.org/a-extra"], ["https://example.org/a"]))
-        self.assertEqual(rank_of(["https://example.org/%E6%9D%B1%E4%BA%AC"], ["https://example.org/東京"]), 1)
-        self.assertEqual(canonical_page("https://example.org/a"), ("example.org", "/a", ""))
+        self.assertEqual(eval_japanese.rank_of(["https://www.example.org/a/#frag"], ["http://example.org/a"]), 1)
+        self.assertIsNone(eval_japanese.rank_of(["https://example.org/a-extra"], ["https://example.org/a"]))
+        self.assertEqual(eval_japanese.rank_of(["https://example.org/%E6%9D%B1%E4%BA%AC"], ["https://example.org/東京"]), 1)
+        self.assertEqual(eval_japanese.canonical_page("https://example.org/a"), ("example.org", "/a", ""))
 
     def test_pinpoint_summary_counts_failures_and_latency(self):
-        result = pinpoint_summary([
+        result = eval_japanese.pinpoint_summary([
             {"rank": 1, "elapsed_ms": 50}, {"rank": 5, "elapsed_ms": 150},
             {"rank": None, "elapsed_ms": 250, "error": "timeout"},
         ])
@@ -166,7 +155,7 @@ class JapaneseBenchmarkTests(unittest.TestCase):
                 {"url": "https://c.example/3", "published_date": "not-a-date"},
             ],
         }
-        result = broad_metrics(row, 30)
+        result = eval_japanese.broad_metrics(row, 30)
         self.assertEqual(result["unique_domains"], 3)
         self.assertEqual(result["duplicate_pages"], 1)
         self.assertEqual(result["publication_date_count"], 2)
@@ -178,9 +167,6 @@ class JapaneseBenchmarkTests(unittest.TestCase):
 
     def test_main_scores_target_domains_attached_from_the_case(self):
         """Observation rows from main() must be scored against the case's target domains."""
-        import sys
-        import tempfile
-        import eval_japanese
 
         corpus = {"cases": [{"id": "fresh-x", "query": "q", "time_range": "month", "window_days": 30,
                              "target_source_domains": ["a.example", "b.example"]}]}
