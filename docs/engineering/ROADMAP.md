@@ -27,7 +27,7 @@ LLMや特定の外部検索サービスを必須とせず、低リソース環�
 | `v0.40.1` | Foundation Patch | 抽出・プライバシー・MCP保護・韓国語索引・文書整合 | リリース済み |
 | `v0.50.0` | Search Intelligence | 独自ルーティング・ランキング・検索意図理解 | リリース済み |
 | `v0.60.0` | Independent Search | クローラー・ネイティブ索引・ハイブリッド検索 | リリース済み |
-| `v0.70.0` | Agent Infrastructure | AI向けAPI・MCP・根拠管理 | 計画 |
+| `v0.70.0` | Agent Infrastructure | AI向けAPI・MCP・根拠管理 | リリース済み |
 | `v0.80.0` | Performance & Quality | 性能・検索品質の実証 | 計画 |
 | `v0.90.0` | Production Ready | セキュリティ・耐障害性・運用・配布 | 計画 |
 | `v0.95.0` | Stability | 仕様確定・互換性保証・機能凍結 | 計画 |
@@ -217,55 +217,55 @@ Google規模の独自Webインデックスはv1.0の必須要件にしない。
 
 ### 7.1 Content Intelligence
 
-v0.40.0 の `content.rs` は HTML の本文と Markdown を生成し、表とコードを保持してナビゲーションなどを除く。`fetch/pdf.rs` は PDF から本文を抽出し、`mcp/budget.rs` は MCP 出力のトークン予算を扱う。
+`src/budget.rs`・`src/content.rs`・`src/content/{chunker,document}.rs`・`src/fetch/{cache,direct,pdf}.rs`・`src/web/{scrape_api,crawl_api}.rs` により、本文抽出・構造化変換・意味分割・共通トークン予算・SSRF 分離ページキャッシュを実装した。
 
-- [ ] HTML本文抽出の高度化
-- [ ] Markdown変換品質の向上
-- [ ] テーブル構造の保持
-- [ ] コードブロックの保持
-- [ ] PDF・各種文書の取得と解析
-- [ ] ナビゲーション・広告・不要要素の除去
-- [ ] コンテンツの意味的な分割
-- [ ] トークン予算に応じた出力
-- [ ] コンテンツキャッシュの最適化
+- [x] HTML本文抽出の高度化（O(N) 読解性フォールバック採点・30 ページコーパス検証）
+- [x] Markdown変換品質の向上（`<dl>`・`<figure>`/`<figcaption>`・`<details>`/`<summary>`・タスクリスト対応）
+- [x] テーブル構造の保持（`colspan` 展開・`<thead>` 検出・入れ子表の深さ制限）
+- [x] コードブロックの保持（`language-*`/`lang-*`/`data-lang` 言語識別・行番号ガター除去・埋め込みバッククォートに応じたフェンス長選択）
+- [x] PDF・各種文書の取得と解析（ページ境界・段落を保持する `PdfDocument`、JSON・CSV・TSV・Markdown・RSS/Atom・XML・テキストの構造化変換）
+- [x] ナビゲーション・広告・不要要素の除去（`<aside>`・`complementary`・記事外 `<header>` 除去と `[role="main"]` 保護）
+- [x] コンテンツの意味的な分割（`ContentChunk`：見出し階層・コード/表の非分断・文字スパン・厳密トークン数、`/scrape`・`/crawl`・MCP `scrape_page` 対応）
+- [x] トークン予算に応じた出力（共通 `crate::budget::TokenBudget` による HTTP `/search`・`/scrape`・`/crawl`・`/research` および MCP 全ツールでの厳密トークン予算適合）
+- [x] コンテンツキャッシュの最適化（SSRF 分離・容量制限 LRU・TTL・304 再検証・`no-store`/`private`/`max-age` 遵守・インフライト結合の `PageCache` とホップ検証付きセッション抽出キャッシュ）
 
 ### 7.2 Evidence Grounding
 
-v0.40.0 の検索結果には統合前の出典（`merged_sources`）があり、MCP の `read_page` では本文中の関連箇所を取得できる。
+`src/evidence/{mod,quote,independence,compare}.rs` により、LLM 非依存で決定的な根拠管理と検証基盤を実装し、`/research`・`/search?include_evidence=1`・MCP `read_page` へ統合した。
 
-- [ ] 段落単位の出典管理
-- [ ] 引用箇所の特定
-- [ ] 引用と原文の整合性検証
-- [ ] 情報源の独立性評価
-- [ ] 複数情報源の比較
-- [ ] 情報の矛盾検出
-- [ ] 公開日・取得日時・更新日時の管理
-- [ ] 根拠付き検索結果の構造化出力
+- [x] 段落単位の出典管理（`EvidenceParagraph`：安定 `paragraph_id`・見出し経路・文字オフセット・SHA-256 指紋）
+- [x] 引用箇所の特定（多言語 EN/JA/KO 対応の `locate_quotes` と正確な文字スパン）
+- [x] 引用と原文の整合性検証（`verify_quote` の Exact/Normalized/Partial/Mismatch 判定とレポート内 `[n]` 引用の `verify_inline_citations`）
+- [x] 情報源の独立性評価（`evaluate_independence`：登録可能ドメイン・IPv6/IDNA 正規化・正規 URL・転載 shingle 類似度の Union-Find クラスタリング）
+- [x] 複数情報源の比較（`TopicComparison` による独立情報源間の合意度分類）
+- [x] 情報の矛盾検出（独立クラスタ間の数値・日付・極性（日英）の決定的 `EvidenceConflict` 検出）
+- [x] 公開日・取得日時・更新日時の管理（`SourceTimestamps` の RFC 3339 正規化とキャッシュ経由を含む実 `fetched_at` 伝播）
+- [x] 根拠付き検索結果の構造化出力（`EvidenceBundle` の `/research`・`/search?format=json&include_evidence=1`・MCP `read_page` `grounded_passages` 出力）
 
 ### 7.3 Research API
 
-v0.40.0 の `deep_research.rs` は複数クエリの検索と元の質問へのフォールバックを扱う。`crawl_api.rs` はページ数と探索深度、期限を制限し、収集済みの結果を返す。
+`src/research/{mod,planner,executor,budget,stream}.rs` と `src/web/research_api.rs`、MCP `research` ツールにより、段階的探索・予算制御・キャンセル・部分返却・ストリーミングを統合した。
 
-- [ ] 複数クエリの統合検索
-- [ ] 段階的な情報探索
-- [ ] Search・Scrape・Crawl・Map・Extractの統合
-- [ ] 探索深度の制御
-- [ ] 時間・トークン・リクエスト予算の制御
-- [ ] 処理キャンセル
-- [ ] 部分結果の返却
-- [ ] ストリーミング対応
+- [x] 複数クエリの統合検索（正規化 URL 重複排除・複数クエリ統合・明示 `queries[]` 指定対応）
+- [x] 段階的な情報探索（`QueryUnderstanding` と未覆語に基づく LLM 非依存の多段探索計画）
+- [x] Search・Scrape・Crawl・Map・Extractの統合（depth 1〜3 で検索・本文取得・構造化レコード抽出・サイトマップ探索・限定クロールを連携）
+- [x] 探索深度の制御（`depth = 1..=3`、Stage-3 `nofollow` 遵守）
+- [x] 時間・トークン・リクエスト予算の制御（`timeout_secs`・`max_requests`・`max_tokens`・`tokenizer`・全体期限と HTTP/MCP 共通 `Searcher.research_slots`）
+- [x] 処理キャンセル（`tokio::sync::watch` による協調キャンセルと SSE クライアント切断時の自動停止）
+- [x] 部分結果の返却（期限・リクエスト予算・トークン予算・キャンセル時に 200 OK で `status: "partial" | "cancelled"` と収集済みソース・根拠を返却）
+- [x] ストリーミング対応（`GET`/`POST /research` の SSE `text/event-stream` および NDJSON `application/x-ndjson` と `Accept` 品質値交渉）
 
 ### 7.4 エコシステム
 
-v0.40.0 は MCP の stdio と Streamable HTTP、および OpenAPI 定義を提供する。
+`src/client.rs`・`sdk/python/`・`sdk/typescript/`・`tools/generate_clients.py`・`tools/test_mcp_interop.py`・`examples/agent/`・`docs/openapi.yaml` により、主要言語クライアントと相互運用検証を整備した。
 
-- [ ] MCP相互運用性テスト
-- [ ] Python SDK
-- [ ] TypeScript SDK
-- [ ] Rustクライアント
-- [ ] OpenAPIからのクライアント生成
-- [ ] AIエージェント向け統合例
-- [ ] LLM非依存モードの維持
+- [x] MCP相互運用性テスト（`tests/mcp.rs` 20 件・`tests/agent_integration_v070.rs`・`tools/test_mcp_interop.py` 実バイナリ stdio + Streamable HTTP 42 件）
+- [x] Python SDK（`sdk/python/`：外部依存ゼロ、全エンドポイント＋SSE ストリーミング＋50 件テスト）
+- [x] TypeScript SDK（`sdk/typescript/`：外部依存ゼロ、Node >= 20、全エンドポイント＋`AbortSignal`＋SSE＋41 件テスト）
+- [x] Rustクライアント（`src/client.rs`：`RustXngClient`、全エンドポイント＋SSE＋16 件テスト）
+- [x] OpenAPIからのクライアント生成（`docs/openapi.yaml` 全 15 操作 `operationId`・34 スキーマ、`tools/generate_clients.py` Python/TS 生成＋`tsc --noEmit --strict` 検証）
+- [x] AIエージェント向け統合例（`examples/agent/`：LLM 非依存調査・MCP stdio・RAG 引用検証の実行可能例 3 種）
+- [x] LLM非依存モードの維持（全検索・抽出・根拠管理・多段調査・MCP が LLM 設定なしで動作し、`local_only` では LLM 含め外部通信ゼロを保証）
 
 **完了条件:** 外部のAIエージェントから検索・本文取得・根拠参照が一貫したAPIで利用でき、出典の追跡、予算制限、部分失敗からの復旧が検証されていること。
 
