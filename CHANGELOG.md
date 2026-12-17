@@ -3,6 +3,12 @@
 
 このファイルの形式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に従います。バージョニング方針は本文末尾の「セマンティックバージョニング」を参照してください。
 
+## [0.50.1](https://github.com/sahenjp/RustXNG/compare/v0.50.0...v0.50.1) (2026-12-18)
+
+### Bug Fixes
+
+* **Release & CI:** Enforced explicit UTF-8 stdio decoding in `tools/mcp_smoke.py` and set `PYTHONUTF8=1` in `.github/workflows/release.yml` so Windows release smoke tests decode non-ASCII MCP schema text cleanly under `cp1252` locales. Serialized `rendered_pages` tests (`--test-threads=1`) in CI to prevent concurrent browser cold-start timeouts on Windows runners.
+
 ## [0.50.0](https://github.com/sahenjp/RustXNG/compare/v0.41.0...v0.50.0) (2026-12-18)
 
 ### Features
