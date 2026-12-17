@@ -34,7 +34,7 @@ Requires Rust 1.89 or newer and a C build toolchain when you build from source.
 
 <!-- x-release-please-start-version -->
 ```bash
-cargo install --git https://github.com/sahenjp/rustxng.git --tag v0.60.0 --locked
+cargo install --git https://github.com/sahenjp/rustxng.git --tag v0.60.1 --locked
 ```
 <!-- x-release-please-end -->
 
