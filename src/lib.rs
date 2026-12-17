@@ -25,6 +25,7 @@
 pub mod aggregator;
 pub mod answerers;
 pub mod autocomplete;
+pub mod budget;
 pub mod cache;
 pub mod categories;
 pub mod client;

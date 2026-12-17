@@ -10,15 +10,49 @@ use tokio::process::{Child, Command};
 const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(8);
 
-pub(crate) async fn extract(bytes: Vec<u8>, max_chars: usize) -> Result<String, String> {
-    extract_with_command(bytes, max_chars, Command::new("pdftotext")).await
+/// A PDF text extraction with page boundaries preserved.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PdfDocument {
+    pub pages: Vec<String>,
+    pub text: String,
+    pub page_count: usize,
 }
 
+pub(crate) async fn extract(bytes: Vec<u8>, max_chars: usize) -> Result<String, String> {
+    let document =
+        extract_document_with_command(bytes, usize::MAX, Command::new("pdftotext")).await?;
+    // The legacy reader API is a flat text stream; paragraph structure remains
+    // available through extract_document for structured callers.
+    let text = crate::content::normalise(&document.text);
+    if text.is_empty() {
+        return Err("PDF has no extractable text; scanned documents require OCR".into());
+    }
+    Ok(crate::content::truncate(&text, max_chars))
+}
+
+pub async fn extract_document(bytes: Vec<u8>, max_chars: usize) -> Result<PdfDocument, String> {
+    extract_document_with_command(bytes, max_chars, Command::new("pdftotext")).await
+}
+
+#[cfg(test)]
 async fn extract_with_command(
     bytes: Vec<u8>,
     max_chars: usize,
-    mut command: Command,
+    command: Command,
 ) -> Result<String, String> {
+    let document = extract_document_with_command(bytes, usize::MAX, command).await?;
+    let text = crate::content::normalise(&document.text);
+    if text.is_empty() {
+        return Err("PDF has no extractable text; scanned documents require OCR".into());
+    }
+    Ok(crate::content::truncate(&text, max_chars))
+}
+
+async fn extract_document_with_command(
+    bytes: Vec<u8>,
+    max_chars: usize,
+    mut command: Command,
+) -> Result<PdfDocument, String> {
     let input = tokio::task::spawn_blocking(move || {
         let mut input = tempfile::tempfile()?;
         input.write_all(&bytes)?;
@@ -29,7 +63,7 @@ async fn extract_with_command(
     .map_err(|error| format!("PDF preparation failed: {error}"))?
     .map_err(|error| format!("PDF preparation failed: {error}"))?;
     let mut child = command
-        .args(["-enc", "UTF-8", "-nopgbrk", "-", "-"])
+        .args(["-enc", "UTF-8", "-", "-"])
         .stdin(Stdio::from(input))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -44,11 +78,45 @@ async fn extract_with_command(
         })?;
     let bytes = collect_output(&mut child, EXTRACT_TIMEOUT, MAX_OUTPUT_BYTES).await?;
     let text = String::from_utf8(bytes).map_err(|_| "PDF extractor returned invalid UTF-8")?;
-    let text = crate::content::normalise(&text);
-    if text.is_empty() {
+    let mut pages: Vec<String> = text.split('\x0c').map(clean_pdf_page).collect();
+    // pdftotext terminates the last page with a form feed, creating one
+    // trailing empty artifact; interior empty pages are real page boundaries.
+    while pages.last().is_some_and(|page| page.is_empty()) {
+        pages.pop();
+    }
+    if pages.is_empty() {
         return Err("PDF has no extractable text; scanned documents require OCR".into());
     }
-    Ok(crate::content::truncate(&text, max_chars))
+    let page_count = pages.len();
+    let text = crate::content::truncate(&pages.join("\n\n\x0c\n\n"), max_chars);
+    Ok(PdfDocument {
+        pages,
+        text,
+        page_count,
+    })
+}
+
+/// Keep paragraph breaks while joining the line wraps pdftotext emits inside them.
+fn clean_pdf_page(page: &str) -> String {
+    let page = page.replace("\r\n", "\n").replace('\r', "\n");
+    let mut paragraphs = Vec::new();
+    let mut lines = Vec::new();
+    let flush = |lines: &mut Vec<String>, paragraphs: &mut Vec<String>| {
+        if !lines.is_empty() {
+            paragraphs.push(lines.join(" "));
+            lines.clear();
+        }
+    };
+    for line in page.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            flush(&mut lines, &mut paragraphs);
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    flush(&mut lines, &mut paragraphs);
+    paragraphs.join("\n\n")
 }
 
 async fn collect_output(

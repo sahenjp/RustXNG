@@ -4,12 +4,14 @@
 //! [`deepseek`] is an optional external backend selected by `[fetch]`, so
 //! provider-specific code stays out of the MCP and search layers.
 
+pub mod cache;
 pub mod deepseek;
 mod direct;
 mod language;
-pub(crate) mod pdf;
+pub mod pdf;
 mod render;
 
+pub use cache::{PageCache, ServedPage, ServedPageBody};
 #[cfg(test)]
 pub(crate) use direct::test_public_client;
 pub use direct::{

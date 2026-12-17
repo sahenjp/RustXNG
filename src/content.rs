@@ -11,6 +11,12 @@
 
 use scraper::{ElementRef, Html};
 
+mod chunker;
+mod document;
+
+pub use chunker::{ChunkKind, ContentChunk, chunk_html, chunk_markdown};
+pub use document::{RenderedDocument, render_document};
+
 /// Longest text returned per page, in characters, unless the caller asks for
 /// a different limit.
 const MAX_CHARS: usize = 4_000;
@@ -42,21 +48,96 @@ fn largest_container(html: &Html) -> Option<String> {
     main_container(html).map(readable_text)
 }
 
+/// A semantic container shorter than this is only a lead-in or caption-sized
+/// fragment, so a substantially better density-scored container may replace it.
+const MIN_SEMANTIC_CHARS: usize = 200;
+
 /// The article-like container that holds the main content, chosen by the
 /// amount of readable text like [`main_text_limited`] picks it.
 pub(crate) fn main_container(html: &Html) -> Option<ElementRef<'_>> {
     let selector = scraper::Selector::parse(CONTAINERS).ok()?;
-    html.select(&selector)
-        .filter(|element| {
-            !is_page_chrome(element)
-                && !is_boilerplate(element)
-                && !element
-                    .ancestors()
-                    .filter_map(ElementRef::wrap)
-                    .any(|ancestor| is_page_chrome(&ancestor) || is_boilerplate(&ancestor))
-        })
+    let semantic = html
+        .select(&selector)
+        .filter(|element| in_content_tree(element))
         .filter(|element| !readable_text(*element).is_empty())
-        .max_by_key(|element| readable_text(*element).chars().count())
+        .max_by_key(|element| readable_text(*element).chars().count());
+    let semantic_chars = semantic
+        .map(|element| readable_text(element).chars().count())
+        .unwrap_or(0);
+    if semantic_chars >= MIN_SEMANTIC_CHARS {
+        return semantic;
+    }
+    let fallback = density_container(html);
+    match (semantic, fallback) {
+        (semantic, Some((candidate, score)))
+            if semantic.is_none() || score > semantic_chars * 2 =>
+        {
+            Some(candidate)
+        }
+        (Some(semantic), _) => Some(semantic),
+        (None, Some((candidate, _))) => Some(candidate),
+        (None, None) => None,
+    }
+}
+
+/// Whether the element is outside navigation, chrome and boilerplate subtrees.
+fn in_content_tree(element: &ElementRef<'_>) -> bool {
+    !is_page_chrome(element)
+        && !is_boilerplate(element)
+        && !element
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|ancestor| is_page_chrome(&ancestor) || is_boilerplate(&ancestor))
+}
+
+/// Readability-style fallback for pages built from generic containers.
+///
+/// Link text counts against a container rather than relying on class names:
+/// legitimate prose often uses words such as "sidebar" or "social", while a
+/// link-heavy block is structurally unlike an article either way.
+fn density_container(html: &Html) -> Option<(ElementRef<'_>, usize)> {
+    let selector = scraper::Selector::parse("section, div").ok()?;
+    html.select(&selector)
+        .filter(in_content_tree)
+        .filter(|element| {
+            !element
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|ancestor| matches!(ancestor.value().name(), "article" | "main"))
+        })
+        .filter_map(|element| {
+            let score = density_score(element);
+            (score > 0).then_some((element, score))
+        })
+        .max_by_key(|(element, score)| {
+            let depth = element.ancestors().count();
+            (*score, depth)
+        })
+}
+
+/// Text characters weighted down by the share that sits inside links.
+fn density_score(element: ElementRef<'_>) -> usize {
+    let text_chars = readable_text(element)
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .count();
+    if text_chars == 0 {
+        return 0;
+    }
+    let Ok(links) = scraper::Selector::parse("a") else {
+        return text_chars;
+    };
+    let link_chars: usize = element
+        .select(&links)
+        .filter(in_content_tree)
+        .map(|link| {
+            normalise(&link.text().collect::<String>())
+                .chars()
+                .filter(|character| !character.is_whitespace())
+                .count()
+        })
+        .sum();
+    text_chars.saturating_sub(link_chars.min(text_chars))
 }
 
 /// The `<body>` element, when the document has one with readable text.
@@ -180,7 +261,13 @@ fn is_page_chrome(element: &ElementRef<'_>) -> bool {
     if value.name() == "nav" {
         return true;
     }
+    if value.name() == "aside" && !inside_content_container(element) {
+        return true;
+    }
     if value.name() == "footer" && !attributes_a_quotation(element) {
+        return true;
+    }
+    if value.name() == "header" && !inside_content_container(element) {
         return true;
     }
     if value.attr("hidden").is_some() {
@@ -193,10 +280,11 @@ fn is_page_chrome(element: &ElementRef<'_>) -> bool {
         return true;
     }
     value.attr("role").is_some_and(|role| {
+        let role = role.to_ascii_lowercase();
         matches!(
-            role.to_ascii_lowercase().as_str(),
+            role.as_str(),
             "navigation" | "banner" | "contentinfo" | "search"
-        )
+        ) || (role == "complementary" && !inside_content_container(element))
     })
 }
 
@@ -207,6 +295,19 @@ fn attributes_a_quotation(element: &ElementRef<'_>) -> bool {
         .ancestors()
         .filter_map(|node| node.value().as_element())
         .any(|ancestor| matches!(ancestor.name(), "blockquote" | "figure"))
+}
+
+/// Content headers belong to their article/main or quotation; page headers do not.
+fn inside_content_container(element: &ElementRef<'_>) -> bool {
+    element
+        .ancestors()
+        .filter_map(|node| node.value().as_element())
+        .any(|ancestor| {
+            matches!(
+                ancestor.name(),
+                "article" | "main" | "blockquote" | "figure"
+            )
+        })
 }
 
 /// Names that mark advertising, a consent banner or a subscription box. They
@@ -273,6 +374,58 @@ fn math_text(math: ElementRef<'_>) -> String {
     normalise(&math.text().collect::<String>())
 }
 
+/// Syntax-highlighting gutter cells and line-number spans are navigation for
+/// the code, not part of the program text.
+fn is_line_number(element: &ElementRef<'_>) -> bool {
+    element.value().attr("class").is_some_and(|classes| {
+        classes
+            .split_whitespace()
+            .any(|class| matches!(class, "lineno" | "line-number" | "hljs-ln-numbers"))
+    })
+}
+
+/// The declared programming language of a `<pre>` block, bounded and safe for
+/// use as an info string in a fenced code block.
+fn code_language(pre: ElementRef<'_>) -> Option<String> {
+    let mut elements = vec![pre];
+    elements.extend(
+        pre.descendants()
+            .filter_map(ElementRef::wrap)
+            .filter(|element| element.value().name() == "code"),
+    );
+    for element in elements {
+        if let Some(language) = element.value().attr("data-lang").and_then(clean_language) {
+            return Some(language);
+        }
+        let Some(classes) = element.value().attr("class") else {
+            continue;
+        };
+        for class in classes.split_whitespace() {
+            let language = class
+                .strip_prefix("language-")
+                .or_else(|| class.strip_prefix("lang-"))
+                .or_else(|| class.strip_prefix("highlight-source-"))
+                .and_then(clean_language);
+            if let Some(language) = language {
+                return Some(language);
+            }
+        }
+    }
+    None
+}
+
+fn clean_language(language: &str) -> Option<String> {
+    let language: String = language
+        .trim()
+        .chars()
+        .take(40)
+        .filter(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '+' | '#' | '-' | '_' | '.')
+        })
+        .collect();
+    (!language.is_empty()).then_some(language)
+}
+
 /// The text of a `<pre>` subtree as written, without non-content subtrees;
 /// `<br>` inside it is a line break. Syntax highlighting splits code into many
 /// inline elements, so text nodes are joined without separators.
@@ -290,6 +443,7 @@ fn preformatted_text(pre: ElementRef<'_>) -> String {
                 || repeats_a_formula(&element)
                 || is_page_chrome(&element)
                 || is_boilerplate(&element)
+                || is_line_number(&element)
             {
                 continue;
             }
@@ -315,7 +469,7 @@ const MAX_TABLE_CELL_CHARS: usize = 160;
 /// table; the flat text of a wide table otherwise reads as one run of words.
 fn render_table(table: ElementRef<'_>) -> String {
     let mut rows = Vec::new();
-    collect_rows(table, &mut rows, 0);
+    collect_rows(table, &mut rows, 0, false);
     let mut lines = Vec::new();
     // The caption names the table; the row walk never reaches it.
     if let Some(caption) = table
@@ -327,8 +481,11 @@ fn render_table(table: ElementRef<'_>) -> String {
     {
         lines.push(caption);
     }
-    for (index, row) in rows.iter().take(MAX_TABLE_ROWS).enumerate() {
+    let mut rendered = Vec::new();
+    let mut width = 0usize;
+    for row in rows.iter().take(MAX_TABLE_ROWS) {
         let cells: Vec<ElementRef<'_>> = row
+            .element
             .children()
             .filter_map(ElementRef::wrap)
             .filter(|cell| matches!(cell.value().name(), "td" | "th"))
@@ -336,22 +493,54 @@ fn render_table(table: ElementRef<'_>) -> String {
         if cells.is_empty() {
             continue;
         }
-        let header = cells.iter().all(|cell| cell.value().name() == "th");
-        let text: Vec<String> = cells
-            .iter()
-            .take(MAX_TABLE_COLUMNS)
-            .map(|cell| table_cell_text(*cell))
-            .collect();
+        let header = row.header_section || cells.iter().all(|cell| cell.value().name() == "th");
+        let mut text = Vec::new();
+        for cell in cells {
+            if text.len() >= MAX_TABLE_COLUMNS {
+                break;
+            }
+            text.push(table_cell_text(cell));
+            let span = cell
+                .value()
+                .attr("colspan")
+                .and_then(|span| span.parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, MAX_TABLE_COLUMNS);
+            // A spanning cell owns the first column; padding keeps every pipe
+            // row rectangular without inventing duplicate values.
+            for _ in 1..span {
+                if text.len() < MAX_TABLE_COLUMNS {
+                    text.push(String::new());
+                }
+            }
+        }
+        width = width.max(text.len());
+        rendered.push((text, header));
+    }
+    let mut separated = false;
+    for (mut text, header) in rendered {
+        text.resize(width, String::new());
         lines.push(format!("| {} |", text.join(" | ")));
-        if header && index == 0 {
-            lines.push(format!("|{}", " --- |".repeat(text.len())));
+        if header && !separated {
+            lines.push(format!("|{}", " --- |".repeat(width)));
+            separated = true;
         }
     }
     lines.join("\n")
 }
 
+struct TableRow<'a> {
+    element: ElementRef<'a>,
+    header_section: bool,
+}
+
 /// Rows of `table` in document order, ignoring rows of nested tables.
-fn collect_rows<'a>(element: ElementRef<'a>, rows: &mut Vec<ElementRef<'a>>, depth: usize) {
+fn collect_rows<'a>(
+    element: ElementRef<'a>,
+    rows: &mut Vec<TableRow<'a>>,
+    depth: usize,
+    in_thead: bool,
+) {
     if depth > 8 {
         return;
     }
@@ -360,9 +549,13 @@ fn collect_rows<'a>(element: ElementRef<'a>, rows: &mut Vec<ElementRef<'a>>, dep
             continue;
         };
         match child.value().name() {
-            "tr" => rows.push(child),
+            "tr" => rows.push(TableRow {
+                element: child,
+                header_section: in_thead,
+            }),
             "table" => {}
-            _ => collect_rows(child, rows, depth + 1),
+            "thead" => collect_rows(child, rows, depth + 1, true),
+            _ => collect_rows(child, rows, depth + 1, in_thead),
         }
     }
 }
@@ -511,6 +704,8 @@ enum Enter {
 enum Exit {
     Anchor,
     Mark,
+    Caption,
+    Summary,
     List,
     Quote,
     Block,
@@ -587,6 +782,20 @@ impl<'a> Renderer<'a> {
     /// and rendered blocks (`pre`, `table`) emit without descending.
     fn enter(&mut self, element: &ElementRef<'_>) -> Enter {
         let name = element.value().name();
+        if name == "input"
+            && element
+                .value()
+                .attr("type")
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("checkbox"))
+        {
+            self.line
+                .push_str(if element.value().attr("checked").is_some() {
+                    "[x] "
+                } else {
+                    "[ ] "
+                });
+            return Enter::Skip;
+        }
         if NON_CONTENT.contains(&name)
             || NON_TEXTUAL.contains(&name)
             || repeats_a_formula(element)
@@ -608,7 +817,11 @@ impl<'a> Renderer<'a> {
                 let code = preformatted_text(*element);
                 // A ``` line inside the code must not end the fence early.
                 let fence = if code.contains("```") { "````" } else { "```" };
-                self.push_block(&format!("{fence}\n{}\n{fence}", code.trim_matches('\n')));
+                let language = code_language(*element).unwrap_or_default();
+                self.push_block(&format!(
+                    "{fence}{language}\n{}\n{fence}",
+                    code.trim_matches('\n')
+                ));
                 Enter::Skip
             }
             "table" => {
@@ -673,6 +886,21 @@ impl<'a> Renderer<'a> {
                 self.flush_line();
                 self.quotes += 1;
                 Enter::Exit(Exit::Quote)
+            }
+            "figcaption" => {
+                self.flush_line();
+                self.mark("*", "*");
+                Enter::Exit(Exit::Caption)
+            }
+            "summary" => {
+                self.flush_line();
+                self.mark("**", "**");
+                Enter::Exit(Exit::Summary)
+            }
+            "dd" => {
+                self.flush_line();
+                self.line_prefix = ": ".into();
+                Enter::Exit(Exit::Block)
             }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 self.heading(name[1..].parse().unwrap_or(1));
@@ -930,6 +1158,10 @@ impl<'a> Renderer<'a> {
         match kind {
             Exit::Anchor => self.close_anchor(),
             Exit::Mark => self.close_mark(),
+            Exit::Caption | Exit::Summary => {
+                self.close_mark();
+                self.flush_line();
+            }
             Exit::List => {
                 self.flush_line();
                 self.lists.pop();
@@ -1316,7 +1548,7 @@ fn tidy(line: &str) -> String {
             let tight = matches!(
                 character,
                 '.' | ',' | ':' | ';' | '!' | '?' | ')' | ']' | '%'
-            );
+            ) && !(character == ']' && out.ends_with('['));
             if !tight && !out.is_empty() {
                 out.push(' ');
             }

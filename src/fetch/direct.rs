@@ -14,10 +14,10 @@
 //! - parses at most `MAX_CONCURRENT` pages at a time, off the async runtime.
 //!
 //! It does not use the shared response cache, whose entries may have been
-//! fetched without these checks. Extracted text is kept per session instead,
-//! so reading a page slice by slice fetches it once.
+//! fetched without these checks. The separate page cache stores only responses
+//! admitted through this path; it is never shared with engine response caching.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -103,8 +103,6 @@ pub fn classify_fetch_error(error: &str) -> &'static str {
 
 /// Pages fetched and parsed at the same time at most.
 const MAX_CONCURRENT: usize = 4;
-/// Extracted pages kept per session for paging.
-const REMEMBERED_PAGES: usize = 8;
 /// Time for connecting, redirects and the whole body.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_REDIRECTS: usize = 5;
@@ -397,19 +395,13 @@ pub(crate) fn test_public_client(
         .0
 }
 
-struct CachedPage {
-    url: String,
-    max_chars: usize,
-    language: AcceptLanguage,
-    saved: Instant,
-    content: PageContent,
-}
-
 enum PageBody {
     Text {
         url: reqwest::Url,
         content: String,
         html_media_type: Option<&'static str>,
+        /// Lower-cased media type without parameters, for structured documents.
+        media_type: String,
         /// `X-Robots-Tag` response header values, joined; a crawler must see
         /// them to honour a `nofollow` the markup never mentions.
         x_robots_tag: Option<String>,
@@ -420,12 +412,14 @@ enum PageBody {
         /// `Link:` response header values, joined — RFC 8288 pagination
         /// (`rel=next`/`prev`) lives there, never in the markup.
         link_header: Option<String>,
+        cacheable: bool,
     },
     Pdf {
         bytes: Vec<u8>,
         url: reqwest::Url,
         last_modified: Option<String>,
         etag: Option<String>,
+        cacheable: bool,
     },
     /// A 304: no body, but the response may carry refreshed validators.
     NotModified {
@@ -520,6 +514,101 @@ impl ConditionalHeaders {
 /// Extracted page text and whether the readable source exceeded the limit.
 pub use crate::fetch::FetchedPage as PageContent;
 
+fn response_allows_cache(headers: &reqwest::header::HeaderMap) -> bool {
+    !headers
+        .get_all(reqwest::header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|directive| {
+            directive
+                .trim()
+                .split('=')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        })
+        .any(|directive| matches!(directive.as_str(), "no-store" | "no-cache" | "private"))
+}
+
+fn served_page_from_body(body: &PageBody, hops: u16) -> Option<super::cache::ServedPage> {
+    let fetched_at = chrono::Utc::now().to_rfc3339();
+    match body {
+        PageBody::Text {
+            cacheable: false, ..
+        }
+        | PageBody::Pdf {
+            cacheable: false, ..
+        } => None,
+        PageBody::Text {
+            url,
+            content,
+            media_type,
+            x_robots_tag,
+            last_modified,
+            etag,
+            link_header,
+            ..
+        } => Some(super::cache::ServedPage {
+            body: super::cache::ServedPageBody::Text(content.clone()),
+            etag: etag.clone(),
+            last_modified: last_modified.clone(),
+            media_type: media_type.clone(),
+            final_url: url.to_string(),
+            fetched_at,
+            x_robots_tag: x_robots_tag.clone(),
+            link_header: link_header.clone(),
+            redirect_hops: hops,
+        }),
+        PageBody::Pdf {
+            bytes,
+            url,
+            last_modified,
+            etag,
+            ..
+        } => Some(super::cache::ServedPage {
+            body: super::cache::ServedPageBody::Pdf(bytes.clone()),
+            etag: etag.clone(),
+            last_modified: last_modified.clone(),
+            media_type: "application/pdf".into(),
+            final_url: url.to_string(),
+            fetched_at,
+            x_robots_tag: None,
+            link_header: None,
+            redirect_hops: hops,
+        }),
+        PageBody::NotModified { .. } => None,
+    }
+}
+
+fn page_body_from_served(page: &super::cache::ServedPage) -> PageBody {
+    let html_media_type = match page.media_type.as_str() {
+        "text/html" => Some("text/html"),
+        "application/xhtml+xml" => Some("application/xhtml+xml"),
+        _ => None,
+    };
+    match &page.body {
+        super::cache::ServedPageBody::Text(content) => PageBody::Text {
+            url: reqwest::Url::parse(&page.final_url).expect("cache stores valid final URLs"),
+            content: content.clone(),
+            html_media_type,
+            media_type: page.media_type.clone(),
+            x_robots_tag: page.x_robots_tag.clone(),
+            last_modified: page.last_modified.clone(),
+            etag: page.etag.clone(),
+            link_header: page.link_header.clone(),
+            cacheable: true,
+        },
+        super::cache::ServedPageBody::Pdf(bytes) => PageBody::Pdf {
+            bytes: bytes.clone(),
+            url: reqwest::Url::parse(&page.final_url).expect("cache stores valid final URLs"),
+            last_modified: page.last_modified.clone(),
+            etag: page.etag.clone(),
+            cacheable: true,
+        },
+    }
+}
+
 /// robots.txt policies by site, with the time they were fetched.
 type RobotsCache = HashMap<String, (Instant, Arc<crate::robots::Robots>)>;
 
@@ -531,9 +620,9 @@ pub struct PageReader {
     /// against robots.txt and, for /crawl, the seed origin.
     page_client: reqwest::Client,
     permits: Arc<tokio::sync::Semaphore>,
-    pages: Arc<Mutex<VecDeque<CachedPage>>>,
+    /// Validated served responses, isolated from the engine HTTP cache.
+    page_cache: super::cache::PageCache,
     proxy_blocked: bool,
-    cache_ttl: Option<Duration>,
     /// robots.txt per origin (scheme, host and port), kept for an hour.
     robots: Arc<Mutex<RobotsCache>>,
     /// Optional external backend, such as a provider API. `None` keeps the
@@ -573,10 +662,9 @@ impl PageReader {
             client,
             page_client,
             proxy_blocked,
-            cache_ttl: None,
             renderer_command: Arc::from([]),
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT)),
-            pages: Arc::new(Mutex::new(VecDeque::new())),
+            page_cache: super::cache::PageCache::default(),
             robots: Arc::new(Mutex::new(HashMap::new())),
             source: None,
             renderer_fallback: crate::settings::PageRendererFallback::default(),
@@ -602,10 +690,20 @@ impl PageReader {
     }
 
     /// HTTP callers preserve their configured cache expiry; MCP callers keep
-    /// the same text while paging within their session.
-    pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
-        self.cache_ttl = Some(ttl);
+    /// the same response while paging within their session.
+    pub fn with_cache_ttl(self, ttl: Duration) -> Self {
+        self.page_cache.set_ttl(ttl);
         self
+    }
+
+    /// Replace the validated page cache, primarily for bounded-cache tests.
+    pub fn with_page_cache(mut self, cache: super::cache::PageCache) -> Self {
+        self.page_cache = cache;
+        self
+    }
+
+    pub fn page_cache(&self) -> super::cache::PageCache {
+        self.page_cache.clone()
     }
 
     /// Empty commands keep static HTML extraction.
@@ -616,7 +714,6 @@ impl PageReader {
     ) -> Self {
         self.renderer_command = command.into();
         self.renderer_fallback = fallback;
-        self.pages = Arc::new(Mutex::new(VecDeque::new()));
         self
     }
 
@@ -654,9 +751,6 @@ impl PageReader {
         if self.source.is_none() && self.proxy_blocked {
             return Err("page reads are unavailable with configured proxies: destination validation requires direct connections".into());
         }
-        if let Some(content) = self.remembered(url, max_chars, language) {
-            return Ok(content);
-        }
         let parsed = reqwest::Url::parse(url).map_err(|_| "not a valid URL".to_string())?;
         if !is_fetchable(&parsed) {
             return Err("only public http(s) pages can be read".into());
@@ -667,15 +761,13 @@ impl PageReader {
             .await
             .map_err(|error| error.to_string())?;
         if let Some(source) = &self.source {
-            let content = source.fetch(&parsed, max_chars).await?;
-            self.remember(url, max_chars, language, content.clone());
-            return Ok(content);
+            return source.fetch(&parsed, max_chars).await;
         }
         // The direct fetch checks robots.txt on the initial URL and every
         // redirect before sending a page request.
         let (body, _) = tokio::time::timeout(
             FETCH_TIMEOUT,
-            self.fetch(parsed, language, false, None, &ConditionalHeaders::NONE),
+            self.fetch_cached(parsed, language, false, None, &ConditionalHeaders::NONE),
         )
         .await
         .map_err(|_| "the page took too long to load".to_string())??;
@@ -685,6 +777,7 @@ impl PageReader {
                 url,
                 mut content,
                 html_media_type,
+                media_type,
                 ..
             } => {
                 if let Some(media_type) = html_media_type
@@ -718,8 +811,12 @@ impl PageReader {
                     }
                 }
                 tokio::task::spawn_blocking(move || {
-                    let document = scraper::Html::parse_document(&content);
-                    crate::content::main_text_limited(&document, max_chars)
+                    if html_media_type.is_some() {
+                        let document = scraper::Html::parse_document(&content);
+                        crate::content::main_text_limited(&document, max_chars)
+                    } else {
+                        crate::content::render_document(&media_type, &content, max_chars).markdown
+                    }
                 })
                 .await
                 .map_err(|error| error.to_string())?
@@ -740,19 +837,16 @@ impl PageReader {
             status: degraded.as_ref().and_then(|(status, _)| status.clone()),
             error: degraded.as_ref().and_then(|(_, error)| error.clone()),
         };
-        self.remember(url, max_chars, language, content.clone());
         Ok(content)
     }
 
-    /// The served body of a page, before text extraction — markup source for
-    /// callers that parse it themselves (`/extract`, `/map`).
+    /// The served body before text extraction, for callers that parse it.
     ///
     /// The same reachability checks as [`Self::read`] apply: public URL,
-    /// robots.txt and the configured body cap. Unlike `read` there is no
-    /// session cache (the markup is bulky and callers want the page as
-    /// served, not a rendered variant), no Accept-Language negotiation, and
-    /// non-text markup such as `application/xml` sitemaps is accepted. PDF
-    /// bodies and external page providers are refused: neither carries the
+    /// robots.txt and the configured body cap. The raw response cache is
+    /// validated before rendering, so a hit is still the page as served rather
+    /// than a rendered variant. XML sitemaps and structured documents are
+    /// accepted. PDF bodies and external page providers are refused: neither carries
     /// markup these callers parse.
     pub async fn raw(&self, url: &str) -> Result<String, String> {
         self.raw_resolved(url, &AcceptLanguage::default())
@@ -869,6 +963,7 @@ impl PageReader {
                     url,
                     last_modified,
                     etag,
+                    ..
                 },
                 _,
                 hops,
@@ -924,7 +1019,7 @@ impl PageReader {
             .map_err(|error| error.to_string())?;
         let (mut body, hops) = tokio::time::timeout(
             FETCH_TIMEOUT,
-            self.fetch(parsed, language, true, origin, conditional),
+            self.fetch_cached(parsed, language, true, origin, conditional),
         )
         .await
         .map_err(|_| "the page took too long to load".to_string())??;
@@ -1046,6 +1141,102 @@ impl PageReader {
         crate::robots::Robots::from_response(status, &String::from_utf8_lossy(&body), "rustxng")
     }
 
+    /// Fetch through the isolated page cache. Caller-supplied conditional
+    /// requests and origin-bound crawl fetches bypass it because their 304
+    /// and redirect semantics belong to the caller rather than the cache.
+    async fn fetch_cached(
+        &self,
+        url: reqwest::Url,
+        language: &AcceptLanguage,
+        markup: bool,
+        origin: Option<&reqwest::Url>,
+        conditional: &ConditionalHeaders,
+    ) -> Result<(PageBody, u16), String> {
+        if origin.is_some() || !conditional.is_unconditional() {
+            return self.fetch(url, language, markup, origin, conditional).await;
+        }
+        let key = super::cache::PageCache::key(&url, language.as_str());
+        let _guard = self.page_cache.inflight(&key).await;
+        self.fetch_cached_locked(&key, url, language, markup).await
+    }
+
+    async fn fetch_cached_locked(
+        &self,
+        key: &str,
+        url: reqwest::Url,
+        language: &AcceptLanguage,
+        markup: bool,
+    ) -> Result<(PageBody, u16), String> {
+        if let Some(page) = self.page_cache.get(key) {
+            // A hit is still a read: re-check the URL class and robots policy
+            // rather than treating validation performed for an earlier read as
+            // a permanent permission. The response body itself was accepted
+            // only after the direct fetcher validated every redirect hop.
+            if !self.cached_page_allowed(&url, &page).await {
+                return Err(
+                    "the site's robots.txt asks automated tools not to read this page".into(),
+                );
+            }
+            let hops = page.redirect_hops;
+            return Ok((page_body_from_served(&page), hops));
+        }
+
+        let stale = self.page_cache.get_stale(key);
+        let conditional = stale
+            .as_ref()
+            .map_or_else(ConditionalHeaders::default, |page| ConditionalHeaders {
+                if_modified_since: page.last_modified.clone(),
+                if_none_match: page.etag.clone(),
+            });
+        let requested = url.clone();
+        let (body, hops) = self
+            .fetch(url, language, markup, None, &conditional)
+            .await?;
+        if let PageBody::NotModified {
+            url: not_modified_url,
+            last_modified,
+            etag,
+        } = &body
+        {
+            let Some(stale) = stale else {
+                return Err("the page answered not-modified without being asked for it".into());
+            };
+            if stale.final_url != not_modified_url.to_string() {
+                // A redirect target can change while validators stay syntactically
+                // valid. Only a 304 for the cached final URL may reuse that body.
+                let (body, hops) = self
+                    .fetch(requested, language, markup, None, &ConditionalHeaders::NONE)
+                    .await?;
+                if let Some(page) = served_page_from_body(&body, hops) {
+                    self.page_cache.insert(key, page);
+                }
+                return Ok((body, hops));
+            }
+            self.page_cache
+                .refresh(key, etag.as_deref(), last_modified.as_deref());
+            let hops = stale.redirect_hops;
+            return Ok((page_body_from_served(&stale), hops));
+        }
+        if let Some(page) = served_page_from_body(&body, hops) {
+            self.page_cache.insert(key, page);
+        }
+        Ok((body, hops))
+    }
+
+    async fn cached_page_allowed(
+        &self,
+        requested: &reqwest::Url,
+        page: &super::cache::ServedPage,
+    ) -> bool {
+        if !is_fetchable(requested) || !self.robots_allow(requested).await {
+            return false;
+        }
+        let Ok(final_url) = reqwest::Url::parse(&page.final_url) else {
+            return false;
+        };
+        final_url == *requested || (is_fetchable(&final_url) && self.robots_allow(&final_url).await)
+    }
+
     /// `markup` widens the accepted media types for [`Self::raw`]: XML
     /// documents (sitemaps) and untyped `octet-stream` bodies, which are
     /// sniffed for the PDF magic below like any other response.
@@ -1084,7 +1275,7 @@ impl PageReader {
             }
             let request = self.page_client.get(url.clone()).header(
                 "Accept",
-                "text/html,application/xhtml+xml;q=0.9,application/pdf;q=0.9,text/plain;q=0.8",
+                "text/html,application/xhtml+xml;q=0.9,application/pdf;q=0.9,application/json;q=0.8,application/rss+xml;q=0.8,application/atom+xml;q=0.8,application/xml;q=0.8,text/xml;q=0.8,text/markdown;q=0.8,text/csv;q=0.8,text/tab-separated-values;q=0.8,text/plain;q=0.8",
             );
             let request = if url.origin() == first_origin {
                 conditional.apply(request)
@@ -1181,8 +1372,28 @@ impl PageReader {
             && (media_type == "application/xml"
                 || media_type.ends_with("+xml")
                 || media_type == "application/octet-stream");
+        let is_document = matches!(
+            media_type,
+            "application/json"
+                | "application/feed+json"
+                | "text/csv"
+                | "text/tab-separated-values"
+                | "text/tsv"
+                | "text/markdown"
+                | "text/x-markdown"
+                | "application/rss+xml"
+                | "application/atom+xml"
+                | "application/xml"
+                | "text/xml"
+        ) || media_type.ends_with("+xml")
+            || media_type.ends_with("+json");
         let is_pdf = media_type == "application/pdf";
-        if !(is_text || is_markup || is_pdf || media_type == "application/octet-stream") {
+        if !(is_text
+            || is_markup
+            || is_document
+            || is_pdf
+            || media_type == "application/octet-stream")
+        {
             // The header is upstream-controlled: keep the diagnostic but
             // bound it like the other echoed strings.
             let shown: String = content_type.trim().chars().take(80).collect();
@@ -1219,6 +1430,7 @@ impl PageReader {
                 .collect();
             (!values.is_empty()).then(|| values.join(", "))
         };
+        let cacheable = response_allows_cache(response.headers());
         // Read at most the configured decoded bytes, whatever Content-Length says.
         let max_bytes = self.max_body_bytes;
         let mut body = Vec::new();
@@ -1243,74 +1455,30 @@ impl PageReader {
                     url: response.url().clone(),
                     last_modified,
                     etag,
+                    cacheable,
                 },
                 redirects,
             ))
         } else if is_pdf {
             Err("the response is not a PDF document".into())
-        } else if is_text || is_markup {
+        } else if is_text || is_markup || is_document {
             Ok((
                 PageBody::Text {
                     url: response.url().clone(),
                     content: decode_text(&body, &content_type),
                     html_media_type,
+                    media_type: media_type.to_string(),
                     x_robots_tag,
                     last_modified,
                     etag,
                     link_header,
+                    cacheable,
                 },
                 redirects,
             ))
         } else {
             let shown: String = content_type.trim().chars().take(80).collect();
             Err(format!("not a text page ({shown})"))
-        }
-    }
-
-    fn remembered(
-        &self,
-        url: &str,
-        max_chars: usize,
-        language: &AcceptLanguage,
-    ) -> Option<PageContent> {
-        let pages = self
-            .pages
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        pages
-            .iter()
-            .find(|page| {
-                page.url == url
-                    && page.max_chars == max_chars
-                    && &page.language == language
-                    && self.cache_ttl.is_none_or(|ttl| page.saved.elapsed() < ttl)
-            })
-            .map(|page| page.content.clone())
-    }
-
-    fn remember(
-        &self,
-        url: &str,
-        max_chars: usize,
-        language: &AcceptLanguage,
-        content: PageContent,
-    ) {
-        let mut pages = self
-            .pages
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        pages.retain(|page| {
-            page.url != url || page.max_chars != max_chars || &page.language != language
-        });
-        pages.push_back(CachedPage {
-            url: url.to_string(),
-            max_chars,
-            language: language.clone(),
-            saved: Instant::now(),
-            content,
-        });
-        if pages.len() > REMEMBERED_PAGES {
-            pages.pop_front();
         }
     }
 }
@@ -1337,6 +1505,7 @@ fn environment_proxy_configured() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
 
     #[test]
     fn a_charset_header_decodes_a_legacy_body() {
@@ -1385,24 +1554,10 @@ mod tests {
 
     #[test]
     fn http_page_cache_expires_while_session_paging_stays_stable() {
-        let content = PageContent {
-            text: Arc::from("old page"),
-            source_truncated: false,
-            ..Default::default()
-        };
         let session = PageReader::new(&crate::settings::Outgoing::default(), &[]).unwrap();
-        let language = AcceptLanguage::default();
-        session.remember("https://example.org/", 100, &language, content.clone());
-        assert!(
-            session
-                .remembered("https://example.org/", 100, &language)
-                .is_some()
-        );
+        assert_eq!(session.page_cache().ttl(), super::super::cache::DEFAULT_TTL);
         let http = session.with_cache_ttl(Duration::ZERO);
-        assert!(
-            http.remembered("https://example.org/", 100, &language)
-                .is_none()
-        );
+        assert_eq!(http.page_cache().ttl(), Duration::ZERO);
     }
 
     #[test]
