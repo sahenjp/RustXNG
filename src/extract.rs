@@ -11,12 +11,15 @@
 //! selector or JSON-LD path it came from.
 
 use std::collections::BTreeSet;
+use std::future::Future;
 
 use rmcp::schemars::{self, JsonSchema};
 use scraper::{Html, Selector};
+use tokio::time::Instant;
 
 use crate::crawl::{page_links, sitemap_locations};
 use crate::fetch::PageReader;
+use crate::research::CancelToken;
 use crate::robots::Robots;
 
 /// Most URLs one `/map` call returns.
@@ -67,7 +70,7 @@ pub struct MapReport {
     pub origin: String,
     /// Whether a sitemap was used at all.
     pub used_sitemap: bool,
-    /// Whether the list was cut at the limit.
+    /// Whether a limit or interruption cut the map short.
     pub truncated: bool,
     /// URLs in discovery order, deduplicated and normalised.
     pub urls: Vec<MappedUrl>,
@@ -125,6 +128,27 @@ pub async fn map_site(
     limit: usize,
     include_seed_links: bool,
 ) -> Result<MapReport, String> {
+    map_site_with_deadline(
+        reader,
+        seed,
+        limit,
+        include_seed_links,
+        Instant::now() + MAP_DEADLINE,
+        &CancelToken::never(),
+    )
+    .await
+}
+
+/// Preserves collected URLs if mapping is interrupted.
+pub(crate) async fn map_site_with_deadline(
+    reader: &PageReader,
+    seed: &str,
+    limit: usize,
+    include_seed_links: bool,
+    deadline: Instant,
+    cancel: &CancelToken,
+) -> Result<MapReport, String> {
+    let started = Instant::now();
     let limit = limit.clamp(1, MAX_MAP_URLS);
     let seed_url = reqwest::Url::parse(seed).map_err(|_| "not a valid URL".to_string())?;
     let origin = seed_url.origin().ascii_serialization();
@@ -135,35 +159,31 @@ pub async fn map_site(
 
     let root = format!("{origin}/robots.txt");
     let mut queue: Vec<(String, u8, UrlSource)> = Vec::new();
-    match body(reader, &root).await {
-        Ok(text) => {
+    match map_fetch(deadline, cancel, body(reader, &root)).await {
+        Some(Ok(text)) => {
             let robots = Robots::parse(&text, crate::crawl::PRODUCT);
             for sitemap in robots.sitemaps().iter().take(MAX_SITEMAPS) {
                 queue.push((sitemap.clone(), 1, UrlSource::RobotsSitemap));
             }
         }
         // A missing robots.txt is not an error: the seed links still work.
-        Err(error) => errors.push(format!("robots.txt: {error}")),
+        Some(Err(error)) => errors.push(format!("robots.txt: {error}")),
+        None => {}
     }
 
-    let started = std::time::Instant::now();
-    let deadline = started + MAP_DEADLINE;
     let mut followed = 0usize;
     while let Some((sitemap, depth, source)) = queue.pop() {
         if followed >= MAX_SITEMAPS || urls.len() >= limit {
             break;
         }
-        if std::time::Instant::now() >= deadline {
-            errors.push("map deadline reached: further sitemaps were not read".into());
-            break;
-        }
         followed += 1;
-        let text = match body(reader, &sitemap).await {
-            Ok(text) => text,
-            Err(error) => {
+        let text = match map_fetch(deadline, cancel, body(reader, &sitemap)).await {
+            Some(Ok(text)) => text,
+            Some(Err(error)) => {
                 errors.push(format!("{sitemap}: {error}"));
                 continue;
             }
+            None => break,
         };
         match sitemap_locations(text.as_bytes(), MAX_MAP_URLS) {
             Ok((is_index, locations)) => {
@@ -198,20 +218,15 @@ pub async fn map_site(
         }
     }
 
-    // No sitemap produced anything: read the links the seed page offers. A
-    // failure here used to vanish, so a caller saw an empty map with no
-    // reason; the reason now lands in the same list as the sitemap errors.
-    // Redirects matter: the page's links belong to the address that served
-    // it, so they resolve against the final URL — while the map itself
-    // still only lists URLs on the requested seed's origin.
-    let seed_body = if include_seed_links && urls.is_empty() && std::time::Instant::now() < deadline
-    {
-        match body_resolved(reader, seed, &crate::fetch::AcceptLanguage::default()).await {
-            Ok(resolved) => Some(resolved),
-            Err(error) => {
+    let seed_body = if include_seed_links && urls.is_empty() {
+        let language = crate::fetch::AcceptLanguage::default();
+        match map_fetch(deadline, cancel, body_resolved(reader, seed, &language)).await {
+            Some(Ok(resolved)) => Some(resolved),
+            Some(Err(error)) => {
                 errors.push(format!("{seed}: {error}"));
                 None
             }
+            None => None,
         }
     } else {
         None
@@ -244,7 +259,16 @@ pub async fn map_site(
         }
     }
 
-    let truncated = urls.len() >= limit;
+    let interrupted = if cancel.is_cancelled() {
+        errors.push("map cancelled".into());
+        true
+    } else if Instant::now() >= deadline {
+        errors.push("map deadline reached".into());
+        true
+    } else {
+        false
+    };
+    let truncated = interrupted || urls.len() >= limit;
     Ok(MapReport {
         seed: crate::crawl::normalize_url(seed).unwrap_or_else(|| seed.to_string()),
         origin,
@@ -254,6 +278,19 @@ pub async fn map_site(
         errors,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+async fn map_fetch<T>(
+    deadline: Instant,
+    cancel: &CancelToken,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        () = tokio::time::sleep_until(deadline) => None,
+        result = work => Some(result),
+    }
 }
 
 /// One extracted record and where each field came from.
@@ -317,7 +354,7 @@ pub struct ExtractReport {
     pub url: String,
     /// Records found, in document order.
     pub records: Vec<Record>,
-    /// Whether the list was cut at the limit.
+    /// Whether a limit or interruption cut the map short.
     pub truncated: bool,
     /// Wall time for the fetch plus extraction — parity with `ScrapeResult`.
     pub elapsed_ms: u64,

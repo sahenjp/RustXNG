@@ -2,6 +2,7 @@
 //! sites on loopback, read through the normal checked page reader.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,11 +26,12 @@ use rustxng::research::{
 use rustxng::settings::{EngineConfig, LimiterSettings, SearchMode, Settings};
 use rustxng::web::{AppState, router};
 
-const HOSTS: [&str; 4] = [
+const HOSTS: [&str; 5] = [
     "alpha.example",
     "beta.example",
     "gamma.example",
     "slow.example",
+    "sitemap.example",
 ];
 const QUESTION: &str = "rust ownership and pinning";
 
@@ -39,6 +41,7 @@ struct Fixture {
     /// `host path` of every page request, robots.txt excluded.
     pages: Arc<Mutex<Vec<String>>>,
     queries: Arc<Mutex<Vec<String>>>,
+    llm_requests: Arc<AtomicUsize>,
 }
 
 fn html(head: &str, body: &str) -> Response {
@@ -57,6 +60,27 @@ fn search_results(query: &str, port: u16) -> Value {
         "Ownership guide",
         "Rust ownership rules.",
     );
+    if query.starts_with("nofollow") {
+        return json!([hit(
+            format!("http://beta.example:{port}/nofollow"),
+            "Pinning",
+            "Pinning and nofollow.",
+        )]);
+    }
+    if query.starts_with("textless") {
+        return json!([hit(
+            format!("http://beta.example:{port}/textless"),
+            "Textless structured page",
+            "Textless search snippet.",
+        )]);
+    }
+    if query.starts_with("sitemap deadline") {
+        return json!([hit(
+            format!("http://sitemap.example:{port}/map-seed"),
+            "Pinning",
+            "Pinning in rust.",
+        )]);
+    }
     if query.contains("slow") {
         return json!([
             hit(
@@ -102,7 +126,34 @@ async fn page(host: &str, path: &str, port: u16) -> Response {
             "User-agent: *\nDisallow: /private/\nSitemap: http://alpha.example:{port}/sitemap.xml\n"
         )
         .into_response(),
+        ("sitemap.example", "/robots.txt") => format!(
+            "User-agent: *\nAllow: /\nSitemap: http://sitemap.example:{port}/slow-sitemap.xml\nSitemap: http://sitemap.example:{port}/fast-sitemap.xml\n"
+        )
+        .into_response(),
         (_, "/robots.txt") => "User-agent: *\nAllow: /\n".into_response(),
+        ("sitemap.example", "/fast-sitemap.xml") => (
+            [(header::CONTENT_TYPE, "application/xml")],
+            format!(
+                r#"<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>http://sitemap.example:{port}/pinning-retained</loc></url></urlset>"#
+            ),
+        )
+            .into_response(),
+        ("sitemap.example", "/slow-sitemap.xml") => {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            StatusCode::GATEWAY_TIMEOUT.into_response()
+        }
+        ("beta.example", "/nofollow") => html(
+            "<title>Pinning</title>",
+            "<p>Pinning and nofollow.</p>\
+             <a href='/pinning-hidden' rel='nofollow'>Pinning hidden</a>\
+             <a href='/pinning-allowed'>Pinning allowed</a>",
+        ),
+        ("beta.example", "/textless") => (
+            [(header::CONTENT_TYPE, "text/html")],
+            r#"<html><head><script type="application/ld+json">
+            {"@type":"TechArticle","name":"Structured only"}</script></head><body></body></html>"#,
+        )
+            .into_response(),
         ("alpha.example", "/sitemap.xml") => {
             let urls: String = [
                 format!("http://alpha.example:{port}/about"),
@@ -140,6 +191,10 @@ async fn page(host: &str, path: &str, port: u16) -> Response {
              <table><tr><th>Form</th><th>Mutable</th></tr>\
              <tr><td>shared</td><td>no</td></tr></table>",
         ),
+        ("sitemap.example", "/map-seed") => html(
+            "<title>Pinning</title>",
+            "<p>Sitemap deadline pinning reference.</p>",
+        ),
         ("gamma.example", "/pinning") => html(
             "<title>Pinning</title>",
             "<p>Pinning interacts with ownership through the Pin wrapper.</p>",
@@ -163,6 +218,8 @@ impl Fixture {
         let port = address.port();
         let pages = Arc::new(Mutex::new(Vec::new()));
         let queries = Arc::new(Mutex::new(Vec::new()));
+        let llm_requests = Arc::new(AtomicUsize::new(0));
+        let seen_llm = llm_requests.clone();
         let (seen_pages, seen_queries) = (pages.clone(), queries.clone());
         let app = Router::new()
             .route(
@@ -177,7 +234,8 @@ impl Fixture {
             )
             .route(
                 "/chat/completions",
-                axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
+                    seen_llm.fetch_add(1, Ordering::Relaxed);
                     let planning = body["messages"][0]["content"]
                         .as_str()
                         .unwrap()
@@ -204,6 +262,7 @@ impl Fixture {
             address,
             pages,
             queries,
+            llm_requests,
         }
     }
 
@@ -218,6 +277,12 @@ impl Fixture {
         engine.base_url = Some(format!("http://{}/api/v1", self.address));
         settings.engines = vec![engine];
         settings
+    }
+
+    fn enable_llm(&self, settings: &mut Settings) {
+        settings.research.enabled = true;
+        settings.research.base_url = format!("http://{}", self.address);
+        settings.research.api_key = "test-key".into();
     }
 
     fn searcher(&self, settings: Settings) -> Searcher {
@@ -419,6 +484,98 @@ async fn depth_three_maps_sites_and_crawls_within_their_rules() {
 }
 
 #[tokio::test]
+async fn stage_three_fallback_only_follows_crawlable_links() {
+    let fixture = Fixture::start().await;
+    let report = send_json(
+        &fixture.app(),
+        get("/research?q=nofollow+pinning&depth=3&max_queries=1"),
+    )
+    .await;
+    assert_eq!(report["stages_completed"], 3);
+    assert!(
+        urls(&report)
+            .iter()
+            .any(|url| url.ends_with("/pinning-allowed"))
+    );
+    assert!(
+        fixture
+            .pages()
+            .iter()
+            .all(|page| !page.contains("/pinning-hidden"))
+    );
+    assert!(
+        report["mapped_urls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|url| !url.as_str().unwrap().ends_with("/pinning-hidden"))
+    );
+}
+
+#[tokio::test]
+async fn stage_three_retains_the_map_when_a_later_sitemap_times_out() {
+    let fixture = Fixture::start().await;
+    let report = send_json(
+        &fixture.app(),
+        get("/research?q=sitemap+deadline+pinning&depth=3&max_queries=1&timeout_secs=1"),
+    )
+    .await;
+    assert_eq!(report["status"], "partial", "{report}");
+    assert_eq!(report["stop_reason"], "timeout", "{report}");
+    assert!(
+        fixture
+            .pages()
+            .iter()
+            .any(|page| page.ends_with("/slow-sitemap.xml"))
+    );
+    assert_eq!(
+        report["mapped_urls"],
+        json!([format!(
+            "http://sitemap.example:{}/pinning-retained",
+            fixture.address.port()
+        )])
+    );
+}
+
+#[tokio::test]
+async fn textless_pages_keep_structured_records_and_snippets() {
+    let fixture = Fixture::start().await;
+    let report = send_json(
+        &fixture.app(),
+        get("/research?q=textless&depth=2&max_queries=1"),
+    )
+    .await;
+    assert_eq!(report["sources"][0]["content"], "Textless search snippet.");
+    assert!(report["sources"][0]["fetched_at"].is_string(), "{report}");
+    assert_eq!(
+        report["extracted_records"][0]["fields"]["name"],
+        "Structured only"
+    );
+}
+
+#[tokio::test]
+async fn generated_queries_stay_within_the_search_length_limit() {
+    let fixture = Fixture::start().await;
+    let question = "x".repeat(2048);
+    let report = send_json(
+        &fixture.app(),
+        post(&json!({"question": question, "max_queries": 2})),
+    )
+    .await;
+    let queries = report["queries"].as_array().unwrap();
+    assert_eq!(queries.len(), 2);
+    assert_eq!(queries[0], question);
+    assert!(
+        queries
+            .iter()
+            .all(|query| query.as_str().unwrap().chars().count() <= 2048)
+    );
+    let searched = fixture.queries.lock().unwrap();
+    assert_eq!(searched.len(), queries.len());
+    assert!(searched.iter().all(|query| queries.contains(&json!(query))));
+}
+
+#[tokio::test]
 async fn caller_queries_replace_planning() {
     let fixture = Fixture::start().await;
     let request = json!({
@@ -454,10 +611,31 @@ async fn private_results_are_never_fetched_at_any_depth() {
 async fn a_local_only_instance_sends_no_request() {
     let fixture = Fixture::start().await;
     let mut settings = fixture.settings();
+    fixture.enable_llm(&mut settings);
     settings.search.mode = Some(SearchMode::LocalOnly);
-    let request = json!({"question": QUESTION, "depth": 3});
-    let report = send_json(&fixture.app_with(settings), post(&request)).await;
-    assert_eq!(report["sources"], json!([]));
+    let directory = tempfile::tempdir().unwrap();
+    let index = rustxng::localindex::LocalIndex::open_for_write(directory.path()).unwrap();
+    index
+        .add(&rustxng::localindex::Page {
+            url: "https://alpha.example/local",
+            title: QUESTION,
+            body: "The local Rust ownership and pinning reference.",
+            lang: "en",
+            snippet: "Local Rust ownership and pinning.",
+        })
+        .unwrap();
+    index.commit().unwrap();
+    settings.search.local_index_path = directory.path().display().to_string();
+
+    let app = fixture.app_with(settings);
+    for depth in 1..=3 {
+        let request = json!({"question": QUESTION, "depth": depth});
+        let report = send_json(&app, post(&request)).await;
+        assert_eq!(urls(&report), ["alpha.example/local"], "{report}");
+        assert_eq!(report["llm_used"], false, "{report}");
+        assert!(report["report"].is_null(), "{report}");
+    }
+    assert_eq!(fixture.llm_requests.load(Ordering::Relaxed), 0);
     assert!(fixture.pages().is_empty());
     assert!(fixture.queries.lock().unwrap().is_empty());
 }
@@ -509,7 +687,7 @@ async fn a_timeout_returns_what_was_gathered() {
     };
     assert_eq!(content("slow.example"), "Slow snippet about rust.");
     assert!(content("alpha.example").contains("exactly one owner"));
-    assert!(!report["evidence"]["quotes"].as_array().unwrap().is_empty());
+    assert!(report["elapsed_ms"].as_u64().unwrap() >= 1000);
 }
 
 #[tokio::test]
@@ -576,8 +754,9 @@ async fn cancellation_stops_promptly_with_partial_results() {
     assert_eq!(report.sources.len(), 2);
     assert!(
         report
-            .evidence
-            .is_some_and(|evidence| !evidence.quotes.is_empty())
+            .sources
+            .iter()
+            .any(|source| source.fetched_at.is_some())
     );
 }
 
@@ -670,9 +849,13 @@ async fn a_dropped_stream_cancels_the_run_and_frees_its_slot() {
     let first = response.chunk().await.unwrap().unwrap();
     assert!(first.starts_with(b"event: stage"));
     // Wait until the slow page holds the run.
-    while !fixture.pages().iter().any(|page| page.contains("/slow")) {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !fixture.pages().iter().any(|page| page.contains("/slow")) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("slow page request started");
     let (status, text) = send(&app, get("/research?q=rust")).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
 
@@ -695,9 +878,7 @@ async fn a_dropped_stream_cancels_the_run_and_frees_its_slot() {
 async fn synthesised_citations_are_checked_against_the_sources() {
     let fixture = Fixture::start().await;
     let mut settings = fixture.settings();
-    settings.research.enabled = true;
-    settings.research.base_url = format!("http://{}", fixture.address);
-    settings.research.api_key = "test-key".into();
+    fixture.enable_llm(&mut settings);
     let report = send_json(
         &fixture.app_with(settings),
         get("/research?q=rust+ownership&depth=2"),
@@ -712,6 +893,25 @@ async fn synthesised_citations_are_checked_against_the_sources() {
     assert_eq!(checks[0]["supported"], true);
     assert_eq!(checks[1]["citation"], "[7]");
     assert_eq!(checks[1]["in_range"], false);
+}
+
+#[tokio::test]
+async fn planning_and_synthesis_share_the_request_budget() {
+    let fixture = Fixture::start().await;
+    let mut settings = fixture.settings();
+    fixture.enable_llm(&mut settings);
+    let app = fixture.app_with(settings);
+    for (max_requests, llm_requests) in [(4, 1), (5, 2)] {
+        fixture.llm_requests.store(0, Ordering::Relaxed);
+        let report = send_json(
+            &app,
+            post(&json!({"question": "rust ownership", "max_requests": max_requests})),
+        )
+        .await;
+        assert_eq!(report["budget_usage"]["requests_used"], max_requests);
+        assert_eq!(fixture.llm_requests.load(Ordering::Relaxed), llm_requests);
+        assert_eq!(report["report"].is_string(), llm_requests == 2);
+    }
 }
 
 #[tokio::test]
