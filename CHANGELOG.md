@@ -3,6 +3,19 @@
 
 このファイルの形式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に従います。バージョニング方針は本文末尾の「セマンティックバージョニング」を参照してください。
 
+## [0.70.0](https://github.com/sahenjp/RustXNG/compare/v0.60.1...v0.70.0) (2026-12-18)
+
+### Features
+
+* **Content intelligence & isolated page cache:** Added a shared `tiktoken` token-budget engine (`src/budget.rs`), linear-time HTML readability fallback, bounded nested-table rendering, `colspan`/`<thead>` table fidelity, fenced code-block language detection with line-number gutter stripping, `<dl>`/`<figure>`/`<details>`/task-list Markdown rendering, structured non-HTML document rendering (JSON, CSV, TSV, Markdown, RSS/Atom, XML, plain text), page-preserving PDF extraction (`PdfDocument`), semantic heading-aware Markdown chunking (`ContentChunk`, exposed via `/scrape`, `/crawl`, and MCP `scrape_page`), and an SSRF-isolated byte-bounded LRU `PageCache` with TTL, conditional `304` revalidation, `Cache-Control` enforcement, and in-flight coalescing.
+* **Evidence grounding:** Added the deterministic, LLM-independent `src/evidence/` module providing paragraph-level attribution (`EvidenceParagraph`), multilingual (EN/JA/KO) quote span location and verification (`locate_quotes`, `verify_quote`, `verify_inline_citations`), source independence clustering (`evaluate_independence` across registrable domains, canonical URLs, and syndicated near-duplicates), cross-source comparison and deterministic conflict detection (numeric, date, and EN/JA polarity), normalized `published_at`/`modified_at`/`fetched_at` timestamps, and structured `EvidenceBundle` output on `/research`, `/search?format=json&include_evidence=1`, and MCP `read_page` (`grounded_passages`).
+* **Research API:** Upgraded `/research` (`GET` and `POST`) and added the MCP `research` tool with multi-stage LLM-independent planning, integrated Search/Scrape/Extract/Map/Crawl exploration controlled by `depth` (`1..=3`), time/request/token budgets (`timeout_secs`, `max_requests`, `max_tokens`, `tokenizer`), cooperative cancellation (`tokio::sync::watch`), partial result delivery (`status: "partial" | "cancelled"`), SSE (`text/event-stream`) and NDJSON (`application/x-ndjson`) streaming with `Accept` quality negotiation, and shared HTTP/MCP concurrency enforcement on `Searcher.research_slots`.
+* **Ecosystem, SDKs & OpenAPI codegen:** Added the Rust async HTTP client (`src/client.rs`), zero-dependency Python SDK (`sdk/python/`), zero-dependency TypeScript SDK (`sdk/typescript/`), complete OpenAPI 3.1 `operationId` and schema definitions (`docs/openapi.yaml`), deterministic Python/TypeScript OpenAPI client generator (`tools/generate_clients.py`, verified with strict `tsc --noEmit`), live stdio + Streamable HTTP MCP interoperability tests (`tools/test_mcp_interop.py`), and runnable LLM-free agent examples (`examples/agent/`).
+
+### Security & Reliability
+
+* **Pre-release audit hardening:** Enforced zero-network isolation in `local_only` mode across all research depths (including LLM planning/synthesis), prevented cross-origin redirect header leakage by disabling automatic redirects by default across Rust/Python/TypeScript clients, enforced hop-level `Cache-Control` deadlines and `robots.txt` revalidation inside `FETCH_TIMEOUT`, regenerated chunks from final budget-trimmed Markdown to keep `char_start..char_end` spans exact, moved MCP `read_page`/`search` grounding and fitting off async workers, validated `read_page.query` (2,048 chars) and `include_evidence` strictly, and bounded evidence/CSV/XML/JSON/SSE buffers against pathological inputs.
+
 ## [0.60.1](https://github.com/sahenjp/RustXNG/compare/v0.60.0...v0.60.1) (2026-12-18)
 
 ### Bug Fixes
