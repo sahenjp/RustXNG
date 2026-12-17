@@ -143,7 +143,7 @@ pub struct SearchResult {
     /// 1 件に統合し、独立した根拠を数え誤らせないようにする（D47）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merged_sources: Vec<String>,
-    /// 出典系列（転載チェーンの記録）。
+    /// Where the evidence came from: `local`, `external` or `hybrid` (both).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_family: Option<String>,
     /// 検索クエリとの関連性（0.0〜1.0）。蒸留の可視化と、転載統合時の代表選択に使う。
@@ -650,6 +650,11 @@ impl ResultContainer {
         // 統合は保守的: タイトルの正規化一致、数字列の完全一致、Dice >= 0.95 のすべてを満たす場合のみ。
         distill_transfers(&mut self.main, query_terms);
 
+        // Merging adds engines, so provenance is only known from here on.
+        for result in &mut self.main {
+            result.source_family = Some(source_family(&result.engines).to_string());
+        }
+
         self.ordered = order_results(&self.main);
     }
 
@@ -687,6 +692,22 @@ impl ResultContainer {
             total,
             load,
         });
+    }
+}
+
+/// Whether an engine name is one of this instance's own indexes.
+pub(crate) fn is_local_source(name: &str) -> bool {
+    name.eq_ignore_ascii_case("local_index") || name.eq_ignore_ascii_case("wikipedia_index")
+}
+
+/// The [SearchResult::source_family] of a result these engines returned.
+fn source_family(engines: &[String]) -> &'static str {
+    let local = engines.iter().any(|engine| is_local_source(engine));
+    let external = engines.iter().any(|engine| !is_local_source(engine));
+    match (local, external) {
+        (true, true) => "hybrid",
+        (true, false) => "local",
+        _ => "external",
     }
 }
 
@@ -1136,6 +1157,9 @@ pub fn filter_results(
 ///   `&c=d`) never collapses into `?a=b&c=d` (two parameters);
 /// - query order is preserved, since servers may treat it as significant.
 ///
+/// A leading `www.` is ignored, and a Wikipedia article has one key whatever
+/// its title's percent-encoding, so an index and an engine agree on a page.
+///
 /// Copy markers are stripped only when they are unmistakable: a dedicated AMP
 /// or print query flag, a trailing `/amp` or `/print` segment that follows a
 /// real page, or a `.amp.html` / `.print.html` suffix. A page such as
@@ -1156,7 +1180,13 @@ fn dedup_key_with(url: &str, strip_variants: bool) -> String {
     if strip_variants {
         strip_copy_markers(&mut parsed);
     }
-    let host = parsed.host_str().unwrap_or_default().to_lowercase();
+    let mut host = parsed.host_str().unwrap_or_default().to_lowercase();
+    if strip_variants
+        && let Some(bare) = host.strip_prefix("www.")
+        && bare.contains('.')
+    {
+        host = bare.to_string();
+    }
     // `port()` keeps an explicit port unless it is the default for the current
     // scheme, and `set_scheme` does not renormalise, so compare explicitly.
     let authority = match parsed.port().filter(|port| *port != 443) {
@@ -1172,6 +1202,13 @@ fn dedup_key_with(url: &str, strip_variants: bool) -> String {
         serializer.append_pair(&key, &value);
     }
     let query = serializer.finish();
+    if strip_variants
+        && query.is_empty()
+        && authority.ends_with(".wikipedia.org")
+        && let Some(article) = crate::official::article_of(&format!("https://{authority}{path}"))
+    {
+        return crate::official::article_iri(&article).replacen("https://", "", 1);
+    }
     format!(
         "{authority}{path}{}",
         if query.is_empty() {
@@ -1322,6 +1359,57 @@ mod tests {
         container.extend("b", 1.0, vec![result("http://example.com/x#anchor", "one")]);
         assert_eq!(container.main_results().len(), 1);
         assert_eq!(container.main_results()[0].engines.len(), 2);
+    }
+
+    #[test]
+    fn local_and_external_spellings_merge_in_either_order() {
+        for (local, external) in [
+            ("https://docs.example/a", "https://www.docs.example/a/"),
+            (
+                "https://www.docs.example/a/",
+                "http://docs.example/a?utm_source=feed&gclid=1",
+            ),
+            (
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                "https://en.wikipedia.org/wiki/Rust_%28programming_language%29?utm_source=x",
+            ),
+            (
+                "https://ja.wikipedia.org/wiki/%E6%97%A5%E6%9C%AC",
+                "https://ja.wikipedia.org/wiki/日本#歴史",
+            ),
+        ] {
+            let mut scores = Vec::new();
+            for local_first in [true, false] {
+                let mut sources = [("local_index", local), ("web", external)];
+                if !local_first {
+                    sources.reverse();
+                }
+                let mut container = ResultContainer::new();
+                for (engine, url) in sources {
+                    container.extend(engine, 1.0, vec![result(url, "page")]);
+                }
+                container.close(|_| 1.0, &[], 0.0, "", 0.0);
+                assert_eq!(container.ordered().len(), 1, "{local} / {external}");
+                let merged = &container.ordered()[0];
+                assert_eq!(merged.engines.len(), 2);
+                assert_eq!(merged.source_family.as_deref(), Some("hybrid"));
+                scores.push(merged.score);
+            }
+            assert_eq!(scores[0], scores[1], "{local} / {external}");
+        }
+        assert_ne!(dedup_key("https://www.com/a"), dedup_key("https://com/a"));
+    }
+
+    #[test]
+    fn provenance_names_every_kind_of_source() {
+        for (engines, expected) in [
+            (&["local_index", "wikipedia_index"][..], "local"),
+            (&["web", "official site"], "external"),
+            (&["web", "wikipedia_index"], "hybrid"),
+        ] {
+            let engines: Vec<String> = engines.iter().map(|name| (*name).into()).collect();
+            assert_eq!(source_family(&engines), expected);
+        }
     }
 
     #[test]

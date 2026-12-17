@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::aggregator::{SearchRequest, Searcher};
 use crate::query::{MAX_QUERY_CHARS, Query, QueryUnderstanding, TimeRange};
 use crate::results::ScoreBreakdown;
+use crate::settings::SearchMode;
 use crate::version::VERSION;
 
 #[cfg(test)]
@@ -128,6 +129,11 @@ pub struct SearchArgs {
     /// analysis. They count towards the payload limits (default: false).
     #[serde(default)]
     pub explain: bool,
+    /// Sources to use: "hybrid" (local indexes and web engines), "local_first"
+    /// (web engines only when local results are weak), "local_only" (no web
+    /// engine) or "external_only" (empty: from the settings).
+    #[serde(default)]
+    pub mode: String,
 }
 
 /// One search result.
@@ -156,6 +162,9 @@ pub struct SearchItem {
     /// Components of `score`, only with `explain`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score_breakdown: Option<ScoreBreakdown>,
+    /// "local", "hybrid" (local and web) or, with `mode` or `explain`, "external".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_family: Option<String>,
 }
 
 /// The answer of the `search` tool.
@@ -179,6 +188,13 @@ pub struct SearchOutput {
     /// How the query was analysed, only with `explain`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query_understanding: Option<QueryUnderstanding>,
+    /// The mode that ran, with `mode`, `explain` or a non-default setting.
+    /// Dropped along with explanations that do not fit the payload limits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_mode: Option<SearchMode>,
+    /// True when "local_first" had to ask web engines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_used: Option<bool>,
 }
 
 /// Arguments of the `read_page` tool.
@@ -344,7 +360,11 @@ impl McpServer {
                 None,
             ));
         }
-        self.run_search(args)
+        let mode = (!args.mode.is_empty())
+            .then(|| args.mode.parse::<SearchMode>())
+            .transpose()
+            .map_err(|message| ErrorData::invalid_params(message, None))?;
+        self.run_search(args, mode)
             .await
             .map(Json)
             .into_call_tool_result()
@@ -578,12 +598,17 @@ impl McpServer {
         Ok((request, limit))
     }
 
-    async fn run_search(&self, args: SearchArgs) -> Result<SearchOutput, String> {
+    async fn run_search(
+        &self,
+        args: SearchArgs,
+        mode: Option<SearchMode>,
+    ) -> Result<SearchOutput, String> {
         let offset = args.offset;
         let payload_chars = args.max_payload_chars;
         let payload_bytes = args.max_payload_bytes;
         let token_budget = TokenBudget::parse(&args.tokenizer, args.max_payload_tokens)?;
-        let (request, limit) = self.build_request(args)?;
+        let (mut request, limit) = self.build_request(args)?;
+        request.mode = mode;
         // Results are sliced from a single ranked batch. Native provider page
         // sizes differ, so an MCP offset must never be converted to `pageno`.
         let response = self.searcher.search(request).await;
@@ -702,6 +727,7 @@ fn compact_search(
                 published_date: result.published_date.clone(),
                 score: explain.then_some(result.score),
                 score_breakdown: result.score_breakdown,
+                source_family: response.reported_family(result).map(str::to_string),
             }
         })
         .collect();
@@ -723,6 +749,8 @@ fn compact_search(
         source_truncated: content_was_cut || source_has_more,
         next_offset: (has_more_collected_results && result_count > 0).then_some(end),
         query_understanding: response.query_understanding.clone(),
+        search_mode: response.search_mode,
+        fallback_used: response.fallback_used,
     }
 }
 
@@ -754,9 +782,14 @@ fn fit_search_payload(
         output.results = items;
         output.truncated = original_truncated;
         output.query_understanding = None;
+        output.search_mode = None;
+        output.fallback_used = None;
         for item in &mut output.results {
             item.score = None;
             item.score_breakdown = None;
+            // Without a reported mode, only local evidence is worth naming.
+            item.source_family
+                .take_if(|family| family.as_str() == "external");
         }
         if fits(output)? || fit_search_snippets(output, &fits)? {
             return Ok(());
@@ -1054,6 +1087,7 @@ mod tests {
             include_domains: Vec::new(),
             exclude_domains: Vec::new(),
             explain: false,
+            mode: String::new(),
         }
     }
 
@@ -1158,6 +1192,7 @@ mod tests {
             published_date: None,
             score: None,
             score_breakdown: None,
+            source_family: None,
         };
         let mut output = SearchOutput {
             query: "test".into(),
@@ -1170,6 +1205,8 @@ mod tests {
             source_truncated: false,
             next_offset: None,
             query_understanding: None,
+            search_mode: None,
+            fallback_used: None,
         };
         fit_search_payload(&mut output, 700, 700, TokenBudget::default()).unwrap();
         assert!(output.truncated);

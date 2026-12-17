@@ -32,6 +32,9 @@ pub const MAX_PAGENO: u32 = 1000;
 /// Largest configurable per-domain allowance.
 pub const MAX_RESULTS_PER_DOMAIN: usize = 200;
 
+/// Largest `search.local_first_min_results`.
+pub const MAX_LOCAL_FIRST_RESULTS: usize = 100;
+
 /// The built-in defaults, embedded at compile time.
 pub const DEFAULT_SETTINGS: &str = include_str!("../settings.toml");
 
@@ -595,6 +598,18 @@ pub struct Search {
     pub local_index_path: String,
     /// Set false to keep the index on disk but out of the ranking.
     pub local_index_merge: bool,
+    /// How local indexes and external engines share a search. Unset follows
+    /// `local_index_merge`. `local_only` is binding: no request can widen it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SearchMode>,
+    /// Distinct local results that let `local_first` skip external engines.
+    pub local_first_min_results: usize,
+    /// BM25 score the best local hit needs for the same decision.
+    pub local_first_min_score: f64,
+    /// Merge weight of `local_index` hits, like an engine's `weight`.
+    pub local_index_weight: f64,
+    /// Merge weight of `wikipedia_index` hits.
+    pub wikipedia_index_weight: f64,
     /// EXPERIMENTAL: directory of an index built by `rustxng-wikidump` (the
     /// opening of every Wikipedia article). Empty keeps it off. It is matched
     /// loosely (one content word is enough, ranking decides) and merged like
@@ -665,6 +680,72 @@ pub enum SearchStrategy {
     Staged,
 }
 
+/// Which sources answer a search: local indexes, external engines or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, rmcp::schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(crate = "rmcp::schemars")]
+pub enum SearchMode {
+    /// Local indexes and external engines together.
+    Hybrid,
+    /// External engines only when the local indexes do not answer well enough.
+    LocalFirst,
+    /// Local indexes only, without any external request.
+    LocalOnly,
+    /// External engines only, unless the request names a local index.
+    ExternalOnly,
+}
+
+impl SearchMode {
+    pub const ALL: [Self; 4] = [
+        Self::Hybrid,
+        Self::LocalFirst,
+        Self::LocalOnly,
+        Self::ExternalOnly,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hybrid => "hybrid",
+            Self::LocalFirst => "local_first",
+            Self::LocalOnly => "local_only",
+            Self::ExternalOnly => "external_only",
+        }
+    }
+}
+
+impl std::fmt::Display for SearchMode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SearchMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.as_str() == value)
+            .ok_or_else(|| {
+                format!(
+                    "unknown search mode {value:?} (allowed: {})",
+                    Self::ALL.map(Self::as_str).join(", ")
+                )
+            })
+    }
+}
+
+impl Search {
+    /// The mode of a request that does not choose one.
+    pub fn default_mode(&self) -> SearchMode {
+        self.mode.unwrap_or(if self.local_index_merge {
+            SearchMode::Hybrid
+        } else {
+            SearchMode::ExternalOnly
+        })
+    }
+}
+
 impl Default for Search {
     fn default() -> Self {
         // First suspension of a hard block. Repeats escalate in
@@ -712,6 +793,11 @@ impl Default for Search {
             embedding_model: "BAAI/bge-small-en-v1.5".into(),
             local_index_path: String::new(),
             local_index_merge: true,
+            mode: None,
+            local_first_min_results: 5,
+            local_first_min_score: 1.0,
+            local_index_weight: 1.0,
+            wikipedia_index_weight: 1.0,
             wikipedia_index_path: String::new(),
             official_sites: true,
             official_sites_weight: 1.0,
@@ -1364,12 +1450,33 @@ impl Settings {
                 self.search.embedding_weight,
                 1000.0,
             ),
+            (
+                "search.local_index_weight",
+                self.search.local_index_weight,
+                100.0,
+            ),
+            (
+                "search.wikipedia_index_weight",
+                self.search.wikipedia_index_weight,
+                100.0,
+            ),
+            (
+                "search.local_first_min_score",
+                self.search.local_first_min_score,
+                1000.0,
+            ),
         ] {
             if !(0.0..=max).contains(&value) {
                 return Err(SettingsError::Validation(format!(
                     "{name} must be a finite number between 0 and {max}, got {value}"
                 )));
             }
+        }
+        if !(1..=MAX_LOCAL_FIRST_RESULTS).contains(&self.search.local_first_min_results) {
+            return Err(SettingsError::Validation(format!(
+                "search.local_first_min_results must be 1-{MAX_LOCAL_FIRST_RESULTS}, got {}",
+                self.search.local_first_min_results
+            )));
         }
         for engine in &self.engines {
             if let Some(weight) = engine.weight
@@ -2487,7 +2594,7 @@ engines:
         let mut settings = Settings::defaults();
         settings.validate().expect("the shipped weights are valid");
         type WeightField = fn(&mut Search) -> &mut f64;
-        let fields: [(&str, WeightField, f64); 6] = [
+        let fields: [(&str, WeightField, f64); 9] = [
             ("relevance_weight", |s| &mut s.relevance_weight, 1000.0),
             ("consensus_weight", |s| &mut s.consensus_weight, 100.0),
             ("text_match_weight", |s| &mut s.text_match_weight, 100.0),
@@ -2498,6 +2605,17 @@ engines:
             ),
             ("authority_weight", |s| &mut s.authority_weight, 1000.0),
             ("embedding_weight", |s| &mut s.embedding_weight, 1000.0),
+            ("local_index_weight", |s| &mut s.local_index_weight, 100.0),
+            (
+                "wikipedia_index_weight",
+                |s| &mut s.wikipedia_index_weight,
+                100.0,
+            ),
+            (
+                "local_first_min_score",
+                |s| &mut s.local_first_min_score,
+                1000.0,
+            ),
         ];
         for (name, field, max) in fields {
             let original = *field(&mut settings.search);
@@ -2561,6 +2679,40 @@ engines:
         }
         settings.search.max_results_per_domain = MAX_RESULTS_PER_DOMAIN + 1;
         assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn the_default_search_mode_follows_the_merge_switch() {
+        let mut settings = Settings::defaults();
+        assert_eq!(settings.search.mode, None);
+        assert_eq!(settings.search.default_mode(), SearchMode::Hybrid);
+        settings.search.local_index_merge = false;
+        assert_eq!(settings.search.default_mode(), SearchMode::ExternalOnly);
+        settings.search.mode = Some(SearchMode::LocalFirst);
+        assert_eq!(settings.search.default_mode(), SearchMode::LocalFirst);
+    }
+
+    #[test]
+    fn search_modes_parse_print_and_deserialize_alike() {
+        for mode in SearchMode::ALL {
+            assert_eq!(mode.to_string().parse(), Ok(mode));
+            let search: Search = toml::from_str(&format!("mode = \"{mode}\"")).unwrap();
+            assert_eq!(search.mode, Some(mode));
+        }
+        for invalid in ["", "Hybrid", "local-first", "bogus"] {
+            assert!(invalid.parse::<SearchMode>().is_err(), "{invalid}");
+        }
+        assert!(toml::from_str::<Search>("mode = \"bogus\"").is_err());
+    }
+
+    #[test]
+    fn the_local_first_result_threshold_is_bounded() {
+        let mut settings = Settings::defaults();
+        assert_eq!(settings.search.local_first_min_results, 5);
+        for (value, valid) in [(0, false), (1, true), (100, true), (101, false)] {
+            settings.search.local_first_min_results = value;
+            assert_eq!(settings.validate().is_ok(), valid, "{value}");
+        }
     }
 
     #[test]

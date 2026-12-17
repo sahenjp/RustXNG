@@ -203,6 +203,9 @@ async fn json_search_explains_the_ranking_only_on_request() {
     assert_eq!(status, StatusCode::OK);
     assert!(!plain.contains("score_breakdown"));
     assert!(!plain.contains("query_understanding"));
+    for field in ["search_mode", "fallback_used", "source_family"] {
+        assert!(!plain.contains(field), "{field} changes the default body");
+    }
     let (_, declined, _) = get_uri(&app, &format!("{base}&explain=0")).await;
     assert_eq!(declined, plain, "the default body does not change");
 
@@ -219,6 +222,9 @@ async fn json_search_explains_the_ranking_only_on_request() {
         assert_eq!(understanding["intent"], "news");
         assert_eq!(understanding["intent_confidence"], 1);
         assert_eq!(understanding["freshness"], "recent");
+        let body = json.as_object_mut().unwrap();
+        assert_eq!(body.remove("search_mode").unwrap(), "hybrid");
+        assert_eq!(body.remove("fallback_used").unwrap(), false);
         for result in json["results"].as_array_mut().unwrap() {
             let score = result["score"].as_f64().unwrap();
             let breakdown: rustxng::results::ScoreBreakdown = serde_json::from_value(
@@ -230,6 +236,8 @@ async fn json_search_explains_the_ranking_only_on_request() {
             )
             .unwrap();
             assert!((breakdown.total() - score).abs() < 1e-9);
+            let family = result.as_object_mut().unwrap().remove("source_family");
+            assert_eq!(family.unwrap(), "external");
         }
         let plain: serde_json::Value = serde_json::from_str(&plain).unwrap();
         assert_eq!(json, plain, "an explanation only adds fields");

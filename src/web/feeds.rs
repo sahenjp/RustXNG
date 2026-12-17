@@ -67,7 +67,7 @@ pub fn upstream_json(
             if !result.merged_sources.is_empty() {
                 object["merged_sources"] = serde_json::json!(result.merged_sources);
             }
-            if let Some(family) = &result.source_family {
+            if let Some(family) = response.reported_family(result) {
                 object["source_family"] = serde_json::json!(family);
             }
             // The status explains a missing or degraded body, so it is
@@ -110,6 +110,12 @@ pub fn upstream_json(
     }
     if let Some(understanding) = &response.query_understanding {
         value["query_understanding"] = serde_json::json!(understanding);
+    }
+    if let Some(mode) = response.search_mode {
+        value["search_mode"] = serde_json::json!(mode);
+    }
+    if let Some(fallback_used) = response.fallback_used {
+        value["fallback_used"] = fallback_used.into();
     }
     value
 }
@@ -421,6 +427,32 @@ mod tests {
             ]
         );
         assert_eq!(value["results"][0]["template"], "default.html");
+    }
+
+    #[test]
+    fn provenance_of_external_results_needs_a_reported_mode() {
+        let query =
+            crate::query::Query::parse("test", &crate::engine::EngineRegistry::default(), &[]);
+        let mut response = crate::aggregator::SearchResponse::new(&query);
+        for family in ["external", "local", "hybrid"] {
+            let mut result =
+                crate::results::SearchResult::new(format!("https://example.org/{family}"), family);
+            result.source_family = Some(family.into());
+            response.results.push(result);
+        }
+        let plain = upstream_json(&response, &[]);
+        assert!(plain.get("search_mode").is_none());
+        assert!(plain.get("fallback_used").is_none());
+        assert!(plain["results"][0].get("source_family").is_none());
+        assert_eq!(plain["results"][1]["source_family"], "local");
+        assert_eq!(plain["results"][2]["source_family"], "hybrid");
+
+        response.search_mode = Some(crate::settings::SearchMode::LocalFirst);
+        response.fallback_used = Some(true);
+        let reported = upstream_json(&response, &[]);
+        assert_eq!(reported["search_mode"], "local_first");
+        assert_eq!(reported["fallback_used"], true);
+        assert_eq!(reported["results"][0]["source_family"], "external");
     }
 
     #[test]

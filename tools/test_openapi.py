@@ -20,6 +20,7 @@ REQUIRED_PARAMS = {
     "strict_engines",
     "max_results",
     "include_raw_content",
+    "mode",
 }
 
 
@@ -73,6 +74,27 @@ class OpenApiContractTests(unittest.TestCase):
         self.assertIsNotNone(research)
         max_queries = documented_params("/research")["max_queries"]["schema"]["maximum"]
         self.assertEqual(max_queries, int(research.group(1)))
+
+    def test_search_modes_match_the_settings_enum(self) -> None:
+        source = (ROOT / "src" / "settings.rs").read_text(encoding="utf-8")
+        enum = re.search(r"pub enum SearchMode \{(.*?)\n\}", source, re.S)
+        self.assertIsNotNone(enum)
+        variants = re.findall(r"^    ([A-Z]\w+),", enum.group(1), re.M)
+        modes = [re.sub(r"(?<!^)(?=[A-Z])", "_", variant).lower() for variant in variants]
+        self.assertEqual(SPEC["components"]["schemas"]["SearchMode"]["enum"], modes)
+        reference = {"$ref": "#/components/schemas/SearchMode"}
+        self.assertEqual(documented_params("/search")["mode"]["schema"], reference)
+        response = SPEC["components"]["schemas"]["SearchResponse"]["properties"]
+        self.assertEqual(response["search_mode"]["$ref"], reference["$ref"])
+        self.assertEqual(response["fallback_used"]["type"], "boolean")
+
+    def test_source_families_match_the_code(self) -> None:
+        source = (ROOT / "src" / "results" / "mod.rs").read_text(encoding="utf-8")
+        body = re.search(r"fn source_family\(.*?\n\}", source, re.S)
+        self.assertIsNotNone(body)
+        families = set(re.findall(r'"([a-z]+)"', body.group(0)))
+        schema = SPEC["components"]["schemas"]["SearchResult"]["properties"]["source_family"]
+        self.assertEqual(set(schema["enum"]), families)
 
     def test_explanation_schemas_match_the_serialized_structs(self) -> None:
         for name, source in (
