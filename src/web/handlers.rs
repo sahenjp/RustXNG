@@ -45,6 +45,8 @@ pub struct SearchParams {
     pub image_proxy: Option<String>,
     /// \`full=1\` returns the rich JSON with timings and counters.
     pub full: Option<String>,
+    /// Agent-facing extension: explain the ranking in JSON responses.
+    pub explain: Option<String>,
     /// Agent-facing extension: keep at most this many results.
     pub max_results: Option<usize>,
     /// Agent-facing extension: keep only these domains (comma separated).
@@ -310,6 +312,11 @@ async fn run_search(
         accept_language,
         strict_engines: params
             .strict_engines
+            .as_deref()
+            .map(|value| matches!(value, "1" | "true" | "on" | "yes"))
+            .unwrap_or(false),
+        explain: params
+            .explain
             .as_deref()
             .map(|value| matches!(value, "1" | "true" | "on" | "yes"))
             .unwrap_or(false),

@@ -37,7 +37,24 @@ components:
         content: { type: string }
         engine: { type: string }
         engines: { type: array, items: { type: string } }
-        score: { type: number }
+        positions:
+          type: array
+          items: { type: integer, minimum: 1 }
+          description: engines と同じ並びの、各検索元での順位。
+        score: { type: number, description: 並べ替えに使った合計点 }
+        score_breakdown:
+          $ref: '#/components/schemas/ScoreBreakdown'
+          description: explain=1 のときだけ返る score の内訳。
+        relevance_score:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: URL・タイトル・スニペットがクエリ語を含む度合い（この実装の拡張）。
+        merged_sources:
+          type: array
+          items: { type: string }
+          description: この結果へ統合した重複・転載の「タイトル | URL」。統合がなければ省略される。
+        source_family: { type: string, description: 出典系列。分かる場合だけ返る。 }
         category: { type: string }
         raw_content:
           type: string
@@ -47,11 +64,69 @@ components:
           enum: [ok, not_requested, too_large, fetch_failed, robots_blocked, extract_failed, render_failed, unknown]
         raw_content_error: { type: string }
         raw_content_truncated: { type: boolean }
+    ScoreBreakdown:
+      type: object
+      description: |
+        score の内訳。重複統合後は代表として残った結果の値。
+        score = (position + relevance + agreement + text_match + freshness - spam_penalty)
+        * page_factor + authority + language + embedding + site_promotion
+        （浮動小数点の丸め誤差を除いて一致する）。
+      required: [position, relevance, agreement, text_match, freshness, spam_penalty, page_factor, authority, language]
+      properties:
+        position: { type: number, description: 検索元の重みと順位の融合 }
+        relevance: { type: number, description: URL・タイトル・スニペットの関連度 }
+        agreement: { type: number, description: 独立した検索元の一致 }
+        text_match: { type: number, description: タイトルとスニペットの語・概念・質問の一致 }
+        freshness: { type: number, description: 公開日による加点 }
+        spam_penalty: { type: number, minimum: 0, description: 語の詰め込みによる減点（引く値） }
+        page_factor: { type: number, description: 深いページの割引係数。1 ページ目は 1 }
+        authority: { type: number, description: 正規サイトの加点。ミラーは負 }
+        language: { type: number, description: ページ言語の補正 }
+        embedding: { type: number, description: 埋め込み再順位付けの加点。0 なら省略される }
+        site_promotion: { type: number, description: サイト内再検索による補正。0 なら省略される }
+    QueryTerm:
+      type: object
+      required: [text, weight, is_entity]
+      properties:
+        text: { type: string }
+        weight: { type: number, minimum: 0, maximum: 1 }
+        is_entity: { type: boolean }
+    QueryUnderstanding:
+      type: object
+      description: 語彙規則だけによる検索語の解析結果。検索元へ送る語は書き換えない。
+      required: [normalized, language, intent, intent_confidence, freshness, terms, entities]
+      properties:
+        normalized: { type: string, description: 空白を正規化した検索語 }
+        language: { type: string, enum: [ja, ko, en], description: 文字種から推定した言語 }
+        intent:
+          type: string
+          enum: [informational, navigational, factual, code_technical, news]
+        intent_confidence:
+          type: integer
+          minimum: 0
+          maximum: 255
+          description: 意図の語彙スコア。2 以上のときだけ検索元の優先順位に使う。
+        freshness:
+          description: '鮮度の要求。年の指定があれば {"year": 2026} の形になる。'
+          oneOf:
+            - { type: string, enum: [any, recent] }
+            - type: object
+              required: [year]
+              additionalProperties: false
+              properties:
+                year: { type: integer, minimum: 0, maximum: 65535 }
+        terms:
+          type: array
+          items: { $ref: '#/components/schemas/QueryTerm' }
+        entities: { type: array, items: { type: string } }
     SearchResponse:
       type: object
       properties:
         query: { type: string }
         number_of_results: { type: integer }
+        query_understanding:
+          $ref: '#/components/schemas/QueryUnderstanding'
+          description: explain=1 のときだけ返る検索語の解析結果。
         results:
           type: array
           items: { $ref: '#/components/schemas/SearchResult' }
@@ -72,7 +147,7 @@ components:
         seconds_remaining: { type: integer, minimum: 0, description: 切り上げた残り秒数 }
     EngineStats:
       type: object
-      required: [requests, results, errors, timeouts, http_errors, total_time]
+      required: [requests, results, errors, timeouts, http_errors, total_time, latency_ewma]
       properties:
         requests: { type: integer, minimum: 0 }
         results: { type: integer, minimum: 0 }
@@ -80,6 +155,7 @@ components:
         timeouts: { type: integer, minimum: 0 }
         http_errors: { type: integer, minimum: 0 }
         total_time: { type: number, minimum: 0, description: 応答時間の合計秒数 }
+        latency_ewma: { type: number, minimum: 0, description: 応答時間の指数加重移動平均（秒）。観測前とタイムアウト後は 0 }
     EngineSnapshot:
       type: object
       required: [engine, stats, consecutive_failures, suspended, suspended_for, resting, resting_for, circuit, circuit_open_for, circuit_failure_ratio, circuit_samples]
@@ -342,6 +418,7 @@ paths:
         - { name: include_raw_content, in: query, schema: { type: string, enum: ['0', '1', 'true', 'false', 'on', 'off', 'yes', 'no'] } }
         - { name: accept_language, in: query, schema: { type: string }, description: 本文取得の言語優先順位（例 ko-KR,ko;q=0.9）。 }
         - { name: full, in: query, schema: { type: string }, description: "1 で timings などを含む詳細 JSON。" }
+        - { name: explain, in: query, schema: { type: string, enum: ['0', '1', 'true', 'false', 'on', 'off', 'yes', 'no'] }, description: "1 で JSON に score_breakdown と query_understanding を加える。順位は変わらない。" }
         - { name: strategy, in: query, schema: { type: string, enum: [parallel, staged] } }
       responses:
         '200':

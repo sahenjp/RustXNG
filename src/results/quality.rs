@@ -12,7 +12,10 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use super::{DedupPolicy, EngineItem, RankingOptions, ResultContainer, SearchResult, query_terms};
+use super::{
+    DedupPolicy, EngineItem, RankingOptions, ResultContainer, SearchResult, diversify_for_query,
+    query_terms,
+};
 use crate::query::QueryUnderstanding;
 use crate::settings::Settings;
 
@@ -77,6 +80,7 @@ struct Config {
     authority: f64,
     consensus: f64,
     text_match: f64,
+    max_per_domain: usize,
 }
 
 impl Config {
@@ -91,6 +95,7 @@ impl Config {
             authority: search.authority_weight,
             consensus: 0.0,
             text_match: 0.0,
+            max_per_domain: 0,
         }
     }
 
@@ -104,6 +109,7 @@ impl Config {
             authority: search.authority_weight,
             consensus: search.consensus_weight,
             text_match: search.text_match_weight,
+            max_per_domain: search.max_results_per_domain,
         }
     }
 }
@@ -129,6 +135,8 @@ fn fixture() -> Fixture {
 struct Run {
     all: Metrics,
     by_language: std::collections::BTreeMap<String, Metrics>,
+    /// Questions whose order the host diversity pass changed.
+    spread: usize,
 }
 
 fn tally(metrics: &mut Metrics, rank: Option<usize>) {
@@ -192,11 +200,17 @@ fn run(fixture: &Fixture, config: Config) -> Run {
             understanding.as_ref(),
             |_, _| {},
         );
-        let urls: Vec<&str> = container
-            .ordered()
-            .iter()
-            .map(|result| result.url.as_str())
-            .collect();
+        let mut ordered = container.ordered().to_vec();
+        if let Some(understanding) = &understanding {
+            ordered =
+                diversify_for_query(ordered, config.max_per_domain, &query.query, understanding);
+            let moved = ordered
+                .iter()
+                .zip(container.ordered())
+                .any(|(after, before)| after.url != before.url);
+            run.spread += usize::from(moved);
+        }
+        let urls: Vec<&str> = ordered.iter().map(|result| result.url.as_str()).collect();
         let rank = first_hit_rank(&urls, &query.gold);
         tally(&mut run.all, rank);
         tally(run.by_language.entry(query.lang.clone()).or_default(), rank);
@@ -436,4 +450,43 @@ fn the_shipped_defaults_do_not_lower_the_recorded_snapshot() {
         baseline.all.mrr,
         shipped.all.mrr
     );
+}
+
+#[test]
+fn host_diversity_does_not_lower_the_recorded_snapshot() {
+    let fixture = fixture();
+    let with_limit = |max_per_domain| {
+        run(
+            &fixture,
+            Config {
+                max_per_domain,
+                ..Config::shipped()
+            },
+        )
+    };
+    let ranked = with_limit(0);
+    for limit in 0..=5 {
+        let spread = with_limit(limit);
+        println!(
+            "max_results_per_domain={limit}: reordered={} all hit@1={} hit@5={} mrr@10={:.4}",
+            spread.spread, spread.all.hit1, spread.all.hit5, spread.all.mrr
+        );
+        for (lang, metrics) in &spread.by_language {
+            println!(
+                "  {lang}: hit@1={} hit@5={} mrr@10={:.4}",
+                metrics.hit1, metrics.hit5, metrics.mrr
+            );
+        }
+    }
+    let shipped = run(&fixture, Config::shipped());
+    let slices = |run: &Run| -> Vec<Metrics> {
+        std::iter::once(run.all)
+            .chain(run.by_language.values().copied())
+            .collect()
+    };
+    for (before, after) in slices(&ranked).iter().zip(slices(&shipped)) {
+        assert!(after.hit1 >= before.hit1, "{before:?} -> {after:?}");
+        assert!(after.hit5 >= before.hit5, "{before:?} -> {after:?}");
+        assert!(after.mrr >= before.mrr - 1e-9, "{before:?} -> {after:?}");
+    }
 }

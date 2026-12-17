@@ -61,6 +61,9 @@ pub fn upstream_json(
             if let Some(rel) = result.relevance_score {
                 object["relevance_score"] = serde_json::json!(rel);
             }
+            if let Some(breakdown) = &result.score_breakdown {
+                object["score_breakdown"] = serde_json::json!(breakdown);
+            }
             if !result.merged_sources.is_empty() {
                 object["merged_sources"] = serde_json::json!(result.merged_sources);
             }
@@ -104,6 +107,9 @@ pub fn upstream_json(
     });
     if !suspended.is_empty() {
         value["suspended_engines"] = serde_json::json!(suspended);
+    }
+    if let Some(understanding) = &response.query_understanding {
+        value["query_understanding"] = serde_json::json!(understanding);
     }
     value
 }

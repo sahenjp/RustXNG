@@ -100,7 +100,7 @@ LLMや特定の外部検索サービスを必須とせず、低リソース環�
 `src/engine/state.rs` が検索元ごとの失敗率・連続失敗・休止・サーキット状態・`latency_ewma`・相対品質 `relative_quality` を管理し、`src/aggregator.rs` が健全性順並べ替え、言語・意図優先、段階実行・境界付き並列実行、動的タイムアウト、フォールバック、統合重み調整を行う。
 
 - [x] クエリに応じた検索エンジンの自動選択（`site_routes` による名指し専門検索元ルーティング、`is_applicable` 判定、`site_scoped_retry`、`rank_engines_by_health`）
-- [x] 言語・カテゴリ・検索意図によるルーティング（`prefers_language_support` と `SearchIntent` による健全性同点時の優先順位付け、カテゴリ選択）
+- [x] 言語・カテゴリ・検索意図によるルーティング（`prefers_language_support` と `SearchIntent` による健全性同点時の優先順位付け、カテゴリ選択。意図による優先は `has_strong_intent` の場合だけ）
 - [x] エンジン成功率の学習（`routing_score` におけるローリング失敗率 `failure_ratio`、連続失敗数、サーキット状態の反映）
 - [x] レイテンシの動的評価（`latency_ewma` の EWMA 更新、タイムアウト時の 0 リセットによる再学習、`routing_score` での反映）
 - [x] 検索品質に基づくエンジン重み付け（`weight_by_quality` / `observe_quality` による `relevance_score` 相対差 EWMA と `[0.9, 1.1]` 範囲内の統合重み調整）
@@ -133,10 +133,10 @@ LLMや特定の外部検索サービスを必須とせず、低リソース環�
 - [x] 情報の鮮度評価（`freshness` による 30 日半減期減衰、`text_match` 乗算、`Freshness::Recent` 時の重み倍化）
 - [x] 情報源の品質評価（`authority` による正規サイト優遇とミラー降格、エンジン重み、および `weight_by_quality` による相対品質重み調整）
 - [x] コンテンツ品質評価（`quality::inspect` による偽装応答除外と `relevance` のパス深さ・スニペット採点を実装。ページ本文単位の一般品質評価は未実装）
-- [x] 検索結果の多様性確保（ローカル索引の `cap_per_host` と `order_results` のカテゴリグルーピングを実装。一般 Web 結果全体のドメイン多様性再配列は未採用）
+- [x] 検索結果の多様性確保（ローカル索引の `cap_per_host` と `order_results` のカテゴリグルーピングに加え、`diversify_by_host` が一般検索で同一ホストの `max_results_per_domain` 件（既定 3）を超えた分を、捨てずに後方へ回す。名指しサイト・ナビゲーション意図・検索元やドメインの指定時は対象外）
 - [x] SEOスパム対策（`spam_penalty` によるタイトル・スニペット・ドメイン内の連続語詰め込み減点、ミラー降格、近接重複・転載統合）
 - [x] 言語別ランキング最適化（`page_language_adjustment`・`wikipedia_language_penalty`・`prefers_language_support`・CJK バイグラム・多言語概念展開）
-- [x] ランキング根拠の説明可能性（公開 Rust コールバック `close_with_explanations` と `ScoreBreakdown` を実装。HTTP JSON / MCP 出力への根拠付与は未実装で、公開コールバックはクエリ理解情報を使用しない）
+- [x] ランキング根拠の説明可能性（HTTP JSON の `explain=1` と MCP `search` の `explain: true` が `score_breakdown` と `query_understanding` を返す。Rust では `SearchRequest::explain`、または `set_explain` と公開した `close_with_understanding` がクエリ理解情報込みの `ScoreBreakdown` を返す）
 
 ### 5.4 目標検索パイプライン
 

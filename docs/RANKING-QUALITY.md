@@ -7,7 +7,7 @@
 
 ```text
 score = (position + relevance + agreement + text_match + freshness - spam_penalty)
-        * 0.5^deep_page + authority + language
+        * 0.5^deep_page + authority + language + embedding + site_promotion
 ```
 
 - 通常の優先度では、エンジン重みの積に順位の個数と順位の逆数の総和を掛けて
@@ -15,6 +15,8 @@ score = (position + relevance + agreement + text_match + freshness - spam_penalt
 - `relevance` は URL・タイトル・スニペットなどから求めた関連度に
   `relevance_weight` を掛けた値である。言語補正にも同じ重みを使う。
   `authority` は公式サイトの評価から 0.5 を引き、`authority_weight` を掛けた値である。
+- `embedding` は埋め込み再順位付け、`site_promotion` はサイト内再検索による補正で、
+  統合後に加える。どちらも実行しなければ 0 である。
 - 単一エンジン指定では、集約処理が関連度、権威度、複数ソース一致、
   テキスト一致の重みをすべて 0 にする。
 
@@ -99,6 +101,44 @@ spam_penalty = text_match_weight * (content_flag + 0.5 * domain_flag)
 - 既定 `dedup_fuzzy = true`。false で従来の URL 正規化だけに戻る
   （オフライン回帰の基準側はこの設定）。
 
+## サイトの分散（`search.max_results_per_domain`）
+
+`diversify_by_host` は、同じホスト（`www.` / `m.` / `mobile.` / `amp.` を除いて比較）の
+結果を順位順に既定 3 件まで残し、超えた分を残りの全結果の後ろへ回す。どちらの群も
+元の順位を保ち、結果は捨てない。埋め込み再順位付けとサイト内再検索はスコア順に
+並べ直すため、その後に実行する。`max_results` による切り詰めは分散の後である。
+
+次の場合は適用しない。
+
+- 値が 0、または `SearchIntent::Navigational` と判定したクエリ
+- 検索元・カテゴリ・`include_domains` を指定した検索（単一エンジン指定を含む）
+- `canonical_host_for_query` が返す名指しサイトの結果（同じサイトのほかの結果も数えない）
+- ホストを持たない結果
+
+スコアは変えないため、回した結果は自分より低いスコアの結果より後ろに並ぶことがある。
+
+## 順位の根拠（`explain`）
+
+HTTP の `format=json&explain=1` と MCP `search` の `explain: true` は、各結果に
+`score_breakdown`、応答に `query_understanding` を加える。指定しない JSON は変わらず、
+指定しても順位は変わらない。
+
+- 内訳は上の式の各項で、合計は丸め誤差を除いて `score` と一致する。
+  重複を統合した結果では、代表として残った側の値である。
+- MCP の根拠は応答サイズの上限に含まれる。スニペットを縮めても収まらない場合は、
+  結果を減らす前に根拠を省き、`truncated` を true にする。
+- Rust からは `SearchRequest::explain`、または `ResultContainer::set_explain` と
+  `close_with_understanding` を使う。
+
+## 意図による検索元の優先（`has_strong_intent`）
+
+`QueryUnderstanding::intent_confidence` は、選ばれた意図の語彙スコアである。
+`rank_engines_by_health` は 2 以上のときだけ、その分野の検索元を前に出す。新着語だけ、
+または疑問符だけのスコア 1 では並びを変えない。日本語の「コード」と韓国語の「코드」は、
+「ソースコード」のような複合語か言語名を伴う場合だけ技術の信号とみなす。
+「郵便コード」や「バーコード」は対象外である。測定結果は
+[段階実行の比較](../bench/local-retrieval/routing-lab/release-comparison.md)にある。
+
 ## エンジン間の相対品質重み付けと限界（`weight_by_quality`）
 
 `src/aggregator.rs` の `weight_by_quality` と `src/engine/state.rs` の
@@ -125,10 +165,12 @@ spam_penalty = text_match_weight * (content_flag + 0.5 * domain_flag)
 
 - `Settings::validate` で `consensus_weight` と `text_match_weight` が
   有限かつ 0〜100 であることを検査する。
+- `max_results_per_domain` は 0〜200 であることを検査する。
 - `Settings::warnings` は 20 を超える値に対して「位置融合を打ち消し得る」と
   警告する。既定値では警告しない（既存の警告テストも維持）。
 - `close` は複数ソース一致とテキスト一致の重みを 0 にする。
   `close_with` では重みを指定できるが、クエリ解析結果は渡さない。
+  解析結果も使う場合は `close_with_understanding` を使う。
 - `dedup_key` はコピーマーカーのない URL に対して従来と同じ文字列を返す。
 
 ## 現行のオフライン回帰
@@ -160,6 +202,23 @@ MRR@10 の比較では 1e-9 までの誤差を許容する。
 | 日本語（31 問） | 15 → 15 | 16 → 16 | 0.4992 → 0.4992 |
 
 この比較では重みや重複排除の設定も異なるため、差をクエリ解析だけの効果とはみなせない。
+
+現行側で `max_results_per_domain` だけを変えた結果は次のとおり。「並び替え」は
+順序が変わった設問数である。
+
+| 上限 | 並び替え | Hit@1 | Hit@5 | MRR@10 | 英語 MRR@10 | 日本語 MRR@10 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0（無効） | 0 | 49 | 58 | 0.5804 | 0.6224 | 0.4992 |
+| 1 | 40 | 49 | 59 | 0.5817 | 0.6233 | 0.5011 |
+| 2 | 27 | 49 | 58 | 0.5809 | 0.6226 | 0.5000 |
+| 3（既定） | 17 | 49 | 58 | 0.5804 | 0.6224 | 0.4992 |
+| 4 | 8 | 49 | 58 | 0.5804 | 0.6224 | 0.4992 |
+| 5 | 7 | 49 | 58 | 0.5804 | 0.6224 | 0.4992 |
+
+既定の 3 は 17 問の順序を変えるが、全体・英語・日本語のどの指標も変えない。
+1 と 2 の改善は日本語 Hit@5 の 1 問と MRR の小差だけで、固定入力も 1 問あたり
+上位 10 件に限られるため、動きの小さい 3 を既定とした。結果の多様性そのものが
+利用者に役立つかは、この固定入力では測れない。
 
 ## 既定値を選んだ当時の測定（2026-11-21）
 

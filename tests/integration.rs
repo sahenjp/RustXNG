@@ -190,6 +190,54 @@ async fn json_search_returns_merged_results() {
 }
 
 #[tokio::test]
+async fn json_search_explains_the_ranking_only_on_request() {
+    let base_url = start_fake_engine().await;
+    let app = app(settings_for(&base_url));
+    let base = "/search?q=latest%20rust&format=json";
+
+    let (status, plain, _) = get_uri(&app, base).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!plain.contains("score_breakdown"));
+    assert!(!plain.contains("query_understanding"));
+    let (_, declined, _) = get_uri(&app, &format!("{base}&explain=0")).await;
+    assert_eq!(declined, plain, "the default body does not change");
+
+    for flag in ["1", "true", "yes", "on"] {
+        let (status, body, _) = get_uri(&app, &format!("{base}&explain={flag}")).await;
+        assert_eq!(status, StatusCode::OK);
+        let mut json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let understanding = json
+            .as_object_mut()
+            .unwrap()
+            .remove("query_understanding")
+            .expect("query analysis");
+        assert_eq!(understanding["normalized"], "latest rust");
+        assert_eq!(understanding["intent"], "news");
+        assert_eq!(understanding["intent_confidence"], 1);
+        assert_eq!(understanding["freshness"], "recent");
+        for result in json["results"].as_array_mut().unwrap() {
+            let score = result["score"].as_f64().unwrap();
+            let breakdown: rustxng::results::ScoreBreakdown = serde_json::from_value(
+                result
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("score_breakdown")
+                    .expect("score components"),
+            )
+            .unwrap();
+            assert!((breakdown.total() - score).abs() < 1e-9);
+        }
+        let plain: serde_json::Value = serde_json::from_str(&plain).unwrap();
+        assert_eq!(json, plain, "an explanation only adds fields");
+    }
+
+    let (_, full, _) = get_uri(&app, &format!("{base}&full=1&explain=1")).await;
+    let full: serde_json::Value = serde_json::from_str(&full).unwrap();
+    assert!(full["results"][0]["score_breakdown"].is_object());
+    assert!(full["query_understanding"].is_object());
+}
+
+#[tokio::test]
 async fn raw_content_honors_a_configured_limit_above_eight_thousand_characters() {
     let text = "日本語の本文。".repeat(3000);
     let page = format!("<article>{text}</article>");

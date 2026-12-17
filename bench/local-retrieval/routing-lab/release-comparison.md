@@ -1,21 +1,30 @@
 # Staged routing across releases
 
-Across the equally weighted fixture, engine calls fell from 162 to 153
-and first-place hits rose from 72 to 78 out of 108 searches. Misleading
-signals cost nine extra calls in sparse searches and lost all six previous
-hits in dense searches. The aggregate depends on the mix of queries.
+Requiring an explicit intent signal before promoting a specialty cuts the cost
+of misleading signals from nine extra engine calls to three, and keeps every
+gain on matching signals. Across the equally weighted fixture, engine calls
+fell from 162 in `v0.40.x` to 153 in `v0.41.0` and 147 now. First-place hits
+rose from 72 to 78 to 82 out of 108 searches. The aggregate depends on the mix
+of queries.
 
-Each cell shows the `v0.40.0` (`d77aa82`) and `v0.40.1` (`a7968c9`)
-baseline (both revisions produce identical counts) followed by the candidate
-revision containing this document. Each group contains 18 searches per
-condition.
+Each cell shows `v0.40.0` (`d77aa82`) and `v0.40.1` (`a7968c9`), which produce
+identical counts, then `v0.41.0` (`170d74f`), then the revision containing this
+document. Each group contains 18 searches per condition.
 
 | Intent signal | Sparse calls | Sparse hits@1 | Dense calls | Dense hits@1 |
 | --- | ---: | ---: | ---: | ---: |
-| Neutral | 36 → 36 | 18 → 18 | 18 → 18 | 6 → 6 |
-| Matching | 36 → 18 | 18 → 18 | 18 → 18 | 6 → 18 |
-| Misleading | 36 → 45 | 18 → 18 | 18 → 18 | 6 → 0 |
-| Total | 108 → 99 | 54 → 54 | 54 → 54 | 18 → 24 |
+| Neutral | 36 → 36 → 36 | 18 → 18 → 18 | 18 → 18 → 18 | 6 → 6 → 6 |
+| Matching | 36 → 18 → 18 | 18 → 18 → 18 | 18 → 18 → 18 | 6 → 18 → 18 |
+| Misleading | 36 → 45 → 39 | 18 → 18 → 18 | 18 → 18 → 18 | 6 → 0 → 4 |
+| Total | 108 → 99 → 93 | 54 → 54 → 54 | 54 → 54 → 54 | 18 → 24 → 28 |
+
+Two of the three misleading queries now behave like neutral ones. "Latest rust
+release" carries only a recency word, which is too weak to promote news
+sources. "遺伝コード" (genetic code) no longer counts as a programming term.
+The third, "이번 선거 결과는 뭐야" (what are the results of this election), is an
+explicit question, so it still promotes science sources over the news source
+that holds the answer. It accounts for the whole remaining gap to `v0.40.x`:
+three sparse calls and two dense hits.
 
 ## Method
 
@@ -46,16 +55,18 @@ frequencies, warm-engine behavior, network latency or live relevance.
 
 Run from the repository root with locked dependencies cached locally.
 Use a fresh temporary directory per archived revision (`v0.40.0`, `v0.40.1`,
-and `HEAD` for the revision containing this document) with the same test file.
+`v0.41.0`, and `HEAD` for the revision containing this document) with the same
+test file. The test prints every group and then compares the counts with the
+current revision, so it reports a failure on the older ones.
 
 ```sh
 set -eu
 export CARGO_NET_OFFLINE=true
-for rev in v0.40.0 v0.40.1 HEAD; do
+for rev in v0.40.0 v0.40.1 v0.41.0 HEAD; do
     dir=$(mktemp -d)
     git archive "$rev" | tar -x -C "$dir"
     cp tests/routing_efficiency.rs "$dir/tests/"
-    (cd "$dir" && CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked -j2 --test routing_efficiency -- --nocapture)
+    (cd "$dir" && CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked -j2 --test routing_efficiency -- --nocapture) || [ "$rev" != HEAD ]
     rm -rf "$dir"
 done
 ```

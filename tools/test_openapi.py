@@ -73,6 +73,19 @@ class OpenApiContractTests(unittest.TestCase):
         max_queries = documented_params("/research")["max_queries"]["schema"]["maximum"]
         self.assertEqual(max_queries, int(research.group(1)))
 
+    def test_explanation_schemas_match_the_serialized_structs(self) -> None:
+        for name, source in (
+            ("ScoreBreakdown", "results/rank.rs"),
+            ("QueryUnderstanding", "query.rs"),
+            ("QueryTerm", "query.rs"),
+            ("EngineStats", "engine/state.rs"),
+        ):
+            code = (ROOT / "src" / source).read_text(encoding="utf-8")
+            struct = re.search(rf"pub struct {name} \{{(.*?)\n\}}", code, re.S)
+            self.assertIsNotNone(struct, name)
+            fields = set(re.findall(r"^    pub ([a-z_]+):", struct.group(1), re.M))
+            self.assertEqual(set(SPEC["components"]["schemas"][name]["properties"]), fields, name)
+
     def test_error_bodies_are_json_on_the_json_endpoints(self) -> None:
         for path, statuses in (("/search", ("400", "429")), ("/research", ("400", "429", "504"))):
             for status in statuses:

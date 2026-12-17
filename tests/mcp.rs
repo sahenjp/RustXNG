@@ -331,6 +331,45 @@ async fn read_page_uses_explicit_language_and_separates_cached_variants() {
     assert_eq!(page_fetches.load(Ordering::Relaxed), 3);
     client.cancel().await.unwrap();
 }
+
+#[tokio::test]
+async fn search_explains_the_ranking_only_on_request() {
+    let Fixture { client, .. } = connect().await;
+    let plain = call(&client, "search", json!({"query": "latest rust"})).await;
+    let declined = call(
+        &client,
+        "search",
+        json!({"query": "latest rust", "explain": false}),
+    )
+    .await;
+    assert_eq!(structured(&plain), structured(&declined));
+    let plain = structured(&plain);
+    assert!(plain.get("query_understanding").is_none());
+    for result in plain["results"].as_array().unwrap() {
+        assert!(result.get("score").is_none());
+        assert!(result.get("score_breakdown").is_none());
+    }
+
+    let explained = call(
+        &client,
+        "search",
+        json!({"query": "latest rust", "explain": true}),
+    )
+    .await;
+    let explained = structured(&explained);
+    assert_eq!(explained["query_understanding"]["intent"], "news");
+    assert_eq!(explained["query_understanding"]["intent_confidence"], 1);
+    let results = explained["results"].as_array().unwrap();
+    assert_eq!(results.len(), plain["results"].as_array().unwrap().len());
+    for (result, plain) in results.iter().zip(plain["results"].as_array().unwrap()) {
+        assert_eq!(result["url"], plain["url"]);
+        let breakdown: rustxng::results::ScoreBreakdown =
+            serde_json::from_value(result["score_breakdown"].clone()).unwrap();
+        assert!((breakdown.total() - result["score"].as_f64().unwrap()).abs() < 1e-9);
+    }
+    client.cancel().await.unwrap();
+}
+
 #[tokio::test]
 async fn search_returns_ranked_snippets_without_page_text() {
     let Fixture { client, origin, .. } = connect().await;
