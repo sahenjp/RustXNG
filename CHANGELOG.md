@@ -3,6 +3,12 @@
 
 このファイルの形式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に従います。バージョニング方針は本文末尾の「セマンティックバージョニング」を参照してください。
 
+## [0.60.1](https://github.com/sahenjp/RustXNG/compare/v0.60.0...v0.60.1) (2026-12-18)
+
+### Bug Fixes
+
+* **Tests:** Updated `tests/hybrid_search_v060.rs` reload and readiness integration tests to verify index creation and in-place reload across all platforms without renaming open memory-mapped index directories on Windows.
+
 ## [0.60.0](https://github.com/sahenjp/RustXNG/compare/v0.50.1...v0.60.0) (2026-12-18)
 
 ### Features
