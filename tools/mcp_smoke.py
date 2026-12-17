@@ -74,6 +74,7 @@ def run(binary, settings_path, workdir, env, query, known_url):
             stdout=subprocess.PIPE,
             stderr=log,
             text=True,
+            encoding="utf-8",
             bufsize=1,
             env=env,
             cwd=workdir,
