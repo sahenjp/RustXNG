@@ -29,6 +29,7 @@ pub mod cache;
 pub mod categories;
 pub mod content;
 pub mod crawl;
+pub mod crawler;
 pub mod deep_research;
 pub mod diagnostics;
 pub mod engine;
