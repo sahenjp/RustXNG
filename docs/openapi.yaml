@@ -54,7 +54,12 @@ components:
           type: array
           items: { type: string }
           description: この結果へ統合した重複・転載の「タイトル | URL」。統合がなければ省略される。
-        source_family: { type: string, description: 出典系列。分かる場合だけ返る。 }
+        source_family:
+          type: string
+          enum: [local, hybrid, external]
+          description: |
+            結果の出典。`local` は自前の索引だけ、`hybrid` は索引と外部エンジンの両方、
+            `external` は外部エンジンだけが返した結果。`external` は `search_mode` を返す応答でだけ付く。
         category: { type: string }
         raw_content:
           type: string
@@ -64,6 +69,14 @@ components:
           enum: [ok, not_requested, too_large, fetch_failed, robots_blocked, extract_failed, render_failed, unknown]
         raw_content_error: { type: string }
         raw_content_truncated: { type: boolean }
+    SearchMode:
+      type: string
+      enum: [hybrid, local_first, local_only, external_only]
+      description: |
+        検索元の使い分け。`hybrid` は自前の索引と外部エンジンを並行して引く。`local_first` は
+        索引を先に引き、件数かスコアが足りないときだけ外部エンジンへ問い合わせる。`local_only` は
+        索引だけを使い、外部へ問い合わせない。`external_only` は外部エンジンだけを使う
+        （`engines` で索引を明示した場合を除く）。
     ScoreBreakdown:
       type: object
       description: |
@@ -127,6 +140,14 @@ components:
         query_understanding:
           $ref: '#/components/schemas/QueryUnderstanding'
           description: explain=1 のときだけ返る検索語の解析結果。
+        search_mode:
+          $ref: '#/components/schemas/SearchMode'
+          description: |
+            実際に使ったモード。mode か explain=1 を指定したとき、または設定の search.mode が
+            hybrid 以外のときだけ返る。
+        fallback_used:
+          type: boolean
+          description: local_first で外部エンジンへ問い合わせたとき true。search_mode と同時に返る。
         results:
           type: array
           items: { $ref: '#/components/schemas/SearchResult' }
@@ -420,6 +441,13 @@ paths:
         - { name: full, in: query, schema: { type: string }, description: "1 で timings などを含む詳細 JSON。" }
         - { name: explain, in: query, schema: { type: string, enum: ['0', '1', 'true', 'false', 'on', 'off', 'yes', 'no'] }, description: "1 で JSON に score_breakdown と query_understanding を加える。応答サイズは増え、順位はそのまま。max_results で件数を制限できる。" }
         - { name: strategy, in: query, schema: { type: string, enum: [parallel, staged] } }
+        - name: mode
+          in: query
+          schema: { $ref: '#/components/schemas/SearchMode' }
+          description: |
+            省略時は設定の search.mode。未知の値は 400。設定が local_only のとき、または外部エンジンが
+            1 つもないときは、どの値を指定しても local_only として扱う。local_only では
+            include_raw_content=1 でも本文を取得しない。
       responses:
         '200':
           description: 検索結果
@@ -427,7 +455,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/SearchResponse' }
         '400':
-          description: 入力不正（format 不正、q 空、q 過長、pageno 超過、timeout_limit 不正、engine エラー）
+          description: 入力不正（format 不正、q 空、q 過長、pageno 超過、timeout_limit 不正、mode 不正、engine エラー）
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

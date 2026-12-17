@@ -49,6 +49,20 @@ local_index_path = "index-docs"
 wikipedia_index_path = "index-wikipedia"
 # インデックスのヒットを上流の結果に加える。品質は収録内容や検索語に左右される。
 local_index_merge = true
+# 検索モード。省略時は local_index_merge が true なら hybrid、false なら external_only。
+#   hybrid        … 自前の索引と外部エンジンを並行して引き、統合する
+#   local_first   … 索引を先に引き、件数・スコアが足りないときだけ外部へ問い合わせる
+#   local_only    … 索引だけを使い、検索では外部へ一切問い合わせない。
+#                   リクエストの mode= でも解除できない
+#   external_only … 外部エンジンだけを使う（engines=local_index の明示指定は有効）
+# mode = "hybrid"
+# local_first が外部を呼ばずに済ませる条件: 重複を除いた件数（1〜100）と、
+# 最上位ヒットの BM25 スコア（0〜1000）。両方を満たす必要がある。
+local_first_min_results = 5
+local_first_min_score = 1.0
+# 統合時の重み（0〜100）。エンジンの weight と同じ意味。
+local_index_weight = 1.0
+wikipedia_index_weight = 1.0
 
 # 結果を返さないエンジンを自動で休ませる（連続して空の応答が続いたとき）
 empty_result_limit = 8

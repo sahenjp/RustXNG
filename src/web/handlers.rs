@@ -59,6 +59,8 @@ pub struct SearchParams {
     pub accept_language: Option<String>,
     /// Engine start strategy: "parallel" (default) or "staged".
     pub strategy: Option<String>,
+    /// Sources to use: `hybrid`, `local_first`, `local_only` or `external_only`.
+    pub mode: Option<String>,
 }
 
 /// Parameters of `/autocompleter`.
@@ -179,6 +181,19 @@ async fn run_search(
         params.accept_language.as_deref().unwrap_or_default(),
     ) {
         Ok(language) => language,
+        Err(message) => {
+            return format_error(&state, &format, StatusCode::BAD_REQUEST, &message);
+        }
+    };
+
+    let mode = match params
+        .mode
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(str::parse::<crate::settings::SearchMode>)
+        .transpose()
+    {
+        Ok(mode) => mode,
         Err(message) => {
             return format_error(&state, &format, StatusCode::BAD_REQUEST, &message);
         }
@@ -320,6 +335,7 @@ async fn run_search(
             Some("parallel") => crate::settings::SearchStrategy::Parallel,
             _ => settings.search.strategy,
         },
+        mode,
     };
 
     let response = searcher.search(request).await;
@@ -392,6 +408,9 @@ fn results_page(
     }
     if !time_range.is_empty() {
         base_params.push(("time_range", time_range));
+    }
+    if let Some(mode) = params.mode.clone().filter(|mode| !mode.is_empty()) {
+        base_params.push(("mode", mode));
     }
     let count = response.results.len().max(1) as u32;
     let page_of = |page: u32| {
