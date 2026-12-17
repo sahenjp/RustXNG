@@ -21,9 +21,6 @@ pub use document::{RenderedDocument, render_document};
 /// a different limit.
 const MAX_CHARS: usize = 4_000;
 
-/// Containers that may hold the article body.
-const CONTAINERS: &str = "article, main, [role=main]";
-
 /// Elements whose text is markup or scripting rather than readable content.
 const NON_CONTENT: &[&str] = &["script", "style", "template", "noscript"];
 
@@ -55,96 +52,111 @@ const MIN_SEMANTIC_CHARS: usize = 200;
 /// The article-like container that holds the main content, chosen by the
 /// amount of readable text like [`main_text_limited`] picks it.
 pub(crate) fn main_container(html: &Html) -> Option<ElementRef<'_>> {
-    let selector = scraper::Selector::parse(CONTAINERS).ok()?;
-    let semantic = html
-        .select(&selector)
-        .filter(|element| in_content_tree(element))
-        .filter(|element| !readable_text(*element).is_empty())
-        .max_by_key(|element| readable_text(*element).chars().count());
-    let semantic_chars = semantic
-        .map(|element| readable_text(element).chars().count())
-        .unwrap_or(0);
-    if semantic_chars >= MIN_SEMANTIC_CHARS {
-        return semantic;
-    }
-    let fallback = density_container(html);
-    match (semantic, fallback) {
-        (semantic, Some((candidate, score)))
-            if semantic.is_none() || score > semantic_chars * 2 =>
-        {
-            Some(candidate)
+    let body = body_element(html)?;
+    let mut semantic = None;
+    let mut fallback = None;
+    let mut body_score = 0;
+    let mut walk = vec![Step::Enter(*body)];
+    let mut frames: Vec<ReadabilityFrame<'_>> = Vec::new();
+    while let Some(step) = walk.pop() {
+        let node = match step {
+            Step::Enter(node) => node,
+            Step::Break => {
+                let frame = frames.pop().expect("one frame per entered element");
+                let depth = frames.len();
+                if frame.semantic
+                    && frame.text > 0
+                    && semantic.is_none_or(|(_, score)| frame.text >= score)
+                {
+                    semantic = Some((frame.element, frame.text));
+                }
+                let score = frame.text.saturating_sub(frame.links);
+                if frame.candidate && fallback.is_none_or(|(_, best)| (score, depth) > best) {
+                    fallback = Some((frame.element, (score, depth)));
+                }
+                if let Some(parent) = frames.last_mut() {
+                    parent.text += frame.text;
+                    parent.links += frame.links;
+                } else {
+                    body_score = score;
+                }
+                continue;
+            }
+        };
+        if let Some(text) = node.value().as_text() {
+            if let Some(frame) = frames.last_mut() {
+                let count = text.chars().filter(|ch| !ch.is_whitespace()).count();
+                frame.text += count;
+                if frame.in_link {
+                    frame.links += count;
+                }
+            }
+            continue;
         }
-        (Some(semantic), _) => Some(semantic),
-        (None, Some((candidate, _))) => Some(candidate),
-        (None, None) => None,
+        let Some(element) = ElementRef::wrap(node) else {
+            continue;
+        };
+        let value = element.value();
+        let name = value.name();
+        let parent = frames.last();
+        let in_semantic = parent.is_some_and(|frame| frame.in_semantic);
+        let in_quote = parent.is_some_and(|frame| frame.in_quote);
+        let semantic = is_semantic_container(value);
+        if NON_CONTENT.contains(&name)
+            || is_page_chrome_in(&element, || in_semantic || in_quote, || in_quote)
+            || is_boilerplate(&element)
+            || repeats_a_formula(&element)
+        {
+            continue;
+        }
+        frames.push(ReadabilityFrame {
+            element,
+            semantic,
+            in_semantic: semantic || in_semantic,
+            in_quote: in_quote || matches!(name, "blockquote" | "figure"),
+            in_link: name == "a" || parent.is_some_and(|frame| frame.in_link),
+            candidate: !in_semantic && !semantic && matches!(name, "section" | "div"),
+            text: 0,
+            links: 0,
+        });
+        walk.push(Step::Break);
+        walk.extend(node.children().rev().map(Step::Enter));
     }
-}
 
-/// Whether the element is outside navigation, chrome and boilerplate subtrees.
-fn in_content_tree(element: &ElementRef<'_>) -> bool {
-    !is_page_chrome(element)
-        && !is_boilerplate(element)
-        && !element
-            .ancestors()
-            .filter_map(ElementRef::wrap)
-            .any(|ancestor| is_page_chrome(&ancestor) || is_boilerplate(&ancestor))
-}
-
-/// Readability-style fallback for pages built from generic containers.
-///
-/// Link text counts against a container rather than relying on class names:
-/// legitimate prose often uses words such as "sidebar" or "social", while a
-/// link-heavy block is structurally unlike an article either way.
-fn density_container(html: &Html) -> Option<(ElementRef<'_>, usize)> {
-    let selector = scraper::Selector::parse("section, div").ok()?;
-    html.select(&selector)
-        .filter(in_content_tree)
-        .filter(|element| {
-            !element
-                .ancestors()
-                .filter_map(ElementRef::wrap)
-                .any(|ancestor| matches!(ancestor.value().name(), "article" | "main"))
-        })
-        .filter_map(|element| {
-            let score = density_score(element);
-            (score > 0).then_some((element, score))
-        })
-        .max_by_key(|(element, score)| {
-            let depth = element.ancestors().count();
-            (*score, depth)
-        })
-}
-
-/// Text characters weighted down by the share that sits inside links.
-fn density_score(element: ElementRef<'_>) -> usize {
-    let text_chars = readable_text(element)
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .count();
-    if text_chars == 0 {
-        return 0;
+    let semantic_chars = semantic.map_or(0, |(_, score)| score);
+    if semantic_chars < MIN_SEMANTIC_CHARS
+        && let Some((candidate, (score, _))) = fallback
+        && score >= 32
+        && score >= body_score.div_ceil(2)
+        && score > semantic_chars * 2
+    {
+        return Some(candidate);
     }
-    let Ok(links) = scraper::Selector::parse("a") else {
-        return text_chars;
-    };
-    let link_chars: usize = element
-        .select(&links)
-        .filter(in_content_tree)
-        .map(|link| {
-            normalise(&link.text().collect::<String>())
-                .chars()
-                .filter(|character| !character.is_whitespace())
-                .count()
-        })
-        .sum();
-    text_chars.saturating_sub(link_chars.min(text_chars))
+    semantic.map(|(element, _)| element)
 }
 
-/// The `<body>` element, when the document has one with readable text.
+struct ReadabilityFrame<'a> {
+    element: ElementRef<'a>,
+    semantic: bool,
+    in_semantic: bool,
+    in_quote: bool,
+    in_link: bool,
+    candidate: bool,
+    text: usize,
+    links: usize,
+}
+
+fn is_semantic_container(element: &scraper::node::Element) -> bool {
+    matches!(element.name(), "article" | "main")
+        || element
+            .attr("role")
+            .is_some_and(|role| role.eq_ignore_ascii_case("main"))
+}
+
 fn body_element(html: &Html) -> Option<ElementRef<'_>> {
-    let selector = scraper::Selector::parse("body").ok()?;
-    html.select(&selector)
-        .find(|element| !readable_text(*element).is_empty())
+    static BODY: std::sync::OnceLock<scraper::Selector> = std::sync::OnceLock::new();
+    html.select(BODY.get_or_init(|| scraper::Selector::parse("body").expect("static selector")))
+        .next()
 }
 
 fn body_text(html: &Html) -> Option<String> {
@@ -152,8 +164,14 @@ fn body_text(html: &Html) -> Option<String> {
 }
 
 fn readable_text(element: ElementRef<'_>) -> String {
+    readable_text_with_tables(element, MAX_TABLE_NESTING)
+}
+
+const MAX_TABLE_NESTING: usize = 4;
+
+fn readable_text_with_tables(element: ElementRef<'_>, table_budget: usize) -> String {
     let mut segments = Vec::new();
-    collect_text(element, &mut segments);
+    collect_text(element, &mut segments, table_budget);
     join_lines(&segments)
 }
 
@@ -212,7 +230,7 @@ enum Step<N> {
 ///
 /// The walk is iterative so that a deeply nested page cannot overflow the
 /// stack of the process that extracts its text.
-fn collect_text(element: ElementRef<'_>, out: &mut Vec<Segment>) {
+fn collect_text(element: ElementRef<'_>, out: &mut Vec<Segment>, table_budget: usize) {
     let mut stack = vec![Step::Enter(*element)];
     while let Some(step) = stack.pop() {
         let node = match step {
@@ -241,7 +259,9 @@ fn collect_text(element: ElementRef<'_>, out: &mut Vec<Segment>) {
         match name {
             "br" => out.push(Segment::Break),
             "pre" => out.push(Segment::Pre(preformatted_text(element))),
-            "table" => out.push(Segment::Pre(render_table(element))),
+            "table" if table_budget > 0 => {
+                out.push(Segment::Pre(render_table(element, table_budget - 1)));
+            }
             "math" => out.push(Segment::Flow(math_text(element))),
             _ if BLOCKS.contains(&name) => {
                 out.push(Segment::Break);
@@ -257,17 +277,29 @@ fn collect_text(element: ElementRef<'_>, out: &mut Vec<Segment>) {
 /// article text. Only structural signals are used: class names such as
 /// `related` or `social` also appear in legitimate prose.
 fn is_page_chrome(element: &ElementRef<'_>) -> bool {
+    is_page_chrome_in(
+        element,
+        || inside_content_container(element),
+        || attributes_a_quotation(element),
+    )
+}
+
+fn is_page_chrome_in(
+    element: &ElementRef<'_>,
+    inside_content: impl Fn() -> bool,
+    in_quotation: impl Fn() -> bool,
+) -> bool {
     let value = element.value();
     if value.name() == "nav" {
         return true;
     }
-    if value.name() == "aside" && !inside_content_container(element) {
+    if value.name() == "aside" && !inside_content() {
         return true;
     }
-    if value.name() == "footer" && !attributes_a_quotation(element) {
+    if value.name() == "footer" && !in_quotation() {
         return true;
     }
-    if value.name() == "header" && !inside_content_container(element) {
+    if value.name() == "header" && !inside_content() {
         return true;
     }
     if value.attr("hidden").is_some() {
@@ -284,7 +316,7 @@ fn is_page_chrome(element: &ElementRef<'_>) -> bool {
         matches!(
             role.as_str(),
             "navigation" | "banner" | "contentinfo" | "search"
-        ) || (role == "complementary" && !inside_content_container(element))
+        ) || (role == "complementary" && !inside_content())
     })
 }
 
@@ -303,10 +335,7 @@ fn inside_content_container(element: &ElementRef<'_>) -> bool {
         .ancestors()
         .filter_map(|node| node.value().as_element())
         .any(|ancestor| {
-            matches!(
-                ancestor.name(),
-                "article" | "main" | "blockquote" | "figure"
-            )
+            is_semantic_container(ancestor) || matches!(ancestor.name(), "blockquote" | "figure")
         })
 }
 
@@ -467,7 +496,7 @@ const MAX_TABLE_CELL_CHARS: usize = 160;
 ///
 /// Row and column boundaries are the information an AI agent needs from a
 /// table; the flat text of a wide table otherwise reads as one run of words.
-fn render_table(table: ElementRef<'_>) -> String {
+fn render_table(table: ElementRef<'_>, table_budget: usize) -> String {
     let mut rows = Vec::new();
     collect_rows(table, &mut rows, 0, false);
     let mut lines = Vec::new();
@@ -476,7 +505,7 @@ fn render_table(table: ElementRef<'_>) -> String {
         .children()
         .filter_map(ElementRef::wrap)
         .find(|child| child.value().name() == "caption")
-        .map(table_cell_text)
+        .map(|caption| table_cell_text(caption, table_budget))
         .filter(|text| !text.is_empty())
     {
         lines.push(caption);
@@ -499,7 +528,7 @@ fn render_table(table: ElementRef<'_>) -> String {
             if text.len() >= MAX_TABLE_COLUMNS {
                 break;
             }
-            text.push(table_cell_text(cell));
+            text.push(table_cell_text(cell, table_budget));
             let span = cell
                 .value()
                 .attr("colspan")
@@ -541,10 +570,13 @@ fn collect_rows<'a>(
     depth: usize,
     in_thead: bool,
 ) {
-    if depth > 8 {
+    if depth > 8 || rows.len() >= MAX_TABLE_ROWS {
         return;
     }
     for child in element.children() {
+        if rows.len() >= MAX_TABLE_ROWS {
+            break;
+        }
         let Some(child) = ElementRef::wrap(child) else {
             continue;
         };
@@ -561,8 +593,8 @@ fn collect_rows<'a>(
 }
 
 /// One cell on a single line: pipes escaped, newlines flattened, bounded.
-fn table_cell_text(cell: ElementRef<'_>) -> String {
-    let text = readable_text(cell);
+fn table_cell_text(cell: ElementRef<'_>, table_budget: usize) -> String {
+    let text = readable_text_with_tables(cell, table_budget);
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let escaped = flat.replace('|', "\\|");
     truncate(&escaped, MAX_TABLE_CELL_CHARS)
@@ -649,22 +681,81 @@ pub fn main_markdown(html: &Html, base: Option<&url::Url>, max: usize) -> String
     truncate_markdown(&markdown, max)
 }
 
-/// Cut Markdown at a line boundary so a truncated page never ends mid-token.
+pub(crate) fn code_fence(body: &str) -> String {
+    let longest = body.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+    "`".repeat((longest + 1).max(3))
+}
+
+pub(crate) fn fence_marker(text: &str) -> Option<(char, usize)> {
+    let text = text.trim_start();
+    let marker = text.chars().next()?;
+    if !matches!(marker, '`' | '~') {
+        return None;
+    }
+    let count = text
+        .bytes()
+        .take_while(|byte| *byte == marker as u8)
+        .count();
+    (count >= 3).then_some((marker, count))
+}
+
+pub(crate) fn closes_fence(text: &str, (marker, width): (char, usize)) -> bool {
+    let text = text.trim_start();
+    let count = text
+        .bytes()
+        .take_while(|byte| *byte == marker as u8)
+        .count();
+    count >= width && text[count..].trim().is_empty()
+}
+
+pub(crate) fn utf8_prefix(text: &str, max_chars: usize) -> &str {
+    let end = text
+        .char_indices()
+        .nth(max_chars)
+        .map_or(text.len(), |(index, _)| index);
+    &text[..end]
+}
+
+/// Prefers a complete Markdown line when the output limit cuts a document.
 pub(crate) fn truncate_markdown(markdown: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
+    finish_markdown(markdown, max, false)
+}
+
+pub(crate) fn finish_markdown(markdown: &str, max: usize, clipped: bool) -> String {
+    let prefix = utf8_prefix(markdown, max);
+    if max == 0 || (!clipped && prefix.len() == markdown.len()) {
+        return prefix.to_string();
     }
-    if markdown.chars().count() <= max {
-        return markdown.to_string();
-    }
-    let mut out = String::new();
-    for line in markdown.split_inclusive('\n') {
-        if out.chars().count() + line.chars().count() > max {
-            break;
+    let prefix = utf8_prefix(prefix, max - 1);
+    let complete = prefix.rsplit_once('\n').map_or("", |(lines, _)| lines);
+    let Some((marker, width)) = open_fence(complete) else {
+        if complete.trim().is_empty() {
+            return format!("{}…", prefix.trim_end());
         }
-        out.push_str(line);
+        return format!("{}\n…", complete.trim_end());
+    };
+    if width + 2 >= max {
+        return format!("{}…", prefix.trim_end());
     }
-    out.trim_end().to_string() + "…"
+    let cut = utf8_prefix(prefix, max - width - 2).trim_end();
+    let mut out = format!("{cut}…");
+    if open_fence(&out) == Some((marker, width)) {
+        out.push('\n');
+        out.extend(std::iter::repeat_n(marker, width));
+    }
+    out
+}
+
+fn open_fence(text: &str) -> Option<(char, usize)> {
+    let mut open = None;
+    for line in text.lines() {
+        match open {
+            Some(fence) if closes_fence(line, fence) => open = None,
+            Some(_) => {}
+            None => open = fence_marker(line),
+        }
+    }
+    open
 }
 
 /// An open list on the renderer stack.
@@ -815,8 +906,7 @@ impl<'a> Renderer<'a> {
             }
             "pre" => {
                 let code = preformatted_text(*element);
-                // A ``` line inside the code must not end the fence early.
-                let fence = if code.contains("```") { "````" } else { "```" };
+                let fence = code_fence(&code);
                 let language = code_language(*element).unwrap_or_default();
                 self.push_block(&format!(
                     "{fence}{language}\n{}\n{fence}",
@@ -825,7 +915,7 @@ impl<'a> Renderer<'a> {
                 Enter::Skip
             }
             "table" => {
-                self.push_block(&render_table(*element));
+                self.push_block(&render_table(*element, MAX_TABLE_NESTING - 1));
                 Enter::Skip
             }
             "math" => {

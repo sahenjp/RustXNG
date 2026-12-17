@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Semantic Markdown chunking with exact source offsets and token counts.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
-use crate::budget::{Tokenizer, count_tokens, truncate_to_tokens};
+use crate::budget::{Tokenizer, count_tokens};
+
+use super::{closes_fence, fence_marker};
 
 /// The dominant structural kind of a chunk.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,11 +40,12 @@ pub struct ContentChunk {
 struct Unit {
     byte_start: usize,
     byte_end: usize,
-    heading_path: Vec<String>,
+    heading_path: Arc<[Arc<str>]>,
     kind: ChunkKind,
     token_count: usize,
-    /// Token count of the block without any merged heading prefix.
-    protected_tokens: usize,
+    heading_end: usize,
+    char_start: usize,
+    char_end: usize,
     heading: bool,
 }
 
@@ -64,75 +69,115 @@ pub fn chunk_markdown(
     let target = target_tokens.max(1);
     let overlap = overlap_tokens.min(target.saturating_sub(1));
     let hard_cap = target.saturating_mul(2).max(1);
-    let blocks = split_oversized(
+    let mut blocks = split_oversized(
         markdown,
         parse_blocks(markdown, tokenizer),
         hard_cap,
         tokenizer,
     );
-    if blocks.is_empty() {
-        return Vec::new();
+    let mut byte_offset = 0;
+    let mut char_offset = 0;
+    for block in &mut blocks {
+        char_offset += markdown[byte_offset..block.byte_start].chars().count();
+        block.char_start = char_offset;
+        char_offset += markdown[block.byte_start..block.byte_end].chars().count();
+        block.char_end = char_offset;
+        byte_offset = block.byte_end;
     }
 
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    let mut start = 0usize;
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut owned_start = 0;
     let mut tokens = 0usize;
-    for index in 0..blocks.len() {
-        let heading_boundary =
-            start < index && blocks[index].heading_path != blocks[start].heading_path;
-        if start < index && (heading_boundary || tokens + blocks[index].token_count > target) {
-            ranges.push((start, index));
-            let mut overlap_start = index;
-            if !heading_boundary {
-                let mut overlap_count = 0usize;
-                for previous in (start..index).rev() {
+    for (index, block) in blocks.iter().enumerate() {
+        let boundary = index > 0
+            && (blocks[index - 1].byte_end != block.byte_start
+                || !Arc::ptr_eq(&blocks[start].heading_path, &block.heading_path));
+        if owned_start < index && (boundary || tokens.saturating_add(block.token_count) > target) {
+            emit_chunks(
+                markdown,
+                &blocks[start..index],
+                owned_start - start,
+                hard_cap,
+                tokenizer,
+                &mut chunks,
+            );
+            start = index;
+            tokens = 0;
+            if !boundary {
+                for previous in (owned_start..index).rev() {
                     let count = blocks[previous].token_count;
-                    if overlap_count + count > overlap {
+                    if tokens.saturating_add(count) > overlap
+                        || tokens
+                            .saturating_add(count)
+                            .saturating_add(block.token_count)
+                            > hard_cap
+                    {
                         break;
                     }
-                    overlap_count += count;
-                    overlap_start = previous;
+                    tokens += count;
+                    start = previous;
                 }
             }
-            start = overlap_start;
-            tokens = (start..index).map(|unit| blocks[unit].token_count).sum();
+            owned_start = index;
         }
-        if start == index {
-            tokens = 0;
-        }
-        tokens += blocks[index].token_count;
+        tokens = tokens.saturating_add(block.token_count);
     }
-    if start < blocks.len() {
-        ranges.push((start, blocks.len()));
-    }
-    ranges.dedup();
+    emit_chunks(
+        markdown,
+        &blocks[start..],
+        owned_start - start,
+        hard_cap,
+        tokenizer,
+        &mut chunks,
+    );
+    chunks
+}
 
-    ranges
-        .into_iter()
-        .enumerate()
-        .map(|(index, (first, last))| {
-            let byte_start = blocks[first].byte_start;
-            let byte_end = blocks[last - 1].byte_end;
-            let text = markdown[byte_start..byte_end].to_string();
-            let mut kinds = blocks[first..last].iter().map(|unit| unit.kind);
-            let first_kind = kinds.next().unwrap_or(ChunkKind::Prose);
-            let kind = if kinds.all(|kind| kind == first_kind) {
-                first_kind
-            } else {
-                ChunkKind::Mixed
-            };
-            ContentChunk {
-                id: format!("chunk-{index}"),
-                index,
-                heading_path: blocks[first].heading_path.clone(),
-                kind,
-                char_start: markdown[..byte_start].chars().count(),
-                char_end: markdown[..byte_end].chars().count(),
-                token_count: count_tokens(&text, tokenizer),
-                text,
-            }
-        })
-        .collect()
+fn emit_chunks(
+    markdown: &str,
+    blocks: &[Unit],
+    overlap: usize,
+    hard_cap: usize,
+    tokenizer: Tokenizer,
+    chunks: &mut Vec<ContentChunk>,
+) {
+    let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
+        return;
+    };
+    let text = &markdown[first.byte_start..last.byte_end];
+    let token_count = count_tokens(text, tokenizer);
+    if token_count > hard_cap {
+        if overlap > 0 {
+            emit_chunks(markdown, &blocks[overlap..], 0, hard_cap, tokenizer, chunks);
+        } else {
+            let mid = blocks.len() / 2;
+            debug_assert!(mid > 0, "single units must fit");
+            emit_chunks(markdown, &blocks[..mid], 0, hard_cap, tokenizer, chunks);
+            emit_chunks(markdown, &blocks[mid..], 0, hard_cap, tokenizer, chunks);
+        }
+        return;
+    }
+    let index = chunks.len();
+    let kind = if blocks.iter().all(|block| block.kind == first.kind) {
+        first.kind
+    } else {
+        ChunkKind::Mixed
+    };
+    chunks.push(ContentChunk {
+        id: format!("chunk-{index}"),
+        index,
+        heading_path: first
+            .heading_path
+            .iter()
+            .map(|title| title.to_string())
+            .collect(),
+        kind,
+        char_start: first.char_start,
+        char_end: last.char_end,
+        token_count,
+        text: text.to_string(),
+    });
 }
 
 /// Extracts the main HTML content as Markdown, then chunks it with `cl100k_base`.
@@ -155,7 +200,8 @@ pub fn chunk_html(
 fn parse_blocks(markdown: &str, tokenizer: Tokenizer) -> Vec<Unit> {
     let lines = lines(markdown);
     let mut units = Vec::new();
-    let mut headings: Vec<(usize, String)> = Vec::new();
+    let mut headings: Vec<(usize, Arc<str>)> = Vec::new();
+    let mut heading_path: Arc<[Arc<str>]> = Arc::from([]);
     let mut index = 0usize;
     while index < lines.len() {
         if lines[index].text.trim().is_empty() {
@@ -168,15 +214,18 @@ fn parse_blocks(markdown: &str, tokenizer: Tokenizer) -> Vec<Unit> {
         if let Some((level, title)) = heading(&lines[index]) {
             is_heading = true;
             headings.retain(|(existing, _)| *existing < level);
-            headings.push((level, title));
+            headings.push((level, Arc::from(title)));
+            heading_path = headings
+                .iter()
+                .map(|(_, title)| Arc::clone(title))
+                .collect();
             index += 1;
         } else if fence_marker(lines[index].text).is_some() {
             kind = ChunkKind::Code;
             let marker = fence_marker(lines[index].text).expect("checked above");
             index += 1;
             while index < lines.len() {
-                let closes = fence_marker(lines[index].text)
-                    .is_some_and(|closing| closing.0 == marker.0 && closing.1 >= marker.1);
+                let closes = closes_fence(lines[index].text, marker);
                 index += 1;
                 if closes {
                     break;
@@ -211,34 +260,29 @@ fn parse_blocks(markdown: &str, tokenizer: Tokenizer) -> Vec<Unit> {
         }
         let byte_start = lines[start_index].start;
         let byte_end = lines[index - 1].end;
-        let text = &markdown[byte_start..byte_end];
         units.push(Unit {
             byte_start,
             byte_end,
-            heading_path: headings.iter().map(|(_, title)| title.clone()).collect(),
+            heading_path: Arc::clone(&heading_path),
             kind,
-            token_count: count_tokens(text, tokenizer),
-            protected_tokens: count_tokens(text, tokenizer),
+            token_count: 0,
+            heading_end: byte_start,
+            char_start: 0,
+            char_end: 0,
             heading: is_heading,
         });
     }
 
-    // Blank separator lines belong to the preceding block so concatenating
-    // adjacent chunks reproduces the input byte-for-byte.
+    // Separators belong to the preceding block to preserve source offsets.
     for index in 0..units.len().saturating_sub(1) {
-        let next_start = units[index + 1].byte_start;
-        units[index].byte_end = next_start;
-        units[index].token_count = count_tokens(
-            &markdown[units[index].byte_start..units[index].byte_end],
-            tokenizer,
-        );
+        units[index].byte_end = units[index + 1].byte_start;
     }
     if let Some(last) = units.last_mut() {
         last.byte_end = markdown.len();
-        last.token_count = count_tokens(&markdown[last.byte_start..last.byte_end], tokenizer);
     }
     if let Some(first) = units.first_mut() {
         first.byte_start = 0;
+        first.heading_end = 0;
     }
     merge_heading_prefixes(markdown, units, tokenizer)
 }
@@ -250,7 +294,9 @@ fn merge_heading_prefixes(markdown: &str, units: Vec<Unit>, tokenizer: Tokenizer
     let mut index = 0usize;
     while index < units.len() {
         if !units[index].heading || index + 1 >= units.len() {
-            merged.push(units[index].clone());
+            let mut unit = units[index].clone();
+            unit.token_count = count_tokens(&markdown[unit.byte_start..unit.byte_end], tokenizer);
+            merged.push(unit);
             index += 1;
             continue;
         }
@@ -269,7 +315,9 @@ fn merge_heading_prefixes(markdown: &str, units: Vec<Unit>, tokenizer: Tokenizer
             heading_path: units[end].heading_path.clone(),
             kind: units[end].kind,
             token_count: count_tokens(&markdown[byte_start..byte_end], tokenizer),
-            protected_tokens: units[end].token_count,
+            heading_end: units[end].byte_start,
+            char_start: 0,
+            char_end: 0,
             heading: false,
         });
         index = end + 1;
@@ -300,7 +348,7 @@ fn lines(markdown: &str) -> Vec<Line<'_>> {
     out
 }
 
-fn heading(line: &Line<'_>) -> Option<(usize, String)> {
+fn heading<'a>(line: &Line<'a>) -> Option<(usize, &'a str)> {
     let text = line.text.trim_end_matches(['\r', '\n']);
     let leading = text.bytes().take_while(|byte| *byte == b' ').count();
     if leading > 3 {
@@ -312,21 +360,7 @@ fn heading(line: &Line<'_>) -> Option<(usize, String)> {
         return None;
     }
     let title = text[level..].trim().trim_end_matches('#').trim();
-    (!title.is_empty()).then_some((level, title.to_string()))
-}
-
-fn fence_marker(text: &str) -> Option<(char, usize)> {
-    let text = text.trim_start();
-    let mut chars = text.chars();
-    let marker = chars.next()?;
-    if !matches!(marker, '`' | '~') {
-        return None;
-    }
-    let count = text
-        .chars()
-        .take_while(|character| *character == marker)
-        .count();
-    (count >= 3).then_some((marker, count))
+    (!title.is_empty()).then_some((level, title))
 }
 
 fn table_start(lines: &[Line<'_>], index: usize) -> bool {
@@ -382,92 +416,126 @@ fn split_oversized(
     units
         .into_iter()
         .flat_map(|unit| {
-            if unit.token_count <= hard_cap
-                || (matches!(unit.kind, ChunkKind::Code | ChunkKind::Table)
-                    && unit.protected_tokens <= hard_cap)
-            {
+            if unit.token_count <= hard_cap {
                 return vec![unit];
             }
-            split_unit(markdown, unit, hard_cap, tokenizer)
+            let mut pieces = Vec::new();
+            if unit.heading_end > unit.byte_start {
+                let mut heading = unit.clone();
+                heading.byte_end = unit.heading_end;
+                heading.kind = ChunkKind::Prose;
+                split_unit(markdown, heading, hard_cap, tokenizer, &mut pieces);
+                let mut content = unit;
+                content.byte_start = content.heading_end;
+                split_unit(markdown, content, hard_cap, tokenizer, &mut pieces);
+            } else {
+                split_unit(markdown, unit, hard_cap, tokenizer, &mut pieces);
+            }
+            pieces
         })
         .collect()
 }
 
-fn split_unit(markdown: &str, unit: Unit, hard_cap: usize, tokenizer: Tokenizer) -> Vec<Unit> {
-    // Splitting is the exceptional path: ordinary code fences and tables stay
-    // whole, but an unbounded single block must not create an unbounded chunk.
+fn split_unit(
+    markdown: &str,
+    unit: Unit,
+    hard_cap: usize,
+    tokenizer: Tokenizer,
+    pieces: &mut Vec<Unit>,
+) {
     let text = &markdown[unit.byte_start..unit.byte_end];
-    let mut ranges = Vec::new();
-    let mut piece_start = 0usize;
+    let mut emit = |start, end, token_count| {
+        pieces.push(Unit {
+            byte_start: unit.byte_start + start,
+            byte_end: unit.byte_start + end,
+            token_count,
+            ..unit.clone()
+        });
+    };
+    let count = count_tokens(text, tokenizer);
+    if count <= hard_cap {
+        emit(0, text.len(), count);
+        return;
+    }
+    let mut piece_start = 0;
     let mut piece_tokens = 0usize;
+    let mut flush = |start, end| {
+        split_token_span(text, start, end, hard_cap, tokenizer, &mut emit);
+    };
     for line in lines(text) {
         let line_tokens = count_tokens(line.text, tokenizer);
         if line_tokens > hard_cap {
-            if piece_start < line.start {
-                ranges.push((piece_start, line.start));
-            }
-            ranges.extend(
-                split_long_line(line.text, hard_cap, tokenizer)
-                    .into_iter()
-                    .map(|(start, end)| (line.start + start, line.start + end)),
-            );
+            flush(piece_start, line.start);
+            flush(line.start, line.end);
             piece_start = line.end;
             piece_tokens = 0;
-        } else if piece_start < line.start && piece_tokens + line_tokens > hard_cap {
-            ranges.push((piece_start, line.start));
+        } else if piece_tokens.saturating_add(line_tokens) > hard_cap {
+            flush(piece_start, line.start);
             piece_start = line.start;
             piece_tokens = line_tokens;
         } else {
             piece_tokens += line_tokens;
         }
     }
-    if piece_start < text.len() {
-        ranges.push((piece_start, text.len()));
-    }
-    if ranges.is_empty() {
-        ranges.push((0, text.len()));
-    }
-    ranges
-        .into_iter()
-        .filter(|(start, end)| end > start)
-        .map(|(start, end)| {
-            let byte_start = unit.byte_start + start;
-            let byte_end = unit.byte_start + end;
-            Unit {
-                byte_start,
-                byte_end,
-                heading_path: unit.heading_path.clone(),
-                kind: unit.kind,
-                token_count: count_tokens(&markdown[byte_start..byte_end], tokenizer),
-                protected_tokens: count_tokens(&markdown[byte_start..byte_end], tokenizer),
-                heading: unit.heading,
-            }
-        })
-        .collect()
+    flush(piece_start, text.len());
 }
 
-fn split_long_line(text: &str, hard_cap: usize, tokenizer: Tokenizer) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    let mut start = 0usize;
-    while start < text.len() {
-        let remaining = &text[start..];
-        if count_tokens(remaining, tokenizer) <= hard_cap {
-            ranges.push((start, text.len()));
-            break;
-        }
-        let (cut, _, _) = truncate_to_tokens(remaining, hard_cap, tokenizer);
-        let mut width = cut.len();
-        if width == 0 || width == remaining.len() {
-            // A pathological boundary choice must still make progress without
-            // cutting inside a Unicode scalar value.
-            width = remaining
-                .char_indices()
-                .nth(1)
-                .map(|(index, _)| index)
-                .unwrap_or(remaining.len());
-        }
-        ranges.push((start, start + width));
-        start += width;
+fn split_token_span(
+    text: &str,
+    start: usize,
+    end: usize,
+    cap: usize,
+    tokenizer: Tokenizer,
+    emit: &mut impl FnMut(usize, usize, usize),
+) {
+    if start == end {
+        return;
     }
-    ranges
+    let encoding = tokenizer.encoding();
+    let tokens = encoding.encode(&text[start..end]);
+    if tokens.len() <= cap {
+        emit(start, end, tokens.len());
+        return;
+    }
+    let (mut offset, mut piece_start) = (start, start);
+    for group in tokens.chunks(cap) {
+        offset += encoding.decode(group).len();
+        let mut boundary = offset;
+        while !text.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        fit_token_span(text, piece_start, boundary, cap, tokenizer, emit);
+        piece_start = boundary;
+    }
+}
+
+fn fit_token_span(
+    text: &str,
+    start: usize,
+    end: usize,
+    cap: usize,
+    tokenizer: Tokenizer,
+    emit: &mut impl FnMut(usize, usize, usize),
+) {
+    if start == end {
+        return;
+    }
+    let span = &text[start..end];
+    let count = count_tokens(span, tokenizer);
+    if count <= cap {
+        emit(start, end, count);
+    } else {
+        let mut mid = span.len() / 2;
+        while !span.is_char_boundary(mid) {
+            mid -= 1;
+        }
+        if mid == 0 {
+            mid = span.chars().next().expect("nonempty span").len_utf8();
+        }
+        // A scalar that costs more than the entire cap cannot form a chunk.
+        if mid < span.len() {
+            fit_token_span(text, start, start + mid, cap, tokenizer, emit);
+            fit_token_span(text, start + mid, end, cap, tokenizer, emit);
+        }
+    }
 }

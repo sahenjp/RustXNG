@@ -78,17 +78,39 @@ async fn extract_document_with_command(
         })?;
     let bytes = collect_output(&mut child, EXTRACT_TIMEOUT, MAX_OUTPUT_BYTES).await?;
     let text = String::from_utf8(bytes).map_err(|_| "PDF extractor returned invalid UTF-8")?;
-    let mut pages: Vec<String> = text.split('\x0c').map(clean_pdf_page).collect();
-    // pdftotext terminates the last page with a form feed, creating one
-    // trailing empty artifact; interior empty pages are real page boundaries.
-    while pages.last().is_some_and(|page| page.is_empty()) {
-        pages.pop();
-    }
-    if pages.is_empty() {
+    pdf_pages(&text, max_chars)
+}
+
+fn pdf_pages(extracted: &str, max_chars: usize) -> Result<PdfDocument, String> {
+    const SEPARATOR: &str = "\n\n\x0c\n\n";
+    if extracted.trim().is_empty() {
         return Err("PDF has no extractable text; scanned documents require OCR".into());
     }
-    let page_count = pages.len();
-    let text = crate::content::truncate(&pages.join("\n\n\x0c\n\n"), max_chars);
+    // Poppler writes a terminal form feed even when the final page is blank.
+    let extracted = extracted.strip_suffix('\x0c').unwrap_or(extracted);
+    let mut page_count = 0;
+    let mut remaining = max_chars;
+    let mut pages = Vec::new();
+    let mut text = String::new();
+    for page in extracted.split('\x0c') {
+        page_count += 1;
+        if remaining == 0 {
+            continue;
+        }
+        if page_count > 1 {
+            if remaining < SEPARATOR.len() {
+                remaining = 0;
+                continue;
+            }
+            remaining -= SEPARATOR.len();
+            text.push_str(SEPARATOR);
+        }
+        let page = clean_pdf_page(page);
+        let prefix = crate::content::utf8_prefix(&page, remaining);
+        remaining -= prefix.chars().count();
+        text.push_str(prefix);
+        pages.push(prefix.to_string());
+    }
     Ok(PdfDocument {
         pages,
         text,
@@ -157,6 +179,18 @@ async fn collect_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_limit_preserves_real_blank_pages_and_caps_the_joined_text() {
+        let pages = pdf_pages("一二三\x0c\x0c第四頁\x0c\x0c", 100).unwrap();
+        assert_eq!(pages.page_count, 4);
+        assert_eq!(pages.pages, ["一二三", "", "第四頁", ""]);
+        let clipped = pdf_pages("一二三\x0c第四頁\x0c\x0c", 10).unwrap();
+        assert_eq!(clipped.page_count, 3);
+        assert_eq!(clipped.pages, ["一二三", "第四"]);
+        assert_eq!(clipped.text, "一二三\n\n\x0c\n\n第四");
+        assert_eq!(clipped.text.chars().count(), 10);
+    }
 
     #[tokio::test]
     async fn missing_extractor_has_an_installation_error() {

@@ -1,17 +1,81 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Structured rendering of non-HTML text documents as Markdown.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::io::{self, Write};
 
+use serde::de::{self, DeserializeSeed, IgnoredAny, Visitor};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use super::{code_fence, utf8_prefix};
+
+const MAX_STRUCTURED_BYTES: usize = 1024 * 1024;
+const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+const MAX_FIELD_BYTES: usize = 4096;
+const MAX_RECORDS: usize = 200;
+const MAX_COLUMNS: usize = 32;
+const MAX_XML_ENTRIES: usize = 100;
+const MAX_XML_DEPTH: usize = 128;
+const MAX_JSON_NODES: usize = 8192;
 
 /// A Markdown rendering of a non-HTML document plus its extracted records.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct RenderedDocument {
     pub media_type: String,
     pub markdown: String,
-    pub records: Vec<serde_json::Value>,
+    pub records: Vec<Value>,
     pub truncated: bool,
+}
+
+struct Output {
+    text: String,
+    chars_left: usize,
+    truncated: bool,
+}
+
+impl Output {
+    fn new(max_chars: usize) -> Self {
+        Self {
+            text: String::new(),
+            chars_left: max_chars,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, text: &str) {
+        if self.truncated {
+            return;
+        }
+        let bounded = byte_prefix(text, MAX_OUTPUT_BYTES.saturating_sub(self.text.len()));
+        let prefix = utf8_prefix(bounded, self.chars_left);
+        self.chars_left -= prefix.chars().count();
+        self.text.push_str(prefix);
+        self.truncated = prefix.len() < text.len();
+    }
+}
+
+impl Write for Output {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let text = std::str::from_utf8(bytes).map_err(io::Error::other)?;
+        self.push(text);
+        if self.truncated {
+            return Err(io::Error::other("document output limit"));
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn byte_prefix(text: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// Renders a structured text document as Markdown, best-effort for malformed input.
@@ -22,20 +86,27 @@ pub fn render_document(media_type: &str, body: &str, max_chars: usize) -> Render
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let (markdown, records) = match media_type.as_str() {
-        "application/json" | "application/feed+json" => render_json(body),
-        _ if media_type.ends_with("+json") => render_json(body),
-        "text/csv" => render_delimited(body, ','),
-        "text/tab-separated-values" | "text/tsv" => render_delimited(body, '\t'),
-        "text/markdown" | "text/x-markdown" => (body.to_string(), Vec::new()),
-        "application/rss+xml" | "application/atom+xml" | "application/xml" | "text/xml" => {
-            render_xml(body)
+    let bounded = byte_prefix(body, MAX_STRUCTURED_BYTES);
+    let input_clipped = bounded.len() < body.len();
+    let mut output = Output::new(max_chars.saturating_add(1));
+    let (records, clipped) = match media_type.as_str() {
+        "application/json" => render_json(bounded, input_clipped, &mut output),
+        _ if media_type.ends_with("+json") => render_json(bounded, input_clipped, &mut output),
+        "text/csv" => render_delimited(bounded, ',', &mut output, input_clipped),
+        "text/tab-separated-values" | "text/tsv" => {
+            render_delimited(bounded, '\t', &mut output, input_clipped)
         }
-        _ if media_type.ends_with("+xml") => render_xml(body),
-        _ => (body.to_string(), Vec::new()),
+        "application/xml" | "text/xml" => render_xml(bounded, &mut output, input_clipped),
+        _ if media_type.ends_with("+xml") => render_xml(bounded, &mut output, input_clipped),
+        _ => {
+            output.push(body);
+            (Vec::new(), false)
+        }
     };
-    let truncated = markdown.chars().count() > max_chars;
-    let markdown = close_truncated_fence(crate::content::truncate_markdown(&markdown, max_chars));
+    let truncated = clipped
+        || output.truncated
+        || utf8_prefix(&output.text, max_chars).len() < output.text.len();
+    let markdown = super::finish_markdown(&output.text, max_chars, output.truncated);
     RenderedDocument {
         media_type,
         markdown,
@@ -44,32 +115,8 @@ pub fn render_document(media_type: &str, body: &str, max_chars: usize) -> Render
     }
 }
 
-fn close_truncated_fence(markdown: String) -> String {
-    let fence_len = markdown
-        .chars()
-        .take_while(|character| *character == '`')
-        .count();
-    if fence_len < 3 {
-        return markdown;
-    }
-    let fence = "`".repeat(fence_len);
-    let fences = markdown
-        .lines()
-        .filter(|line| line.starts_with(&fence))
-        .count();
-    if fences % 2 == 1 {
-        format!("{}\n{fence}", markdown.trim_end())
-    } else {
-        markdown
-    }
-}
-
 fn table_cell(value: &str) -> String {
-    value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace('|', "\\|")
+    super::normalise(value).replace('|', "\\|")
 }
 
 fn escape_inline(value: &str) -> String {
@@ -90,271 +137,498 @@ fn link_destination(value: &str) -> String {
         .replace(')', "%29")
 }
 
-fn fenced_code(language: &str, body: &str) -> String {
-    let longest = body
-        .split(|character: char| character != '`')
-        .map(str::len)
-        .max()
-        .unwrap_or(0);
-    let fence = "`".repeat((longest + 1).max(3));
-    format!("{fence}{language}\n{body}\n{fence}")
+fn push_fenced(language: &str, body: &str, output: &mut Output) {
+    let body = byte_prefix(body, MAX_OUTPUT_BYTES);
+    let body = utf8_prefix(body, output.chars_left);
+    let fence = code_fence(body);
+    output.push(&fence);
+    output.push(language);
+    output.push("\n");
+    output.push(body);
+    output.push("\n");
+    output.push(&fence);
 }
 
-fn render_json(body: &str) -> (String, Vec<serde_json::Value>) {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return (fenced_code("json", body.trim()), Vec::new());
+fn render_json(body: &str, input_clipped: bool, output: &mut Output) -> (Vec<Value>, bool) {
+    let mut budget = JsonBudget {
+        nodes: MAX_JSON_NODES,
+        clipped: false,
     };
-    let pretty = serde_json::to_string_pretty(&value).unwrap_or_else(|_| body.to_string());
-    let records = json_records(&value);
-    (fenced_code("json", &pretty), records)
+    let mut reader = serde_json::Deserializer::from_str(body);
+    let value = if input_clipped {
+        None
+    } else {
+        (&mut budget)
+            .deserialize(&mut reader)
+            .ok()
+            .filter(|_| reader.end().is_ok())
+    };
+    let Some(value) = value else {
+        push_fenced("json", body.trim(), output);
+        return (Vec::new(), input_clipped);
+    };
+    let mut pretty = Output::new(output.chars_left);
+    let _ = serde_json::to_writer_pretty(&mut pretty, &value);
+    push_fenced("json", &pretty.text, output);
+    (json_records(value), budget.clipped || pretty.truncated)
 }
 
-fn json_records(value: &serde_json::Value) -> Vec<serde_json::Value> {
-    match value {
-        serde_json::Value::Array(items) => items
-            .iter()
-            .filter(|item| item.is_object())
-            .take(200)
-            .cloned()
-            .collect(),
-        serde_json::Value::Object(map) => {
-            if let Some(items) = map.values().find_map(|value| {
-                value.as_array().filter(|items| {
-                    !items.is_empty() && items.iter().all(serde_json::Value::is_object)
-                })
-            }) {
-                return items.iter().take(200).cloned().collect();
+struct JsonBudget {
+    nodes: usize,
+    clipped: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for &mut JsonBudget {
+    type Value = Value;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        self.nodes -= 1;
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for &mut JsonBudget {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Value, E> {
+        let clipped = byte_prefix(value, MAX_FIELD_BYTES);
+        self.clipped |= clipped.len() < value.len();
+        Ok(clipped.into())
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while items.len() < MAX_RECORDS && self.nodes > 0 {
+            let Some(item) = seq.next_element_seed(&mut *self)? else {
+                return Ok(items.into());
+            };
+            items.push(item);
+        }
+        while seq.next_element::<IgnoredAny>()?.is_some() {
+            self.clipped = true;
+        }
+        Ok(items.into())
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut fields = Map::new();
+        let mut count = 0;
+        while let Some(key) = map.next_key::<String>()? {
+            if count < MAX_RECORDS && self.nodes > 0 && key.len() <= MAX_FIELD_BYTES {
+                fields.insert(key, map.next_value_seed(&mut *self)?);
+            } else {
+                self.clipped = true;
+                map.next_value::<IgnoredAny>()?;
             }
-            vec![serde_json::Value::Object(map.clone())]
+            count += 1;
+        }
+        Ok(fields.into())
+    }
+}
+
+fn json_records(value: Value) -> Vec<Value> {
+    match value {
+        Value::Array(items) => items.into_iter().filter(Value::is_object).collect(),
+        Value::Object(mut map) => {
+            let record_key = map.iter().find_map(|(key, value)| {
+                value
+                    .as_array()
+                    .filter(|items| !items.is_empty() && items.iter().all(Value::is_object))
+                    .map(|_| key.clone())
+            });
+            if let Some(key) = record_key
+                && let Some(Value::Array(items)) = map.remove(&key)
+            {
+                return items;
+            }
+            vec![Value::Object(map)]
         }
         _ => Vec::new(),
     }
 }
 
-fn render_delimited(body: &str, delimiter: char) -> (String, Vec<serde_json::Value>) {
-    let rows = parse_delimited(body, delimiter);
-    if rows.is_empty() {
-        return (String::new(), Vec::new());
-    }
-    let width = rows.iter().map(Vec::len).max().unwrap_or(0).min(32);
-    if width == 0 {
-        return (String::new(), Vec::new());
-    }
-    let headers: Vec<String> = rows[0]
-        .iter()
-        .take(width)
-        .enumerate()
-        .map(|(index, value)| {
-            let value = value.trim();
-            if value.is_empty() {
-                format!("column_{}", index + 1)
-            } else {
-                table_cell(value)
+fn render_delimited(
+    body: &str,
+    delimiter: char,
+    output: &mut Output,
+    input_clipped: bool,
+) -> (Vec<Value>, bool) {
+    let (rows, truncated) = parse_delimited(body, delimiter);
+    let truncated = truncated || input_clipped;
+    let Some(first) = rows.first() else {
+        return (Vec::new(), truncated);
+    };
+    let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let mut used = HashSet::new();
+    let headers: Vec<String> = (0..width)
+        .map(|index| {
+            let label = first
+                .get(index)
+                .map(|cell| super::normalise(cell))
+                .filter(|cell| !cell.is_empty())
+                .unwrap_or_else(|| format!("column_{}", index + 1));
+            let mut header = label.clone();
+            let mut suffix = 2;
+            while !used.insert(header.clone()) {
+                header = format!("{label}_{suffix}");
+                suffix += 1;
             }
+            header
         })
         .collect();
-    let mut records = Vec::new();
-    let mut lines = vec![
-        format!("| {} |", headers.join(" | ")),
-        format!("|{}", " --- |".repeat(width)),
-    ];
-    for row in rows.iter().skip(1).take(200) {
-        let mut cells: Vec<String> = row
-            .iter()
-            .take(width)
-            .map(|cell| table_cell(cell))
-            .collect();
-        cells.resize(width, String::new());
-        lines.push(format!("| {} |", cells.join(" | ")));
-        let record: BTreeMap<String, String> = headers
-            .iter()
-            .cloned()
-            .zip(row.iter().cloned().chain(std::iter::repeat(String::new())))
-            .take(width)
-            .collect();
-        records.push(serde_json::to_value(record).unwrap_or(serde_json::Value::Null));
-    }
-    (lines.join("\n"), records)
+    push_table_row(headers.iter().map(String::as_str), output);
+    output.push(&format!("\n|{}", " --- |".repeat(width)));
+    let records = rows
+        .into_iter()
+        .skip(1)
+        .map(|mut row| {
+            row.resize(width, String::new());
+            if !output.truncated {
+                output.push("\n");
+                push_table_row(row.iter().map(String::as_str), output);
+            }
+            Value::Object(
+                headers
+                    .iter()
+                    .cloned()
+                    .zip(row.into_iter().map(Value::String))
+                    .collect(),
+            )
+        })
+        .collect();
+    (records, truncated)
 }
 
-fn parse_delimited(body: &str, delimiter: char) -> Vec<Vec<String>> {
+fn push_table_row<'a>(cells: impl Iterator<Item = &'a str>, output: &mut Output) {
+    output.push("|");
+    for cell in cells {
+        if output.truncated {
+            break;
+        }
+        output.push(" ");
+        output.push(&table_cell(cell));
+        output.push(" |");
+    }
+}
+
+fn parse_delimited(body: &str, delimiter: char) -> (Vec<Vec<String>>, bool) {
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut cell = String::new();
+    let mut truncated = false;
     let mut quoted = false;
+    let mut at_start = true;
+    let mut field_clipped = false;
+    let mut column = 0;
     let mut chars = body.chars().peekable();
-    while let Some(character) = chars.next() {
-        if quoted {
-            if character == '"' {
-                if chars.peek() == Some(&'"') {
-                    cell.push('"');
-                    chars.next();
-                } else {
-                    quoted = false;
-                }
-            } else {
-                cell.push(character);
-            }
-            continue;
-        }
-        match character {
-            '"' if cell.is_empty() => quoted = true,
-            c if c == delimiter => {
-                row.push(cell.trim().to_string());
-                cell.clear();
-            }
-            '\n' => {
-                row.push(cell.trim_end_matches('\r').trim().to_string());
-                cell.clear();
-                if !row.iter().all(String::is_empty) {
-                    rows.push(std::mem::take(&mut row));
-                } else {
-                    row.clear();
-                }
-            }
-            _ => cell.push(character),
-        }
-    }
-    row.push(cell.trim().to_string());
-    if !row.iter().all(String::is_empty) {
-        rows.push(row);
-    }
-    rows
-}
-
-fn render_xml(body: &str) -> (String, Vec<serde_json::Value>) {
-    let entries = xml_entries(body);
-    if entries.is_empty() {
-        return (fenced_code("xml", body.trim()), Vec::new());
-    }
-    let mut lines = Vec::new();
-    let mut records = Vec::new();
-    for (index, entry) in entries.iter().take(100).enumerate() {
-        let title = entry
-            .get("title")
-            .cloned()
-            .unwrap_or_else(|| format!("Entry {}", index + 1));
-        lines.push(format!("## {}", escape_inline(&title)));
-        if let Some(link) = entry.get("link").filter(|link| !link.is_empty()) {
-            lines.push(format!("[link]({})", link_destination(link)));
-        }
-        for (key, value) in entry {
-            if matches!(key.as_str(), "title" | "link") || value.is_empty() {
+    while let Some(mut character) = chars.next() {
+        if quoted && character == '"' {
+            if chars.next_if_eq(&'"').is_none() {
+                quoted = false;
                 continue;
             }
-            lines.push(format!("- **{key}**: {value}"));
+            character = '"';
+        } else if !quoted {
+            if character == '"' && at_start {
+                quoted = true;
+                at_start = false;
+                continue;
+            }
+            if character == delimiter || character == '\n' {
+                if column < MAX_COLUMNS {
+                    row.push(cell.trim().to_string());
+                }
+                cell.clear();
+                field_clipped = false;
+                at_start = true;
+                if character == delimiter {
+                    column += 1;
+                    truncated |= column >= MAX_COLUMNS;
+                } else {
+                    column = 0;
+                    if row.iter().any(|cell| !cell.is_empty()) {
+                        if rows.len() > MAX_RECORDS {
+                            return (rows, true);
+                        }
+                        rows.push(std::mem::take(&mut row));
+                    }
+                    row.clear();
+                }
+                continue;
+            }
         }
-        lines.push(String::new());
-        records.push(serde_json::to_value(entry).unwrap_or(serde_json::Value::Null));
+        at_start = false;
+        if column < MAX_COLUMNS && !field_clipped {
+            if cell.len() + character.len_utf8() <= MAX_FIELD_BYTES {
+                cell.push(character);
+            } else {
+                truncated = true;
+                field_clipped = true;
+            }
+        }
     }
-    (lines.join("\n").trim_end().to_string(), records)
+    if column < MAX_COLUMNS {
+        row.push(cell.trim().to_string());
+    }
+    if row.iter().any(|cell| !cell.is_empty()) {
+        if rows.len() > MAX_RECORDS {
+            truncated = true;
+        } else {
+            rows.push(row);
+        }
+    }
+    (rows, truncated)
 }
 
-/// Extract RSS `item` and Atom `entry` elements with their simple child fields.
-fn xml_entries(body: &str) -> Vec<BTreeMap<String, String>> {
+fn render_xml(body: &str, output: &mut Output, input_clipped: bool) -> (Vec<Value>, bool) {
+    let (entries, truncated) = xml_entries(body);
+    let truncated = truncated || input_clipped;
+    if entries.is_empty() {
+        push_fenced("xml", body.trim(), output);
+    }
+    let records = entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            if !output.truncated {
+                if index > 0 {
+                    output.push("\n\n");
+                }
+                let title = entry.get("title").map(String::as_str);
+                let fallback;
+                let title = if let Some(title) = title {
+                    title
+                } else {
+                    fallback = format!("Entry {}", index + 1);
+                    &fallback
+                };
+                output.push(&format!("## {}", escape_inline(title)));
+                if let Some(link) = entry.get("link") {
+                    output.push(&format!("\n[link]({})", link_destination(link)));
+                }
+                for (key, value) in &entry {
+                    if output.truncated {
+                        break;
+                    }
+                    if !matches!(*key, "title" | "link") && !value.is_empty() {
+                        output.push(&format!("\n- **{key}**: {value}"));
+                    }
+                }
+            }
+            Value::Object(
+                entry
+                    .into_iter()
+                    .map(|(key, value)| (key.into(), value.into()))
+                    .collect(),
+            )
+        })
+        .collect();
+    (records, truncated)
+}
+
+type XmlEntry = BTreeMap<&'static str, String>;
+
+struct XmlField {
+    name: &'static str,
+    depth: usize,
+    text: String,
+    clipped: bool,
+}
+
+impl XmlField {
+    fn push(&mut self, value: &str) {
+        if !self.clipped {
+            let prefix = byte_prefix(value, MAX_FIELD_BYTES - self.text.len());
+            self.text.push_str(prefix);
+            self.clipped = prefix.len() < value.len();
+        }
+    }
+}
+
+fn xml_entries(body: &str) -> (Vec<XmlEntry>, bool) {
     use quick_xml::events::Event;
 
     let mut reader = quick_xml::Reader::from_str(body);
-    reader.config_mut().trim_text(true);
     let mut entries = Vec::new();
-    let mut entry: Option<BTreeMap<String, String>> = None;
-    let mut field: Option<String> = None;
-    let mut text = String::new();
-    let mut buffer = Vec::new();
+    let mut entry: Option<(usize, XmlEntry)> = None;
+    let mut field: Option<XmlField> = None;
+    let mut depth = 0;
+    let mut clipped = false;
     loop {
-        match reader.read_event_into(&mut buffer) {
+        match reader.read_event() {
             Ok(Event::Start(start)) => {
-                let name = start.local_name().as_ref().to_ascii_lowercase();
-                if matches!(name.as_str(), "item" | "entry") {
-                    entry = Some(BTreeMap::new());
-                } else if name == "link" {
-                    capture_link_attributes(&start, entry.as_mut());
-                    if entry.is_some() {
-                        field = Some(name);
-                        text.clear();
+                depth += 1;
+                if depth > MAX_XML_DEPTH {
+                    return (entries, true);
+                }
+                let local = start.local_name();
+                let name = local.as_ref();
+                if entry.is_none() && is_xml_entry(name) {
+                    if entries.len() == MAX_XML_ENTRIES {
+                        return (entries, true);
                     }
-                } else if entry.is_some()
-                    && let Some(field_name) = simple_xml_field(&name)
+                    entry = Some((depth, BTreeMap::new()));
+                } else if let Some((entry_depth, entry)) = &mut entry
+                    && depth == *entry_depth + 1
+                    && let Some(name) = simple_xml_field(name)
                 {
-                    field = Some(field_name.to_string());
-                    text.clear();
+                    let has_href =
+                        name == "link" && capture_link_attributes(&start, entry, &mut clipped);
+                    if !has_href {
+                        field = Some(XmlField {
+                            name,
+                            depth,
+                            text: String::new(),
+                            clipped: false,
+                        });
+                    }
                 }
             }
             Ok(Event::Empty(empty)) => {
-                if empty.local_name().as_ref().eq_ignore_ascii_case("link") {
-                    capture_link_attributes(&empty, entry.as_mut());
+                let local = empty.local_name();
+                if let Some((entry_depth, entry)) = &mut entry {
+                    if depth == *entry_depth && local.as_ref().eq_ignore_ascii_case("link") {
+                        capture_link_attributes(&empty, entry, &mut clipped);
+                    }
+                } else if is_xml_entry(local.as_ref()) {
+                    if entries.len() == MAX_XML_ENTRIES {
+                        return (entries, true);
+                    }
+                    entries.push(BTreeMap::new());
                 }
             }
-            Ok(Event::Text(value)) if field.is_some() => {
-                text.push_str(&crate::engine::util::decode_entities(&value.into_inner()));
-            }
-            Ok(Event::CData(value)) if field.is_some() => {
-                text.push_str(&crate::engine::util::decode_entities(&value.into_inner()));
-            }
-            Ok(Event::End(end)) => {
-                let name = end.local_name().as_ref().to_ascii_lowercase();
-                if matches!(name.as_str(), "item" | "entry") {
-                    if let Some(entry) = entry.take() {
-                        entries.push(entry);
-                    }
-                } else if field.as_deref() == simple_xml_field(&name) {
-                    if let (Some(entry), Some(field_name)) = (entry.as_mut(), field.as_deref()) {
-                        entry.insert(field_name.to_string(), crate::content::normalise(&text));
-                    }
-                    field = None;
-                    text.clear();
+            Ok(Event::Text(value)) => {
+                if let Some(field) = &mut field {
+                    field.push(value.as_ref());
                 }
             }
-            Ok(Event::Eof) => break,
-            Err(_) => break,
+            Ok(Event::CData(value)) => {
+                if let Some(field) = &mut field {
+                    field.push(value.as_ref());
+                }
+            }
+            Ok(Event::GeneralRef(reference)) => {
+                if let Some(field) = &mut field {
+                    if let Ok(Some(ch)) = reference.resolve_char_ref() {
+                        field.push(ch.encode_utf8(&mut [0; 4]));
+                    } else {
+                        let name = reference.as_ref();
+                        if let Some(value) = quick_xml::escape::resolve_xml_entity(name) {
+                            field.push(value);
+                        } else {
+                            field.push("&");
+                            field.push(name);
+                            field.push(";");
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(_)) => {
+                if field.as_ref().is_some_and(|field| field.depth == depth)
+                    && let Some(field) = field.take()
+                    && let Some((_, entry)) = &mut entry
+                {
+                    clipped |= field.clipped;
+                    let text = super::normalise(&field.text);
+                    if !text.is_empty() {
+                        entry.insert(field.name, text);
+                    }
+                }
+                if entry
+                    .as_ref()
+                    .is_some_and(|(entry_depth, _)| *entry_depth == depth)
+                    && let Some((_, entry)) = entry.take()
+                {
+                    entries.push(entry);
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
-        buffer.clear();
     }
-    entries
+    (entries, clipped)
+}
+
+fn is_xml_entry(name: &str) -> bool {
+    name.eq_ignore_ascii_case("item") || name.eq_ignore_ascii_case("entry")
 }
 
 fn capture_link_attributes(
     element: &quick_xml::events::BytesStart<'_>,
-    entry: Option<&mut BTreeMap<String, String>>,
-) {
-    let Some(entry) = entry else {
-        return;
-    };
+    entry: &mut XmlEntry,
+    clipped: &mut bool,
+) -> bool {
     let mut href = None;
-    let mut rel = String::new();
+    let mut alternate = true;
     for attribute in element.attributes().flatten() {
+        let key = attribute.key.local_name();
+        if !matches!(key.as_ref(), "href" | "rel") {
+            continue;
+        }
+        if attribute.value.len() > MAX_FIELD_BYTES {
+            *clipped = true;
+            continue;
+        }
         let value = attribute
             .normalized_value(quick_xml::XmlVersion::Explicit1_0)
-            .unwrap_or_default()
-            .into_owned();
-        match attribute.key.local_name().as_ref() {
-            "href" => href = Some(value),
-            "rel" => rel = value.to_ascii_lowercase(),
-            _ => {}
+            .unwrap_or_default();
+        if key.as_ref() == "href" {
+            href = Some(value.into_owned());
+        } else {
+            alternate = value.is_empty()
+                || value
+                    .split_whitespace()
+                    .any(|part| part.eq_ignore_ascii_case("alternate"));
         }
     }
     let Some(href) = href.filter(|href| !href.is_empty()) else {
-        return;
+        return false;
     };
-    // Atom defaults a missing rel to `alternate`; self links never replace it.
-    if rel.is_empty() || rel.split_whitespace().any(|part| part == "alternate") {
-        entry.insert("link".into(), href);
+    if alternate {
+        entry.insert("link", href);
     } else {
-        entry.entry("link".into()).or_insert(href);
+        entry.entry("link").or_insert(href);
     }
+    true
 }
 
 fn simple_xml_field(name: &str) -> Option<&'static str> {
-    match name {
+    if name.len() > "description".len() {
+        return None;
+    }
+    match name.to_ascii_lowercase().as_str() {
         "title" => Some("title"),
         "link" => Some("link"),
         "description" => Some("description"),
         "summary" => Some("summary"),
         "content" | "encoded" => Some("content"),
-        "published" => Some("published"),
+        "published" | "pubdate" => Some("published"),
         "updated" => Some("updated"),
-        "pubdate" => Some("published"),
         "author" => Some("author"),
         "guid" | "id" => Some("id"),
         "category" => Some("category"),

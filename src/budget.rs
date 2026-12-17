@@ -16,7 +16,7 @@ pub enum Tokenizer {
 }
 
 /// Backwards-compatible name used by the MCP surface.
-pub type PayloadTokenizer = Tokenizer;
+pub use Tokenizer as PayloadTokenizer;
 
 impl Tokenizer {
     fn name(self) -> &'static str {
@@ -26,7 +26,7 @@ impl Tokenizer {
         }
     }
 
-    fn encoding(self) -> &'static tiktoken::CoreBpe {
+    pub(crate) fn encoding(self) -> &'static tiktoken::CoreBpe {
         // get_encoding uses bundled ranks and caches the tokenizer. Treat web
         // text that resembles special tokens as ordinary text, never controls.
         tiktoken::get_encoding(self.name()).expect("supported bundled encoding")
