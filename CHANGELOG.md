@@ -3,6 +3,14 @@
 
 このファイルの形式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に従います。バージョニング方針は本文末尾の「セマンティックバージョニング」を参照してください。
 
+## [0.70.1](https://github.com/sahenjp/RustXNG/compare/v0.70.0...v0.70.1) (2026-12-18)
+
+### Bug Fixes
+
+* **SDKs & Rust client:** Fixed `POST /research` and streaming `POST /research` JSON payload serialization across the Rust client (`src/client.rs`), Python SDK (`sdk/python/`), and TypeScript SDK (`sdk/typescript/`) to send `question` (matching `ResearchRequest` and `docs/openapi.yaml`) while keeping `q` on `GET /research`. Added a live-router integration test verifying GET, POST `depth=2`, and SSE streaming end-to-end.
+* **Clean-profile & evidence invariants:** Enforced `Searcher::is_local_only()` (covering both `SearchMode::LocalOnly` and engine-free `--profile clean` instances) inside `ResearchExecutor` so no outbound page fetches, site maps, or LLM calls run at any depth. Rebuilt budgeted `/search?include_evidence=1&max_tokens=...` evidence bundles from the retained result text so every verified quote span matches the returned text.
+* **Page cache & async runtime:** Restricted redirected session-cache storage strictly to `hops > 0` with per-key invalidation epoch checks against stale out-of-order restores, moved PDF Markdown chunking off Tokio async workers via `spawn_blocking`, bounded concurrency test waits, and documented the 128-document evidence bound and LLM request accounting in `docs/openapi.yaml`.
+
 ## [0.70.0](https://github.com/sahenjp/RustXNG/compare/v0.60.1...v0.70.0) (2026-12-18)
 
 ### Features
