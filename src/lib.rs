@@ -34,6 +34,7 @@ pub mod deep_research;
 pub mod diagnostics;
 pub mod engine;
 pub mod engines;
+pub mod evidence;
 pub mod external_bangs;
 pub mod extract;
 pub mod fetch;
