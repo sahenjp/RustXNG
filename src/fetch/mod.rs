@@ -37,6 +37,9 @@ pub struct FetchedPage {
     pub status: Option<String>,
     /// Optional short reader message behind [`FetchedPage::status`].
     pub error: Option<String>,
+    /// When the page left its origin or was last revalidated (RFC 3339 UTC).
+    /// [`PageReader`] fills it in for sources that leave it empty.
+    pub fetched_at: Option<String>,
 }
 
 /// An object-safe page source. The direct fetcher lives in [`direct`]; this

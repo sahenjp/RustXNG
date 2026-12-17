@@ -35,6 +35,11 @@ import time
 import unittest
 from pathlib import Path
 
+# Loading this file by path does not put its directory on the module path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from smoke_agent_setup import KNOWN_URL, FakeMwmbl  # noqa: E402
+
 JSONRPC_VERSION = "2.0"
 PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_PROTOCOL_VERSIONS = (PROTOCOL_VERSION, "2025-03-26")
@@ -544,18 +549,27 @@ class HttpClient:
             connection.close()
 
 
+def sse_frame_message(lines: list[str]):
+    """The JSON-RPC message of one SSE frame; None when it carries none.
+
+    Streamable HTTP servers may prime a stream with an event whose `data:` is
+    empty, so that a client can resume before the first message.
+    """
+    payloads = [line[len("data:") :].strip() for line in lines if line.startswith("data:")]
+    data = "\n".join(payloads)
+    return json.loads(data) if data.strip() else None
+
+
 def parse_rpc_body(headers: dict, text: str):
     """The JSON-RPC message in a response, from either framing the spec allows."""
     content_type = headers.get("content-type", "")
     if "text/event-stream" in content_type:
-        payloads = [
-            line[len("data:") :].strip()
-            for line in text.splitlines()
-            if line.startswith("data:")
-        ]
-        if not payloads:
-            raise AssertionError(f"event stream carried no data line: {text!r}")
-        return json.loads(payloads[-1])
+        frames = re.split(r"\n{2,}", _SSE_TERMINATOR.sub("\n", text))
+        messages = [sse_frame_message(frame.split("\n")) for frame in frames]
+        messages = [message for message in messages if message is not None]
+        if not messages:
+            raise AssertionError(f"event stream carried no message: {text!r}")
+        return messages[-1]
     return json.loads(text)
 
 
@@ -600,11 +614,8 @@ class SseReplyReader:
     def _consume_line(self, line: str):
         if line == "":
             lines, self.frame_lines = self.frame_lines, []
-            payloads = [item[len("data:") :].strip() for item in lines if item.startswith("data:")]
-            if not payloads:
-                return None
-            message = json.loads("\n".join(payloads))
-            if message.get("id") == self.expected_id:
+            message = sse_frame_message(lines)
+            if message is not None and message.get("id") == self.expected_id:
                 return message
             return None
         self.frame_lines.append(line)
@@ -742,8 +753,8 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
-def write_settings(path: str, port: int, http_enabled: bool) -> None:
-    """An isolated settings file: no engines, no local index, no limiter."""
+def write_settings(path: str, port: int, http_enabled: bool, api_url: str | None = None) -> None:
+    """An isolated settings file: at most one loopback engine and no limiter."""
     lines = [
         "use_default_settings = false",
         "",
@@ -765,6 +776,16 @@ def write_settings(path: str, port: int, http_enabled: bool) -> None:
         f'auth_token = "{AUTH_TOKEN}"',
         "",
     ]
+    if api_url is not None:
+        lines += [
+            "[[engines]]",
+            'name = "mwmbl"',
+            'engine = "mwmbl"',
+            'shortcut = "mwm"',
+            f'base_url = "{api_url}"',
+            "disabled = false",
+            "",
+        ]
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write("\n".join(lines))
 
@@ -772,12 +793,12 @@ def write_settings(path: str, port: int, http_enabled: bool) -> None:
 class LiveServer:
     """A `rustxng` HTTP listener on a free port, stopped on exit."""
 
-    def __init__(self, binary: str, workdir: str, port: int) -> None:
+    def __init__(self, binary: str, workdir: str, port: int, api_url: str) -> None:
         self.binary = binary
         self.port = port
         self.workdir = workdir
         self.settings = os.path.join(workdir, f"settings-{port}.toml")
-        write_settings(self.settings, port, http_enabled=True)
+        write_settings(self.settings, port, http_enabled=True, api_url=api_url)
         self.log = open(os.path.join(workdir, f"server-{port}.log"), "wb")
         try:
             self.process = subprocess.Popen(
@@ -835,7 +856,9 @@ class LiveServer:
         self.log.close()
 
 
-def start_live_server(binary: str, workdir: str, attempts: int = PORT_BIND_ATTEMPTS) -> LiveServer:
+def start_live_server(
+    binary: str, workdir: str, api_url: str, attempts: int = PORT_BIND_ATTEMPTS
+) -> LiveServer:
     """Start a listener, retrying only fast port-bind conflicts.
 
     A startup death (usually the race between picking a free port and binding
@@ -843,7 +866,7 @@ def start_live_server(binary: str, workdir: str, attempts: int = PORT_BIND_ATTEM
     broken binary does not burn the full startup timeout per attempt.
     """
     for _attempt in range(attempts):
-        server = LiveServer(binary, workdir, free_port())
+        server = LiveServer(binary, workdir, free_port(), api_url)
         try:
             server.wait_until_ready()
         except AssertionError as error:
@@ -1114,6 +1137,21 @@ class StreamableHttpTests(unittest.TestCase):
         reply = reader.feed('\ndata: {"id": 7, "result": {}}\n\n')
         self.assertEqual(reply, {"id": 7, "result": {}})
 
+    def test_empty_priming_and_keepalive_frames_are_skipped(self) -> None:
+        stream = (
+            "data:\nid: 0/0\nretry: 3000\n\n"
+            ": keep-alive\n\n"
+            "data: \n\n"
+            'id: 1/0\ndata: {"id": 7, "result": {}}\n\n'
+        )
+        reader = SseReplyReader(7)
+        replies = [reply for char in stream if (reply := reader.feed(char)) is not None]
+        self.assertEqual(replies, [{"id": 7, "result": {}}])
+        headers = {"content-type": "text/event-stream"}
+        self.assertEqual(parse_rpc_body(headers, stream), {"id": 7, "result": {}})
+        with self.assertRaises(AssertionError):
+            parse_rpc_body(headers, "data:\n\n")
+
 
 # ---------------------------------------------------------------------------
 # Tests: the same assertions against a live binary
@@ -1192,7 +1230,8 @@ class LiveStreamableHttpTests(unittest.TestCase):
             raise unittest.SkipTest("RUSTXNG_BIN is not set; build with `cargo build --bin rustxng`")
         cls.workdir = tempfile.mkdtemp(prefix="rustxng-mcp-http-")
         cls.addClassCleanup(shutil.rmtree, cls.workdir, ignore_errors=True)
-        cls.server = start_live_server(cls.binary, cls.workdir)
+        engine = cls.enterClassContext(FakeMwmbl())
+        cls.server = start_live_server(cls.binary, cls.workdir, engine.api_url)
         # Registered immediately: even a later failure in setUpClass stops
         # the process and closes the log handle.
         cls.addClassCleanup(cls.server.__exit__, None, None, None)
@@ -1265,6 +1304,8 @@ class LiveStreamableHttpTests(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(reply["result"]["structuredContent"]["query"], "rust")
+        urls = [item["url"] for item in reply["result"]["structuredContent"]["results"]]
+        self.assertIn(KNOWN_URL, urls)
 
 
 def main(argv: list[str] | None = None) -> int:

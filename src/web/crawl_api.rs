@@ -989,6 +989,7 @@ pub async fn crawl(
         Ok(parsed) => parsed,
         Err(message) => return error(StatusCode::BAD_REQUEST, &message),
     };
+    let chunking = Chunking::new(None, None, tokenizer);
     let bounds = CrawlBounds {
         limit: params
             .limit
@@ -1001,8 +1002,7 @@ pub async fn crawl(
             .clamp(1, MAX_PAGE_CHARS),
         include_links: flag_enabled(&params.include_links),
         include_records: flag_enabled(&params.include_records),
-        chunking: flag_enabled(&params.include_chunks)
-            .then(|| Chunking::new(None, None, tokenizer)),
+        chunking: flag_enabled(&params.include_chunks).then_some(chunking),
         include,
         exclude,
         language,
@@ -1011,7 +1011,7 @@ pub async fn crawl(
     match crawl_site(&state.searcher.page_reader, &seed, &bounds).await {
         Ok(mut report) => {
             let pages = std::mem::take(&mut report.pages);
-            budgeted_response(pages, 0, budget, move |pages, cut| {
+            budgeted_response(pages, 0, budget, chunking, move |pages, cut| {
                 budgeted_report(&report, pages, cut)
             })
             .await

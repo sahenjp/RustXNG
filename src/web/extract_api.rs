@@ -79,6 +79,20 @@ pub(crate) fn flag_enabled(flag: &Option<String>) -> bool {
     )
 }
 
+/// Parses a boolean parameter that must not silently ignore a typo.
+pub(crate) fn strict_flag(name: &str, value: Option<&str>) -> Result<bool, String> {
+    match value
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("1" | "true" | "yes" | "on") => Ok(true),
+        None | Some("" | "0" | "false" | "no" | "off") => Ok(false),
+        Some(_) => Err(format!(
+            "{name} must be 1, true, yes, on, 0, false, no or off"
+        )),
+    }
+}
+
 /// `GET /map`: the URLs a site declares, without crawling it.
 pub async fn map(
     State(state): State<AppState>,

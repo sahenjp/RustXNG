@@ -720,7 +720,7 @@ paths:
           schema: { type: string, enum: ['0', '1', 'true', 'false', 'on', 'off', 'yes', 'no'] }
           description: |
             1 で JSON に evidence を加える。返却した結果の本文（include_raw_content=1 のとき）か
-            スニペットから、LLM を使わずに引用・独立性・食い違いをまとめる。html/csv/rss では無視する。
+            スニペットから、LLM を使わずに引用・独立性・食い違いをまとめる。html/csv/rss では無視するが、どの形式でも未知の値は 400。
         - $ref: '#/components/parameters/Tokenizer'
         - $ref: '#/components/parameters/MaxTokens'
       responses:
@@ -730,7 +730,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/SearchResponse' }
         '400':
-          description: 入力不正（format 不正、q 空、q 過長、pageno 超過、timeout_limit 不正、mode 不正、tokenizer/max_tokens 不正、engine エラー）
+          description: 入力不正（format 不正、q 空、q 過長、pageno 超過、timeout_limit 不正、mode 不正、tokenizer/max_tokens/include_evidence 不正、engine エラー）
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

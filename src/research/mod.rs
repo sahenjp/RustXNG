@@ -21,6 +21,7 @@ use std::time::Duration;
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 
+pub(crate) use budget::report_json;
 pub use budget::{CancelHandle, CancelToken, ResearchBudget, StopReason};
 pub use executor::execute;
 pub(crate) use executor::execute_with_progress;
@@ -127,6 +128,12 @@ pub struct ResearchReport {
     /// Checks of the `[n]` citations in `report`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub citation_checks: Vec<CitationCheck>,
+}
+
+/// Whether a run timed out before gathering anything, which is an error
+/// rather than a partial report.
+pub(crate) fn timed_out_empty(report: &ResearchReport, has_progress: bool) -> bool {
+    !has_progress && report.stop_reason.as_deref() == Some(StopReason::Timeout.as_str())
 }
 
 /// Wire format of a streamed run.
@@ -249,7 +256,7 @@ impl ResearchRequest {
     }
 }
 
-fn check_query_length(text: &str) -> Result<(), String> {
+pub(crate) fn check_query_length(text: &str) -> Result<(), String> {
     if text.chars().nth(MAX_QUERY_CHARS).is_some() {
         return Err(format!(
             "query is too long: the limit is {MAX_QUERY_CHARS} characters"
@@ -341,5 +348,16 @@ mod tests {
         })
         .unwrap();
         assert_eq!(options.queries.unwrap(), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_timeout_uses_progress_before_trimming() {
+        let report = ResearchReport {
+            stop_reason: Some("timeout".into()),
+            stages_completed: 2,
+            ..ResearchReport::default()
+        };
+        assert!(timed_out_empty(&report, false));
+        assert!(!timed_out_empty(&report, true));
     }
 }

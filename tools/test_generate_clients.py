@@ -11,12 +11,16 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import http.server
 import io
+import json
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.parse
 from pathlib import Path
 from types import ModuleType
 
@@ -134,6 +138,142 @@ def exec_module(source: str, name: str) -> ModuleType:
     finally:
         del sys.modules[name]
     return module
+
+
+REPORT = {
+    "question": "q",
+    "queries": ["q"],
+    "sources": [],
+    "report": None,
+    "llm_used": False,
+    "elapsed_ms": 1,
+}
+EVENTS = [
+    {"type": "query", "stage": 1, "query": "所有権\u2028q"},
+    {"type": "done", "report": REPORT},
+]
+
+
+class FakeResearch:
+    """A loopback `/research` answering with JSON, SSE or NDJSON like the server."""
+
+    def __init__(self) -> None:
+        self.always_stream = False
+        owner = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 (stdlib API)
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                self.answer({name: values[0] for name, values in query.items()})
+
+            def do_POST(self) -> None:  # noqa: N802 (stdlib API)
+                length = int(self.headers.get("Content-Length", "0"))
+                self.answer(json.loads(self.rfile.read(length)))
+
+            def answer(self, asked: dict) -> None:
+                events = [json.dumps(event, ensure_ascii=False) for event in EVENTS]
+                if asked.get("stream_format") == "ndjson" or owner.always_stream:
+                    kind, text = "application/x-ndjson", "".join(f"{e}\n" for e in events)
+                elif asked.get("stream"):
+                    frames = [f"event: x\ndata: {event}\n\n" for event in events]
+                    kind, text = "text/event-stream", "data:\n\n:\n\n" + "".join(frames)
+                else:
+                    kind, text = "application/json", json.dumps(REPORT)
+                body = text.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def __enter__(self) -> FakeResearch:
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+
+class StreamingClientTests(unittest.TestCase):
+    """JSON methods never meet an event stream; `*_stream` methods parse it."""
+
+    def setUp(self) -> None:
+        self.fake = self.enterContext(FakeResearch())
+
+    def test_python_separates_json_from_event_streams(self) -> None:
+        module = exec_module(PYTHON_CLIENT, "streaming_client")
+        client = module.RustxngClient(self.fake.url)
+        for report in (client.get_research(q="q"), client.post_research({"question": "q"})):
+            self.assertIsInstance(report, module.ResearchReport)
+            self.assertEqual(report.question, "q")
+        for stream_format in (None, "sse", "ndjson"):
+            events = client.get_research_stream(q="q", stream_format=stream_format)
+            self.assertEqual(list(events), EVENTS, stream_format)
+            body = {"question": "q"}
+            if stream_format:
+                body["stream_format"] = stream_format
+            self.assertEqual(list(client.post_research_stream(body)), EVENTS, stream_format)
+
+        for name in ("stream", "stream_format"):
+            with self.assertRaises(TypeError):
+                client.get_research(q="q", **{name: "ndjson"})
+            with self.assertRaisesRegex(ValueError, "post_research_stream"):
+                client.post_research({"question": "q", name: "ndjson"})
+        # An answer that streams anyway is named, not half-parsed as JSON.
+        self.fake.always_stream = True
+        with self.assertRaisesRegex(ValueError, "answered with events"):
+            client.get_research(q="q")
+
+    def test_typescript_separates_json_from_event_streams(self) -> None:
+        self.assertIn(
+            'PostResearchBody = Omit<ResearchRequest, "stream" | "stream_format">',
+            TYPESCRIPT_CLIENT,
+        )
+        params = TYPESCRIPT_CLIENT.split("export interface GetResearchParams {")[1].split("}")[0]
+        self.assertNotIn("stream", params)
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not available")
+        script = """
+import { RustxngClient } from "./client.ts";
+const client = new RustxngClient({ baseUrl: process.argv[2] });
+const collect = async (events) => { const all = []; for await (const e of events) all.push(e); return all; };
+const refused = await client.postResearch({ question: "q", stream: true }).catch((e) => e.message);
+console.log(JSON.stringify({
+  json: await client.getResearch({ q: "q" }),
+  sse: await collect(client.getResearchStream({ q: "q" })),
+  ndjson: await collect(client.postResearchStream({ question: "q", stream_format: "ndjson" })),
+  refused,
+}));
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "client.ts").write_text(TYPESCRIPT_CLIENT, encoding="utf-8")
+            Path(directory, "run.mjs").write_text(script, encoding="utf-8")
+            result = subprocess.run(
+                [node, "run.mjs", self.fake.url],
+                cwd=directory,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=60,
+            )
+        if "ERR_UNKNOWN_FILE_EXTENSION" in result.stderr:
+            self.skipTest("node cannot run TypeScript directly")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        answers = json.loads(result.stdout)
+        self.assertEqual(answers["json"], REPORT)
+        self.assertEqual(answers["sse"], EVENTS)
+        self.assertEqual(answers["ndjson"], EVENTS)
+        self.assertIn("postResearchStream", answers["refused"])
 
 
 class PythonClientTests(unittest.TestCase):
