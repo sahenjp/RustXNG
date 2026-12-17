@@ -25,7 +25,7 @@ LLMや特定の外部検索サービスを必須とせず、低リソース環�
 | `v0.32.0` | Existing Release | メタ検索基盤 | リリース済み |
 | `v0.40.0` | Foundation | 既存機能の完成・内部基盤の成熟化 | リリース済み |
 | `v0.40.1` | Foundation Patch | 抽出・プライバシー・MCP保護・韓国語索引・文書整合 | リリース済み |
-| `v0.50.0` | Search Intelligence | 独自ルーティング・ランキング・検索意図理解 | 実装済み（未リリース） |
+| `v0.50.0` | Search Intelligence | 独自ルーティング・ランキング・検索意図理解 | リリース済み |
 | `v0.60.0` | Independent Search | クローラー・ネイティブ索引・ハイブリッド検索 | 計画 |
 | `v0.70.0` | Agent Infrastructure | AI向けAPI・MCP・根拠管理 | 計画 |
 | `v0.80.0` | Performance & Quality | 性能・検索品質の実証 | 計画 |

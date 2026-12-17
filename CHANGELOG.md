@@ -3,6 +3,19 @@
 
 このファイルの形式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に従います。バージョニング方針は本文末尾の「セマンティックバージョニング」を参照してください。
 
+## [0.50.0](https://github.com/sahenjp/RustXNG/compare/v0.41.0...v0.50.0) (2026-12-18)
+
+### Features
+
+* **Search intelligence & explainability:** Completed the v0.50.0 Search Intelligence milestone. Added opt-in ranking explanations (`explain=1` on HTTP JSON `/search` and `explain: true` on MCP `search`) returning per-result `ScoreBreakdown` components (including semantic embedding and site-promotion adjustments) and `QueryUnderstanding` metadata while keeping default JSON responses unchanged. Exposed `ResultContainer::close_with_understanding` publicly.
+* **Adaptive routing confidence:** Added `intent_confidence` and `has_strong_intent()` to `QueryUnderstanding` so specialty engines are promoted only on explicit domain signals rather than weak recency-only cues, and tightened Japanese/Korean compound matching to prevent non-technical false positives. Reduced misleading-query sparse engine calls from 45 to 39 and raised dense first-place hits from 0/18 to 4/18 in the offline routing fixture while keeping neutral and matching groups intact.
+* **Host diversity:** Added context-aware soft host deferral (`search.max_results_per_domain`, default `3`) for general web searches without dropping results, exempting navigational queries, canonical named sites, and explicitly scoped engine/non-general category queries. Reorders 17 of 91 evaluation queries with unchanged Hit@1, Hit@5, and MRR@10 across English and Japanese.
+* **OpenAPI & documentation:** Documented `explain`, `ScoreBreakdown`, `QueryUnderstanding`, `relevance_score`, `merged_sources`, `source_family`, and `latency_ewma` in `docs/openapi.yaml` and verified schema parity against serialized Rust structs.
+
+### Bug Fixes
+
+* **MCP & ranking invariants:** Preserved full snippets when MCP explanation payloads exceed tight budgets and drop optional explanations, enforced the 2,048-character query limit in MCP `search`, validated ranking/embedding weights as finite and bounded, parsed IPv6 hosts and trailing DNS dots via `url::Url` for host diversity, aligned longest-match canonical-host selection with `authority()`, and re-sorted results after duplicate-only site-scoped score promotions.
+
 ## [0.41.0](https://github.com/sahenjp/RustXNG/compare/v0.40.1...v0.41.0) (2026-12-14)
 
 
