@@ -412,13 +412,13 @@ paths:
         - { name: time_range, in: query, schema: { type: string } }
         - { name: timeout_limit, in: query, schema: { type: number, exclusiveMinimum: 0 }, description: 有限値のみ。上限は aggregator::MAX_TIMEOUT_LIMIT。 }
         - { name: strict_engines, in: query, schema: { type: string, enum: ['0', '1', 'true', 'false', 'on', 'off', 'yes', 'no'] }, description: "未知の engine 名を 400 にする（既定は SearXNG 互換のフォールバック）。" }
-        - { name: max_results, in: query, schema: { type: integer, minimum: 1, maximum: 200 } }
+        - { name: max_results, in: query, schema: { type: integer, minimum: 1, maximum: 200 }, description: "指定時の結果件数の上限。省略時は検索で集約した結果を返す。" }
         - { name: include_domains, in: query, schema: { type: string } }
         - { name: exclude_domains, in: query, schema: { type: string } }
         - { name: include_raw_content, in: query, schema: { type: string, enum: ['0', '1', 'true', 'false', 'on', 'off', 'yes', 'no'] } }
         - { name: accept_language, in: query, schema: { type: string }, description: 本文取得の言語優先順位（例 ko-KR,ko;q=0.9）。 }
         - { name: full, in: query, schema: { type: string }, description: "1 で timings などを含む詳細 JSON。" }
-        - { name: explain, in: query, schema: { type: string, enum: ['0', '1', 'true', 'false', 'on', 'off', 'yes', 'no'] }, description: "1 で JSON に score_breakdown と query_understanding を加える。順位は変わらない。" }
+        - { name: explain, in: query, schema: { type: string, enum: ['0', '1', 'true', 'false', 'on', 'off', 'yes', 'no'] }, description: "1 で JSON に score_breakdown と query_understanding を加える。応答サイズは増え、順位はそのまま。max_results で件数を制限できる。" }
         - { name: strategy, in: query, schema: { type: string, enum: [parallel, staged] } }
       responses:
         '200':

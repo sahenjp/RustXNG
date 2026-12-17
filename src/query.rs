@@ -26,6 +26,9 @@ use crate::engine::EngineRegistry;
 use crate::external_bangs;
 use crate::locales;
 
+/// Bounds query analysis and upstream request sizes.
+pub(crate) const MAX_QUERY_CHARS: usize = 2048;
+
 /// Time ranges understood by the `time_range` request parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1043,17 +1046,22 @@ fn mentions_program_code(lower: &str) -> bool {
         "ソースコード",
         "サンプルコード",
         "プログラムコード",
+        "ソース コード",
+        "소스코드",
+        "소스 코드",
+        "샘플 코드",
+        "예제 코드",
+    ];
+    const CODE_PREFIXES: &[&str] = &[
         "コード例",
         "コード補完",
         "コードレビュー",
         "コードベース",
         "コードを書",
-        "소스코드",
-        "소스 코드",
-        "샘플 코드",
-        "예제 코드",
+        "コードの書",
         "코드 예제",
         "코드 리뷰",
+        "코드리뷰",
         "코드 작성",
     ];
     // "c", "go" and "swift" are left out: they also name guitar chords, games
@@ -1077,6 +1085,16 @@ fn mentions_program_code(lower: &str) -> bool {
         "typescript",
     ];
     if COMPOUNDS.iter().any(|compound| lower.contains(compound)) {
+        return true;
+    }
+    if CODE_PREFIXES.iter().any(|prefix| {
+        lower.match_indices(prefix).any(|(start, _)| {
+            lower[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|character| !character.is_alphanumeric())
+        })
+    }) {
         return true;
     }
     // Japanese glues the language to the noun ("pythonコード"), so split on script.
@@ -1764,10 +1782,12 @@ mod tests {
         for text in [
             "遺伝コード",
             "郵便コード",
+            "郵便コード例",
             "バーコード",
             "バーコード生成",
             "電源コード",
             "QRコード",
+            "QRコード例",
             "コードレス掃除機",
             "ギター コード",
             "SWIFTコード",
@@ -1775,6 +1795,7 @@ mod tests {
             "世界レコード",
             "우편 코드",
             "바코드",
+            "바코드 예제",
             "유전 코드",
         ] {
             let u = understand(text);
@@ -1784,11 +1805,14 @@ mod tests {
         for text in [
             "コンパイルエラー",
             "ソースコード",
+            "ソース コード",
             "コード例",
+            "コードの書き方",
             "エラーコード",
             "pythonコード",
             "c++ コード",
             "소스 코드",
+            "코드리뷰",
             "rust 코드",
         ] {
             let u = understand(text);

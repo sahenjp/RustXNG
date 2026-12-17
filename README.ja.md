@@ -78,6 +78,10 @@ curl --fail --get 'http://127.0.0.1:29483/search' \
 
 検索のパラメーターには`language`、`engines`、`include_domains`、`exclude_domains`、`time_range`、`include_raw_content=1`、`accept_language`があります。未知の検索元名をエラーとして扱いたいクライアントは`strict_engines=1`を付けます（既定はSearXNG互換のフォールバック動作）。期間の絞り込みは検索元の対応状況によります。
 
+`explain=1`を指定すると、JSONに各結果の`score_breakdown`と応答全体の`query_understanding`が加わります。`max_results`（1〜200）で返す件数を制限でき、省略すると集約した結果をすべて返します。
+
+`search.max_results_per_domain`は、検索元や`include_domains`を指定しない一般カテゴリの検索で、同じホストの結果が設定件数を超えた分を他のサイトの後ろに回します。特定のサイトへの移動を目的とする検索と、名指ししたサイトの公式ホストは対象外です。`0`で無効にできます。
+
 MCPサーバーをstdioで起動します。
 
 ```bash
@@ -94,7 +98,7 @@ auth_token = "change-me"
 
 MCPのツールは読み取り専用です。
 
-- `search`：順位順に最大10件（既定5件）を返し、抜粋は1件500文字までです。
+- `search`：順位順に最大10件（既定5件）を返し、抜粋は1件500文字までです。`explain: true`を指定すると、応答サイズの上限に収まる場合にスコアの内訳と検索語の解析を返します。
 - `read_page`：同じセッションの`search`が返したURLの本文を返します。`query`を指定すると、抽出した本文から関連する文章を最大3件に絞ります。既定は4,000文字、`max_chars`は最大20,000文字で、`offset`と`next_offset`で続きを読めます。
 - `scrape_page`：`search`が返したURLから、Markdown、メタデータ、リンク、レコード、フィンガープリントを返します。`/scrape`と同じ取得処理です。
 

@@ -76,7 +76,11 @@ curl --fail --get 'http://127.0.0.1:29483/search' \
 | `GET /healthz`, `GET /readyz` | Liveness, and whether any source is configured. `/readyz` answers 503 when a profile can serve pages but cannot search. |
 | `GET /stats`, `GET /metrics` | Runtime metrics. |
 
-Search options include `language`, `engines`, `include_domains`, `exclude_domains`, `time_range`, `include_raw_content=1` and `accept_language`. `explain=1` adds each result's `score_breakdown` and the `query_understanding` to JSON responses. Add `strict_engines=1` when a client should get an error for an unknown engine name instead of SearXNG-compatible fallback behavior. Time filtering depends on provider support.
+Search options include `language`, `engines`, `include_domains`, `exclude_domains`, `time_range`, `include_raw_content=1` and `accept_language`. Add `strict_engines=1` when a client should get an error for an unknown engine name instead of SearXNG-compatible fallback behavior. Time filtering depends on provider support.
+
+`explain=1` adds each result's `score_breakdown` and the response's `query_understanding` to JSON. Use `max_results` (1–200) to limit how many results are returned. The response includes all collected results when you omit it.
+
+`search.max_results_per_domain` moves excess results from the same host behind other sites in general-category searches without explicit engine or `include_domains` filters. Navigational queries and the canonical host of a named site are exempt. Set the value to `0` to disable the feature.
 
 Start the MCP server over stdio:
 
@@ -94,7 +98,7 @@ auth_token = "change-me"
 
 The MCP tools are read-only:
 
-- `search` returns up to 10 ranked results (5 by default) with snippets capped at 500 characters. `explain: true` adds score components and the query analysis.
+- `search` returns up to 10 ranked results (5 by default) with snippets capped at 500 characters. `explain: true` adds score components and the query analysis when the response budget allows.
 - `read_page` returns page text for a URL that `search` returned in the same session, optionally narrowed by `query` to three relevant passages. Default 4,000 characters, `max_chars` up to 20,000, and `offset` / `next_offset` to continue.
 - `scrape_page` returns Markdown, metadata, links, records and a fingerprint from a `search` URL — the same fetch that `/scrape` serves.
 

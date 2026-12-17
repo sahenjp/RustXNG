@@ -16,7 +16,7 @@ use super::{
 use crate::aggregator::{SearchRequest, SearchResponse};
 use crate::engine::util::encode;
 use crate::plugins::UserInfo;
-use crate::query::{Query as SearchQuery, TimeRange};
+use crate::query::{MAX_QUERY_CHARS, Query as SearchQuery, TimeRange};
 use crate::version::VERSION;
 
 /// Every query string parameter of `/search`, like upstream's `request.form`.
@@ -126,12 +126,6 @@ fn search_form(state: &AppState, headers: &HeaderMap, error: Option<String>) -> 
         time_ranges: super::time_range_options(),
     })
 }
-
-/// Longest accepted query string, in characters.
-///
-/// The value bounds the URL every engine builds and the work done in query
-/// parsing; longer input is rejected with a 400 in the requested format.
-const MAX_QUERY_CHARS: usize = 2048;
 
 use crate::settings::MAX_PAGENO;
 

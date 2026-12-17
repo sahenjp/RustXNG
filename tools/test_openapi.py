@@ -58,7 +58,8 @@ class OpenApiContractTests(unittest.TestCase):
             documented_params("/search")["pageno"]["schema"]["maximum"], int(page_limit.group(1))
         )
 
-        query_limit = re.search(r"const MAX_QUERY_CHARS: usize = (\d+);", HANDLERS)
+        query_source = (ROOT / "src" / "query.rs").read_text(encoding="utf-8")
+        query_limit = re.search(r"const MAX_QUERY_CHARS: usize = (\d+);", query_source)
         self.assertIsNotNone(query_limit)
         self.assertEqual(
             SPEC["components"]["parameters"]["Q"]["schema"]["maxLength"], int(query_limit.group(1))

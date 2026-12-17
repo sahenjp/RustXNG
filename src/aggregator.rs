@@ -357,7 +357,11 @@ fn semantic_weights(hits: &[crate::localindex::Hit]) -> Vec<f64> {
             Some(cosine) => {
                 // Only a positive similarity argues for the page; a cosine at
                 // or below zero is no evidence and takes no lift.
-                let similarity = f64::from(cosine).clamp(0.0, 1.0);
+                let similarity = if cosine.is_finite() {
+                    f64::from(cosine).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 (1.0 + SEMANTIC_MERGE_LIFT * similarity).min(previous)
             }
             None => 1.0,
@@ -1595,6 +1599,11 @@ impl Searcher {
         );
 
         let reference = results.first().map(|result| result.score).unwrap_or(1.0);
+        let discount_scale = if reference <= 0.0 {
+            reference.abs().max(1.0)
+        } else {
+            reference.abs()
+        };
         let terms = crate::results::query_terms(&text);
         // Pick the pages of this site that best match the original query, not
         // merely the ones the scoped pass happened to rank first.
@@ -1612,6 +1621,7 @@ impl Searcher {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         let mut added = 0usize;
+        let mut updated = false;
         let mut by_key: std::collections::HashMap<String, usize> = results
             .iter()
             .enumerate()
@@ -1623,18 +1633,28 @@ impl Searcher {
             }
             let key = crate::results::dedup_key(&candidate.url);
             if let Some(index) = by_key.get(&key).copied() {
-                let score = results[index].score.max(reference * 0.95);
-                promote(&mut results[index], score);
+                let score = reference - 0.05 * discount_scale;
+                if score > results[index].score {
+                    updated |= promote(&mut results[index], score);
+                }
                 continue;
             }
             let mut promoted = candidate;
-            promote(&mut promoted, reference * (0.95 - 0.10 * added as f64));
+            let discount = 0.05 + 0.10 * added as f64;
+            if !promote(&mut promoted, reference - discount * discount_scale) {
+                continue;
+            }
             by_key.insert(key, results.len());
             results.push(promoted);
             added += 1;
         }
-        if added > 0 {
-            tracing::debug!(host, added, "site-scoped second pass added pages");
+        if added > 0 || updated {
+            tracing::debug!(
+                host,
+                added,
+                updated,
+                "site-scoped second pass changed ranking"
+            );
             results.sort_by(|a, b| {
                 b.score
                     .partial_cmp(&a.score)
@@ -1675,7 +1695,11 @@ impl Searcher {
         for (index, result) in results.iter_mut().take(topk).enumerate() {
             let cosine = dot(query_vec, &vectors[index + 1]);
             let lift = settings.embedding_weight * cosine;
-            result.score += lift;
+            let score = result.score + lift;
+            if !score.is_finite() {
+                continue;
+            }
+            result.score = score;
             if let Some(breakdown) = &mut result.score_breakdown {
                 breakdown.embedding += lift;
             }
@@ -1717,7 +1741,10 @@ impl Searcher {
         for (index, hit) in hits.iter_mut().take(topk).enumerate() {
             let cosine = dot(query_vec, &vectors[index + 1]);
             hit.semantic = Some(cosine as f32);
-            hit.score += (settings.embedding_weight * cosine) as f32;
+            let lift = (settings.embedding_weight * cosine) as f32;
+            if lift.is_finite() {
+                hit.score += lift;
+            }
         }
         hits[..topk].sort_by(|a, b| {
             b.score
@@ -1854,12 +1881,19 @@ impl Searcher {
     }
 }
 
-/// Sets a site-scoped score, keeping the breakdown's total equal to it.
-fn promote(result: &mut SearchResult, score: f64) {
-    if let Some(breakdown) = &mut result.score_breakdown {
-        breakdown.site_promotion += score - result.score;
+/// Applies a site-scoped score when its adjustment can represent it.
+fn promote(result: &mut SearchResult, score: f64) -> bool {
+    let lift = score - result.score;
+    // Use the same rounded sum as the explanation.
+    let recombined = result.score + lift;
+    if !recombined.is_finite() || (recombined - score).abs() > 1e-9 {
+        return false;
     }
-    result.score = score;
+    if let Some(breakdown) = &mut result.score_breakdown {
+        breakdown.site_promotion += lift;
+    }
+    result.score = recombined;
+    true
 }
 
 /// Reject a parsed response that looks fabricated or unrelated.
@@ -1963,7 +1997,12 @@ fn dot(a: &[f32], b: &[f32]) -> f64 {
     if norm_a == 0.0 || norm_b == 0.0 {
         0.0
     } else {
-        dot / (norm_a.sqrt() * norm_b.sqrt())
+        let cosine = dot / (norm_a.sqrt() * norm_b.sqrt());
+        if cosine.is_finite() {
+            cosine.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
     }
 }
 
@@ -2033,6 +2072,7 @@ mod orchestration_tests {
     /// building the request or returns synthetic results.
     struct FakeEngine {
         meta: EngineMeta,
+        result_origin: &'static str,
         results: usize,
         build_error: bool,
         /// Panic inside `build_request`, to exercise the isolation an engine
@@ -2071,6 +2111,7 @@ mod orchestration_tests {
             meta.categories = categories.iter().map(|c| (*c).to_string()).collect();
             std::sync::Arc::new(Self {
                 meta,
+                result_origin: "https://example.com",
                 results,
                 build_error,
                 panic_on_build: false,
@@ -2141,7 +2182,7 @@ mod orchestration_tests {
             Ok((0..self.results)
                 .map(|index| {
                     EngineItem::Result(SearchResult::new(
-                        format!("https://example.com/{}/{index}", self.meta.name),
+                        format!("{}/{}/{index}", self.result_origin, self.meta.name),
                         format!("{} result {index}", self.meta.name),
                     ))
                 })
@@ -2454,11 +2495,57 @@ mod orchestration_tests {
         assert_eq!(explained.results[1].score_breakdown.unwrap().embedding, 0.0);
 
         let mut promoted = top.clone();
-        promote(&mut promoted, 7.5);
+        assert!(promote(&mut promoted, 7.5));
         breakdown = promoted.score_breakdown.unwrap();
         assert_eq!(promoted.score, 7.5);
         assert!((breakdown.total() - 7.5).abs() < 1e-9);
         assert_eq!(breakdown.embedding, 100.0);
+
+        breakdown.position = 1e18;
+        breakdown.site_promotion = 0.0;
+        promoted.score = breakdown.total();
+        promoted.score_breakdown = Some(breakdown);
+        assert!(!promote(&mut promoted, -0.05));
+        assert_eq!(promoted.score, breakdown.total());
+        assert_eq!(promoted.score_breakdown, Some(breakdown));
+    }
+
+    #[tokio::test]
+    async fn overflowing_embedding_vectors_keep_numeric_scores() {
+        let app = axum::Router::new().route(
+            "/v1/embeddings",
+            axum::routing::post(|| async {
+                axum::Json(serde_json::json!({
+                    "data": [
+                        {"index": 0, "embedding": [1.0, 0.0]},
+                        {"index": 1, "embedding": [1e100, 0.0]},
+                        {"index": 2, "embedding": [1.0, 0.0]}
+                    ]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut searcher = searcher(vec![FakeEngine::build("fixture", &["general"], 2, false)]);
+        Arc::make_mut(&mut searcher.settings).search.embedding_url = format!("http://{address}");
+        let mut request = SearchRequest::new(query("result", &searcher.registry));
+        request.explain = true;
+        let response = searcher.search(request).await;
+        server.abort();
+
+        assert_eq!(response.results.len(), 2);
+        assert_eq!(response.results[0].score_breakdown.unwrap().embedding, 2.5);
+        assert_eq!(response.results[1].score_breakdown.unwrap().embedding, 0.0);
+        for result in serde_json::to_value(response).unwrap()["results"]
+            .as_array()
+            .unwrap()
+        {
+            let score = result["score"].as_f64().unwrap();
+            let breakdown: crate::results::ScoreBreakdown =
+                serde_json::from_value(result["score_breakdown"].clone()).unwrap();
+            assert!((breakdown.total() - score).abs() < 1e-9);
+        }
     }
 
     #[tokio::test]
@@ -2494,6 +2581,9 @@ mod orchestration_tests {
         let mut named = request.clone();
         named.engines = vec!["remote".into(), "local_index".into()];
         assert_eq!(hosts(searcher.search(named).await), ranked);
+        let mut general = request.clone();
+        general.categories = vec!["general".into()];
+        assert_eq!(hosts(searcher.search(general).await), spread);
         let mut scoped = request;
         scoped.include_domains = vec![site.into(), other.into()];
         assert_eq!(hosts(searcher.search(scoped).await), ranked);
@@ -3164,6 +3254,76 @@ mod orchestration_tests {
         let request = SearchRequest::new(query("!selected rust traits", &searcher.registry));
         searcher.site_scoped_retry(&request, Vec::new()).await;
         assert!(selected.queries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn site_retry_resorts_results_after_a_duplicate_only_boost() {
+        let mut engine = FakeEngine::build("rust", &["general"], 1, false);
+        Arc::get_mut(&mut engine).unwrap().result_origin = "https://doc.rust-lang.org";
+        let mut searcher = searcher(vec![engine]);
+        Arc::make_mut(&mut searcher.settings)
+            .search
+            .site_scoped_retry = true;
+        let request = SearchRequest::new(query("rust traits", &searcher.registry));
+        let result = |url, score| SearchResult {
+            score,
+            ..SearchResult::new(url, "Rust traits")
+        };
+        let first = result("https://example.org/reference", 10.0);
+        let second = result("https://example.net/reference", 9.0);
+        let duplicate = result("https://doc.rust-lang.org/rust/0", 2.0);
+        let results = searcher
+            .site_scoped_retry(&request, vec![first, second, duplicate])
+            .await;
+
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[1].url, "https://doc.rust-lang.org/rust/0");
+        assert_eq!(results[1].score, 9.5);
+        assert_eq!(results[2].score, 9.0);
+    }
+
+    #[tokio::test]
+    async fn site_retry_discounts_new_results_below_a_nonpositive_reference() {
+        let mut engine = FakeEngine::build("rust", &["general"], 3, false);
+        Arc::get_mut(&mut engine).unwrap().result_origin = "https://doc.rust-lang.org";
+        let mut searcher = searcher(vec![engine]);
+        Arc::make_mut(&mut searcher.settings)
+            .search
+            .site_scoped_retry = true;
+        let mut request = SearchRequest::new(query("rust traits", &searcher.registry));
+        request.explain = true;
+        for score in [0.0, -10.0] {
+            let reference = SearchResult {
+                score,
+                ..SearchResult::new("https://example.org/reference", "Rust traits")
+            };
+            let results = searcher.site_scoped_retry(&request, vec![reference]).await;
+            assert_eq!(results.len(), 4);
+            assert_eq!(results[0].url, "https://example.org/reference");
+            assert!(results.windows(2).all(|pair| pair[0].score > pair[1].score));
+            for item in &results[1..] {
+                assert!((item.score_breakdown.unwrap().total() - item.score).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn non_general_categories_keep_score_order() {
+        let mut preferred = FakeEngine::build("preferred", &["general", "news"], 2, false);
+        Arc::get_mut(&mut preferred).unwrap().meta.weight = 10.0;
+        let mut other = FakeEngine::build("other", &["general", "news"], 1, false);
+        Arc::get_mut(&mut other).unwrap().result_origin = "https://example.org";
+        let mut searcher = searcher(vec![preferred, other]);
+        Arc::make_mut(&mut searcher.settings)
+            .search
+            .max_results_per_domain = 1;
+        let mut request = SearchRequest::new(query("result", &searcher.registry));
+        for (category, other_index) in [("general", 1), ("news", 2)] {
+            request.categories = vec![category.into()];
+            let results = searcher.search(request.clone()).await.results;
+            assert_eq!(results.len(), 3);
+            assert!(results[other_index].url.starts_with("https://example.org/"));
+        }
     }
 
     #[test]

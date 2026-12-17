@@ -34,9 +34,13 @@ const MWMBL_RESPONSE: &str = r#"[
 
 /// Start the fake engine and return its base URL.
 async fn start_fake_engine() -> String {
+    start_fake_engine_with_response(MWMBL_RESPONSE.to_string()).await
+}
+
+async fn start_fake_engine_with_response(response: String) -> String {
     let app = Router::new().route(
         "/api/v1/search/",
-        get(|| async { ([(header::CONTENT_TYPE, "application/json")], MWMBL_RESPONSE) }),
+        get(move || async { ([(header::CONTENT_TYPE, "application/json")], response) }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address: SocketAddr = listener.local_addr().unwrap();
@@ -235,6 +239,29 @@ async fn json_search_explains_the_ranking_only_on_request() {
     let full: serde_json::Value = serde_json::from_str(&full).unwrap();
     assert!(full["results"][0]["score_breakdown"].is_object());
     assert!(full["query_understanding"].is_object());
+}
+
+#[tokio::test]
+async fn json_search_only_caps_result_count_when_requested() {
+    let results: Vec<_> = (0..201)
+        .map(|index| {
+            serde_json::json!({
+                "url": format!("https://example.com/page/{index}"),
+                "title": [{"value": format!("Rust page {index}")}],
+                "extract": [{"value": "Documentation."}]
+            })
+        })
+        .collect();
+    let base_url = start_fake_engine_with_response(serde_json::to_string(&results).unwrap()).await;
+    let app = app(settings_for(&base_url));
+    let search = "/search?q=rust&format=json&explain=1";
+    for (suffix, expected) in [("", 201), ("&max_results=200", 200)] {
+        let (status, body, _) = get_uri(&app, &format!("{search}{suffix}")).await;
+        assert_eq!(status, StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["results"].as_array().unwrap().len(), expected);
+        assert!(body["results"][0]["score_breakdown"].is_object());
+    }
 }
 
 #[tokio::test]

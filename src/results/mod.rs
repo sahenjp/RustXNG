@@ -969,9 +969,14 @@ fn merge_near_duplicates(results: &mut Vec<SearchResult>) {
 
 /// The host a result belongs to, ignoring a mobile or AMP subdomain prefix.
 fn content_host(url: &str) -> String {
-    let Some(host) = host_of(url) else {
+    let Ok(parsed) = url::Url::parse(url) else {
         return String::new();
     };
+    let host = parsed
+        .host_str()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_lowercase();
     let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
     for prefix in ["m.", "mobile.", "amp."] {
         if let Some(rest) = host.strip_prefix(prefix) {

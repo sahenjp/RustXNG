@@ -29,7 +29,7 @@ fn default_shutdown_grace() -> u64 {
 /// this value. Kept here so diagnostics and the web layer share one number.
 pub const MAX_PAGENO: u32 = 1000;
 
-/// Largest `search.max_results_per_domain`, the most results one request returns.
+/// Largest configurable per-domain allowance.
 pub const MAX_RESULTS_PER_DOMAIN: usize = 200;
 
 /// The built-in defaults, embedded at compile time.
@@ -1333,13 +1333,51 @@ impl Settings {
     /// The ranking coefficients are added to the position-fusion score, so a
     /// non-finite or negative value would make comparisons meaningless.
     fn validate_ranking(&self) -> Result<(), SettingsError> {
-        for (name, value) in [
-            ("search.consensus_weight", self.search.consensus_weight),
-            ("search.text_match_weight", self.search.text_match_weight),
+        for (name, value, max) in [
+            (
+                "search.relevance_weight",
+                self.search.relevance_weight,
+                1000.0,
+            ),
+            (
+                "search.consensus_weight",
+                self.search.consensus_weight,
+                100.0,
+            ),
+            (
+                "search.text_match_weight",
+                self.search.text_match_weight,
+                100.0,
+            ),
+            (
+                "search.official_sites_weight",
+                self.search.official_sites_weight,
+                1000.0,
+            ),
+            (
+                "search.authority_weight",
+                self.search.authority_weight,
+                1000.0,
+            ),
+            (
+                "search.embedding_weight",
+                self.search.embedding_weight,
+                1000.0,
+            ),
         ] {
-            if !value.is_finite() || !(0.0..=100.0).contains(&value) {
+            if !(0.0..=max).contains(&value) {
                 return Err(SettingsError::Validation(format!(
-                    "{name} must be a finite number between 0 and 100, got {value}"
+                    "{name} must be a finite number between 0 and {max}, got {value}"
+                )));
+            }
+        }
+        for engine in &self.engines {
+            if let Some(weight) = engine.weight
+                && !(0.0..=1000.0).contains(&weight)
+            {
+                return Err(SettingsError::Validation(format!(
+                    "engine {:?} weight must be a finite number between 0 and 1000, got {weight}",
+                    engine.name
                 )));
             }
         }
@@ -2448,11 +2486,49 @@ engines:
     fn ranking_weights_are_finite_and_bounded() {
         let mut settings = Settings::defaults();
         settings.validate().expect("the shipped weights are valid");
-        for value in [-1.0, 100.5, f64::NAN, f64::INFINITY] {
-            settings.search.consensus_weight = value;
+        type WeightField = fn(&mut Search) -> &mut f64;
+        let fields: [(&str, WeightField, f64); 6] = [
+            ("relevance_weight", |s| &mut s.relevance_weight, 1000.0),
+            ("consensus_weight", |s| &mut s.consensus_weight, 100.0),
+            ("text_match_weight", |s| &mut s.text_match_weight, 100.0),
+            (
+                "official_sites_weight",
+                |s| &mut s.official_sites_weight,
+                1000.0,
+            ),
+            ("authority_weight", |s| &mut s.authority_weight, 1000.0),
+            ("embedding_weight", |s| &mut s.embedding_weight, 1000.0),
+        ];
+        for (name, field, max) in fields {
+            let original = *field(&mut settings.search);
+            for value in [
+                -1.0,
+                max + 0.5,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                1e18,
+            ] {
+                *field(&mut settings.search) = value;
+                let error = settings.validate().unwrap_err();
+                assert!(
+                    error.to_string().contains(name),
+                    "{name} = {value}: {error}"
+                );
+            }
+            *field(&mut settings.search) = max;
+            settings.validate().expect("the upper bound is allowed");
+            *field(&mut settings.search) = original;
+        }
+        for value in [-1.0, f64::NAN, f64::INFINITY, 1e18] {
+            let mut invalid = settings.clone();
+            invalid.engines[0].weight = Some(value);
             assert!(
-                settings.validate().is_err(),
-                "consensus_weight = {value} must be rejected"
+                invalid
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("weight")
             );
         }
         settings.search.consensus_weight = 20.0;
