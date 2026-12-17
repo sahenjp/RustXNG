@@ -17,10 +17,9 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use futures::stream::{FuturesUnordered, StreamExt};
 use scraper::Html;
 use serde::Deserialize;
@@ -30,6 +29,10 @@ use url::Url;
 use super::AppState;
 use super::extract_api::{error, flag_enabled, url_argument};
 use super::limiter::ClientAddr;
+use super::scrape_api::{
+    BudgetedPage, Chunking, PageParts, budgeted_response, fetched_at, is_false, token_budget,
+};
+use crate::content::ContentChunk;
 use crate::fetch::PageReader;
 
 /// Most pages one `/crawl` call visits.
@@ -56,6 +59,10 @@ const MAX_FRONTIER_URLS: usize = 10_000;
 /// `/extract`'s cap since a crawl fans out over many pages.
 const MAX_CRAWL_RECORDS: usize = 8;
 
+/// Crawl-level problems a budget-cut report still names, and their length.
+const MAX_BUDGETED_ERRORS: usize = 2;
+const MAX_BUDGETED_ERROR_CHARS: usize = 160;
+
 /// Pages in flight across all `/crawl` requests: the same process-wide
 /// throttle as the page renderer's (`RENDERERS`), so a burst of crawls
 /// cannot queue a burst of outbound fetches.
@@ -77,6 +84,12 @@ pub struct CrawlParams {
     /// `1`/`true`/`on`/`yes` also extracts each page's structured records
     /// (JSON-LD, tables, definition lists — capped per page).
     pub include_records: Option<String>,
+    /// `1`/`true`/`on`/`yes` also returns each page's Markdown as chunks.
+    pub include_chunks: Option<String>,
+    /// `cl100k_base` (default) or `o200k_base`.
+    pub tokenizer: Option<String>,
+    /// Bound of the whole serialised answer, 256-64000.
+    pub max_tokens: Option<usize>,
     /// Comma-separated regexes a candidate's path must match to be crawled.
     pub include_paths: Option<String>,
     /// Comma-separated regexes barring a candidate's path; they win over
@@ -90,7 +103,7 @@ pub struct CrawlParams {
 }
 
 /// One visited page of a `/crawl` answer.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct CrawledPage {
     pub url: String,
     /// Link hops from the seed; the seed itself is 0.
@@ -108,6 +121,9 @@ pub struct CrawledPage {
     /// can schedule its retry without parsing the message text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_secs: Option<u64>,
+    /// When the body was fetched (RFC 3339 UTC); absent for an unread page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetched_at: Option<String>,
     /// `<title>` or `og:title` of the served page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -153,6 +169,10 @@ pub struct CrawledPage {
     /// The readable text, capped at `max_chars`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub markdown: Option<String>,
+    /// Semantic chunks of the capped Markdown when `include_chunks` was set;
+    /// offsets are Unicode characters into it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunks: Option<Vec<ContentChunk>>,
     /// The page's same-origin links when `include_links` was set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub links: Option<Vec<String>>,
@@ -160,7 +180,7 @@ pub struct CrawledPage {
     /// same form `/scrape` returns, so a caller can compare across
     /// endpoints. `null` for an unread page.
     pub fingerprint: Option<String>,
-    /// Whether the markdown was cut at `max_chars`.
+    /// Whether the markdown was cut at `max_chars` or by the token budget.
     pub truncated: bool,
     /// Wall time this page's fetch+analysis took — scrape parity, for
     /// spotting the slow pages of a crawl.
@@ -202,6 +222,10 @@ pub struct CrawlReport {
     /// deadline fired, or the page limit left the frontier unfetched. The
     /// depth bound is a requested stop, not a truncation.
     pub truncated: bool,
+    /// `max_tokens` shortened pages or dropped trailing ones; absent
+    /// otherwise.
+    #[serde(skip_serializing_if = "is_false")]
+    pub truncated_by_budget: bool,
     pub elapsed_ms: u64,
     /// Crawl-level problems, such as the deadline firing. Per-page failures
     /// travel with their page instead.
@@ -215,6 +239,7 @@ struct CrawlBounds {
     max_chars: usize,
     include_links: bool,
     include_records: bool,
+    chunking: Option<Chunking>,
     include: Vec<regex::Regex>,
     exclude: Vec<regex::Regex>,
     language: crate::fetch::AcceptLanguage,
@@ -247,33 +272,45 @@ impl PageOutcome {
                 error: Some(reason.to_string()),
                 error_kind: Some(crate::crawl::error_kind(reason)),
                 retry_after_secs: crate::crawl::retry_after_secs(reason),
-                title: None,
-                last_modified: None,
-                etag: None,
-                digest: None,
-                author: None,
-                published: None,
-                modified: None,
-                robots: None,
-                next: None,
-                prev: None,
-                redirects: 0,
-                media_type: None,
-                markdown: None,
-                links: None,
-                fingerprint: None,
-                truncated: false,
                 elapsed_ms: started.elapsed().as_millis() as u64,
-                alternates: None,
-                language: None,
-                description: None,
-                canonical: None,
-                image: None,
-                feeds: None,
-                records: None,
+                ..CrawledPage::default()
             },
             followable: Vec::new(),
         }
+    }
+}
+
+impl BudgetedPage for CrawledPage {
+    fn parts(&mut self) -> PageParts<'_> {
+        PageParts {
+            markdown: self.markdown.as_mut(),
+            raw: None,
+            chunks: self.chunks.as_mut(),
+            links: self.links.as_mut(),
+            records: self.records.as_mut(),
+            truncated: &mut self.truncated,
+        }
+    }
+
+    fn drop_metadata(&mut self) {
+        let full = std::mem::take(self);
+        *self = Self {
+            url: full.url,
+            depth: full.depth,
+            status: full.status,
+            error_kind: full.error_kind,
+            retry_after_secs: full.retry_after_secs,
+            fetched_at: full.fetched_at,
+            redirects: full.redirects,
+            markdown: full.markdown,
+            chunks: full.chunks,
+            links: full.links,
+            records: full.records,
+            fingerprint: full.fingerprint,
+            truncated: true,
+            elapsed_ms: full.elapsed_ms,
+            ..Self::default()
+        };
     }
 }
 
@@ -335,6 +372,7 @@ fn admitted(candidate: &str, bounds: &CrawlBounds) -> bool {
 /// The parse-time facts of one fetched body.
 struct Dissected {
     markdown: String,
+    chunks: Option<Vec<ContentChunk>>,
     truncated: bool,
     fingerprint: String,
     title: Option<String>,
@@ -355,6 +393,14 @@ struct Dissected {
     records: Vec<crate::extract::Record>,
 }
 
+/// Which content to derive from a page, copied onto the blocking pool.
+#[derive(Clone, Copy)]
+struct ContentOptions {
+    max_chars: usize,
+    include_records: bool,
+    chunking: Option<Chunking>,
+}
+
 /// The parse-time facts of one fetched body. Runs on the blocking pool like
 /// the fetch path's own parse: a multi-megabyte body must not stall an
 /// async worker.
@@ -364,9 +410,13 @@ fn dissect(
     boundary: &Url,
     x_robots_tag: Option<&str>,
     link_header: Option<&str>,
-    max_chars: usize,
-    include_records: bool,
+    content: ContentOptions,
 ) -> Dissected {
+    let ContentOptions {
+        max_chars,
+        include_records,
+        chunking,
+    } = content;
     let document = Html::parse_document(body);
     let records = if include_records {
         crate::extract::records_from_document(url, &document, MAX_CRAWL_RECORDS)
@@ -401,8 +451,10 @@ fn dissect(
         // only returns for a parseable URL — but keep the cap honest.
         let full = crate::content::main_markdown(&document, None, usize::MAX);
         let truncated = full.chars().count() > max_chars;
+        let markdown = crate::content::truncate_markdown(&full, max_chars);
         return Dissected {
-            markdown: crate::content::truncate_markdown(&full, max_chars),
+            chunks: chunking.map(|chunking| chunking.split(&markdown)),
+            markdown,
             truncated,
             fingerprint,
             title,
@@ -469,6 +521,7 @@ fn dissect(
     })
     .collect();
     Dissected {
+        chunks: chunking.map(|chunking| chunking.split(&markdown)),
         markdown,
         truncated,
         fingerprint,
@@ -524,6 +577,8 @@ async fn fetch_page(
         Ok(parts) => parts,
         Err(reason) => return PageOutcome::error(url, depth, &reason, started),
     };
+    // An origin-bound read never comes from the page cache.
+    let fetched_at = fetched_at(reader, url, &bounds.language, false);
     // Candidates were admitted on their *requested* path; a redirect can
     // still land on a filtered path, so the served URL must pass again.
     // The seed itself is exempt — the caller chose it, and the contract is
@@ -547,41 +602,27 @@ async fn fetch_page(
         return match crate::fetch::pdf::extract(bytes, usize::MAX).await {
             Ok(text) => {
                 let truncated = text.chars().count() > max_chars;
+                let markdown = crate::content::truncate(&text, max_chars);
                 PageOutcome {
                     page: CrawledPage {
                         url: page_url,
                         depth,
                         status: "ok",
-                        error: None,
-                        error_kind: None,
-                        retry_after_secs: None,
-                        title: None,
+                        fetched_at: Some(fetched_at),
                         last_modified,
                         etag,
                         digest: Some(digest),
-                        author: None,
-                        published: None,
-                        modified: None,
-                        robots: None,
-                        next: None,
-                        prev: None,
                         redirects: hops,
                         media_type: Some("pdf"),
-                        markdown: Some(crate::content::truncate(&text, max_chars)),
-                        links: None,
+                        chunks: bounds.chunking.map(|chunking| chunking.split(&markdown)),
+                        markdown: Some(markdown),
                         fingerprint: Some(format!(
                             "{:016x}",
                             crate::crawl::content_fingerprint(&text)
                         )),
                         truncated,
                         elapsed_ms: started.elapsed().as_millis() as u64,
-                        alternates: None,
-                        language: None,
-                        description: None,
-                        canonical: None,
-                        image: None,
-                        feeds: None,
-                        records: None,
+                        ..CrawledPage::default()
                     },
                     followable: Vec::new(),
                 }
@@ -607,7 +648,11 @@ async fn fetch_page(
         return PageOutcome::error(url, depth, "the page served an unexpected kind", started);
     };
     let digest = crate::crawl::body_digest(body.as_bytes());
-    let include_records = bounds.include_records;
+    let content = ContentOptions {
+        max_chars,
+        include_records: bounds.include_records,
+        chunking: bounds.chunking,
+    };
     let parts = match tokio::task::spawn_blocking(move || {
         dissect(
             &body,
@@ -615,8 +660,7 @@ async fn fetch_page(
             &boundary,
             x_robots_tag.as_deref(),
             link_header.as_deref(),
-            max_chars,
-            include_records,
+            content,
         )
     })
     .await
@@ -641,6 +685,7 @@ async fn fetch_page(
             error: None,
             error_kind: None,
             retry_after_secs: None,
+            fetched_at: Some(fetched_at),
             title: parts.title,
             last_modified,
             etag,
@@ -654,6 +699,7 @@ async fn fetch_page(
             redirects: hops,
             media_type: None,
             markdown: Some(parts.markdown),
+            chunks: parts.chunks,
             links: bounds.include_links.then_some(parts.links),
             fingerprint: Some(parts.fingerprint),
             truncated: parts.truncated,
@@ -891,6 +937,7 @@ async fn crawl_site(
         seed: seed.to_string(),
         pages,
         truncated,
+        truncated_by_budget: false,
         elapsed_ms: started.elapsed().as_millis() as u64,
         errors,
     })
@@ -938,6 +985,10 @@ pub async fn crawl(
         Ok(language) => language,
         Err(message) => return error(StatusCode::BAD_REQUEST, &message),
     };
+    let (tokenizer, budget) = match token_budget(params.tokenizer.as_deref(), params.max_tokens) {
+        Ok(parsed) => parsed,
+        Err(message) => return error(StatusCode::BAD_REQUEST, &message),
+    };
     let bounds = CrawlBounds {
         limit: params
             .limit
@@ -950,14 +1001,42 @@ pub async fn crawl(
             .clamp(1, MAX_PAGE_CHARS),
         include_links: flag_enabled(&params.include_links),
         include_records: flag_enabled(&params.include_records),
+        chunking: flag_enabled(&params.include_chunks)
+            .then(|| Chunking::new(None, None, tokenizer)),
         include,
         exclude,
         language,
         include_sitemap: flag_enabled(&params.include_sitemap),
     };
     match crawl_site(&state.searcher.page_reader, &seed, &bounds).await {
-        Ok(report) => Json(report).into_response(),
+        Ok(mut report) => {
+            let pages = std::mem::take(&mut report.pages);
+            budgeted_response(pages, 0, budget, move |pages, cut| {
+                budgeted_report(&report, pages, cut)
+            })
+            .await
+        }
         Err(message) => error(StatusCode::BAD_GATEWAY, &message),
+    }
+}
+
+/// The report around the pages that fit, with a short error list when cut.
+fn budgeted_report(report: &CrawlReport, pages: Vec<CrawledPage>, cut: bool) -> CrawlReport {
+    let errors = if cut {
+        let errors = report.errors.iter().take(MAX_BUDGETED_ERRORS);
+        errors
+            .map(|error| crate::content::truncate(error, MAX_BUDGETED_ERROR_CHARS))
+            .collect()
+    } else {
+        report.errors.clone()
+    };
+    CrawlReport {
+        seed: report.seed.clone(),
+        pages,
+        truncated: report.truncated || cut,
+        truncated_by_budget: cut,
+        elapsed_ms: report.elapsed_ms,
+        errors,
     }
 }
 
@@ -1032,6 +1111,7 @@ mod tests {
             max_chars: 100,
             include_links: false,
             include_records: false,
+            chunking: None,
             include: path_patterns(Some("^/docs"), "include_paths").unwrap(),
             exclude: path_patterns(Some("private"), "exclude_paths").unwrap(),
             language: crate::fetch::AcceptLanguage::default(),
@@ -1047,6 +1127,7 @@ mod tests {
             max_chars: 100,
             include_links: false,
             include_records: false,
+            chunking: None,
             include: Vec::new(),
             exclude: Vec::new(),
             language: crate::fetch::AcceptLanguage::default(),
@@ -1064,33 +1145,11 @@ mod tests {
                     url: "https://example.com/".into(),
                     depth: 0,
                     status: "ok",
-                    error: None,
-                    error_kind: None,
-                    retry_after_secs: None,
                     title: Some("Root".into()),
-                    last_modified: None,
-                    etag: None,
-                    digest: None,
-                    author: None,
-                    published: None,
-                    modified: None,
-                    robots: None,
-                    next: None,
-                    prev: None,
-                    redirects: 0,
-                    media_type: None,
                     markdown: Some("hello".into()),
-                    links: None,
                     fingerprint: Some("000000000000002a".into()),
-                    truncated: false,
                     elapsed_ms: 3,
-                    alternates: None,
-                    language: None,
-                    description: None,
-                    canonical: None,
-                    image: None,
-                    feeds: None,
-                    records: None,
+                    ..CrawledPage::default()
                 },
                 CrawledPage {
                     url: "https://example.com/blocked".into(),
@@ -1098,34 +1157,12 @@ mod tests {
                     status: "error",
                     error: Some("robots".into()),
                     error_kind: Some("robots"),
-                    retry_after_secs: None,
-                    title: None,
-                    last_modified: None,
-                    etag: None,
-                    digest: None,
-                    author: None,
-                    published: None,
-                    modified: None,
-                    robots: None,
-                    next: None,
-                    prev: None,
-                    redirects: 0,
-                    media_type: None,
-                    markdown: None,
-                    links: None,
-                    fingerprint: None,
-                    truncated: false,
                     elapsed_ms: 1,
-                    alternates: None,
-                    language: None,
-                    description: None,
-                    canonical: None,
-                    image: None,
-                    feeds: None,
-                    records: None,
+                    ..CrawledPage::default()
                 },
             ],
             truncated: true,
+            truncated_by_budget: false,
             elapsed_ms: 7,
             errors: vec!["crawl deadline of 90s reached".into()],
         };
@@ -1135,6 +1172,8 @@ mod tests {
         assert_eq!(value["pages"][1]["status"], "error");
         assert!(value["pages"][1].get("markdown").is_none());
         assert!(value["pages"][1]["fingerprint"].is_null());
+        assert!(value["pages"][0].get("chunks").is_none());
+        assert!(value.get("truncated_by_budget").is_none());
         assert_eq!(value["truncated"], true);
     }
 }

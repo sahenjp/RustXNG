@@ -68,7 +68,9 @@ components:
           type: string
           enum: [ok, not_requested, too_large, fetch_failed, robots_blocked, extract_failed, render_failed, unknown]
         raw_content_error: { type: string }
-        raw_content_truncated: { type: boolean }
+        raw_content_truncated:
+          type: boolean
+          description: 本文が文字数上限か max_tokens で切られた。max_tokens で本文ごと省かれたときも true。
     SearchMode:
       type: string
       enum: [hybrid, local_first, local_only, external_only]
@@ -149,6 +151,12 @@ components:
         fallback_used:
           type: boolean
           description: local_first で外部エンジンへ問い合わせたとき true。search_mode と同時に返る。
+        evidence:
+          $ref: '#/components/schemas/EvidenceBundle'
+          description: include_evidence=1 のときだけ返る、返却した結果の根拠。
+        truncated_by_budget:
+          type: boolean
+          description: max_tokens に収めるため内容を削ったとき true。削っていなければ省略される。
         results:
           type: array
           items: { $ref: '#/components/schemas/SearchResult' }
@@ -280,7 +288,14 @@ components:
           minimum: 0
           description: "上流の Retry-After が数値で送られたときの秒数（HTTP-date 形式は error 本文のみ）"
         elapsed_ms: { type: integer, minimum: 0 }
-        truncated: { type: boolean, description: markdown/raw が max_chars で切られた }
+        truncated: { type: boolean, description: markdown/raw が max_chars で切られた、または max_tokens で内容が削られた }
+        truncated_by_budget:
+          type: boolean
+          description: max_tokens に収めるため内容を削ったとき true。削っていなければ省略される。
+        fetched_at:
+          type: string
+          format: date-time
+          description: 本文を取得または再検証した時刻（RFC 3339 UTC）。ページキャッシュから返したときは要求より古い。
         title: { type: string, description: "<title> または og:title" }
         description: { type: string, description: "meta[name=description] または og:description" }
         canonical: { type: string, description: "配信 URL で解決した link[rel=canonical]" }
@@ -319,6 +334,10 @@ components:
           type: array
           items: { $ref: '#/components/schemas/Record' }
         raw: { type: string }
+        chunks:
+          type: array
+          items: { $ref: '#/components/schemas/ContentChunk' }
+          description: formats に chunks を含めたときだけ返る。max_chars で切った Markdown を分割したもの。
         fingerprint:
           type: string
           pattern: '^[0-9a-f]{16}$'
@@ -330,6 +349,10 @@ components:
         results:
           type: array
           items: { $ref: '#/components/schemas/ScrapeResult' }
+          description: 要求順の結果。max_tokens に収まらない末尾の結果は省かれる。
+        truncated_by_budget:
+          type: boolean
+          description: max_tokens に収めるため内容を削ったとき true。削っていなければ省略される。
         elapsed_ms:
           type: integer
           minimum: 0
@@ -352,6 +375,7 @@ components:
           type: integer
           minimum: 0
           description: "上流の Retry-After が数値で送られたときの秒数（HTTP-date 形式は error 本文のみ）"
+        fetched_at: { type: string, format: date-time, description: 本文を取得した時刻（RFC 3339 UTC）。読めなかったページでは省略 }
         title: { type: string, description: "<title> または og:title" }
         media_type:
           type: string
@@ -370,6 +394,10 @@ components:
         prev: { type: string, description: "Link ヘッダの rel=prev を配信 URL で解決" }
         redirects: { type: integer, description: "最終 URL へ辿ったリダイレクト回数（直接配信では省略）" }
         markdown: { type: string, description: 構造を保持した Markdown }
+        chunks:
+          type: array
+          items: { $ref: '#/components/schemas/ContentChunk' }
+          description: include_chunks 指定時のみ。返却した Markdown を分割したもの。
         links:
           type: array
           items: { type: string }
@@ -378,7 +406,7 @@ components:
           type: [string, "null"]
           pattern: '^[0-9a-f]{16}$'
           description: 可読本文の fingerprint。読めなかったページは null。
-        truncated: { type: boolean, description: markdown が max_chars で切られた }
+        truncated: { type: boolean, description: markdown が max_chars で切られた、または max_tokens で内容が削られた }
         elapsed_ms: { type: integer, description: このページの取得+解析にかかったミリ秒 }
         alternates:
           type: object
@@ -404,12 +432,244 @@ components:
         pages:
           type: array
           items: { $ref: '#/components/schemas/CrawledPage' }
-        truncated: { type: boolean }
+        truncated: { type: boolean, description: ページ数・期限・max_tokens のいずれかで打ち切られた }
+        truncated_by_budget:
+          type: boolean
+          description: max_tokens に収めるため内容を削ったとき true。削っていなければ省略される。
         elapsed_ms: { type: integer, minimum: 0 }
         errors:
           type: array
           items: { type: string }
+    ContentChunk:
+      type: object
+      description: |
+        Markdown の意味的な一区切り。`char_start`/`char_end` は Markdown 内の Unicode 文字オフセットで、
+        `text` はその範囲そのもの。コードフェンスと表は、通常の大きさなら途中で分割しない。
+      required: [id, index, heading_path, kind, text, char_start, char_end, token_count]
+      properties:
+        id: { type: string }
+        index: { type: integer, minimum: 0 }
+        heading_path: { type: array, items: { type: string }, description: 上位から順の見出し }
+        kind: { type: string, enum: [Prose, Code, Table, List, Mixed] }
+        text: { type: string }
+        char_start: { type: integer, minimum: 0 }
+        char_end: { type: integer, minimum: 0 }
+        token_count: { type: integer, minimum: 0, description: 指定した tokenizer での正確なトークン数 }
+    SourceTimestamps:
+      type: object
+      required: [fetched_at]
+      properties:
+        published_at: { type: string, description: 解釈できた日付は RFC 3339 UTC、できなければ元の文字列 }
+        modified_at: { type: string }
+        fetched_at: { type: string }
+    GroundedSource:
+      type: object
+      required: [source_id, url, title, cluster_id, independent, timestamps, paragraph_count]
+      properties:
+        source_id: { type: string, description: "`s1` が最初の出典" }
+        url: { type: string }
+        canonical_url: { type: string }
+        title: { type: string }
+        cluster_id: { type: integer, minimum: 0 }
+        independent: { type: boolean, description: 同じ出所とみなした出典がほかに無い }
+        timestamps: { $ref: '#/components/schemas/SourceTimestamps' }
+        paragraph_count: { type: integer, minimum: 0 }
+    LocatedQuote:
+      type: object
+      description: 出典から見つけた引用。`char_start`/`char_end` は出典本文の Unicode 文字オフセット。
+      required: [quote_id, source_id, source_url, paragraph_id, quote, char_start, char_end, score, matched_terms, verified, timestamps]
+      properties:
+        quote_id: { type: string }
+        source_id: { type: string }
+        source_url: { type: string }
+        paragraph_id: { type: string }
+        quote: { type: string }
+        char_start: { type: integer, minimum: 0 }
+        char_end: { type: integer, minimum: 0 }
+        score: { type: number, minimum: 0, maximum: 1, description: 引用が含む検索語の割合 }
+        matched_terms: { type: array, items: { type: string } }
+        verified: { type: boolean, description: 引用が出典の段落に実在すると確認できた }
+        timestamps: { $ref: '#/components/schemas/SourceTimestamps' }
+    SourceCluster:
+      type: object
+      required: [cluster_id, canonical_host, member_source_ids, reason]
+      properties:
+        cluster_id: { type: integer, minimum: 0 }
+        canonical_host: { type: string }
+        member_source_ids: { type: array, items: { type: string } }
+        reason:
+          type: string
+          enum: [same_domain, shared_canonical, near_duplicate_content, merged_syndication]
+    IndependenceReport:
+      type: object
+      description: 出典が互いに独立かどうか。同じドメインや転載は 1 つのクラスタに数える。
+      required: [total_sources, independent_clusters, independence_ratio, clusters]
+      properties:
+        total_sources: { type: integer, minimum: 0 }
+        independent_clusters: { type: integer, minimum: 0 }
+        independence_ratio: { type: number, minimum: 0, maximum: 1 }
+        clusters:
+          type: array
+          items: { $ref: '#/components/schemas/SourceCluster' }
+    ClaimExcerpt:
+      type: object
+      required: [source_id, source_url, paragraph_id, text, char_start, char_end]
+      properties:
+        source_id: { type: string }
+        source_url: { type: string }
+        paragraph_id: { type: string }
+        text: { type: string }
+        char_start: { type: integer, minimum: 0 }
+        char_end: { type: integer, minimum: 0 }
+    TopicComparison:
+      type: object
+      required: [topic_terms, supporting_sources, independent_support_count, excerpts, consensus]
+      properties:
+        topic_terms: { type: array, items: { type: string } }
+        supporting_sources: { type: array, items: { type: string } }
+        independent_support_count: { type: integer, minimum: 0 }
+        excerpts:
+          type: array
+          items: { $ref: '#/components/schemas/ClaimExcerpt' }
+        consensus:
+          type: string
+          enum: [strong_consensus, partial_agreement, single_source, conflicting]
+    EvidenceConflict:
+      type: object
+      description: 独立した 2 つの出典の食い違い。規則だけで検出し、どちらが正しいかは判断しない。
+      required: [conflict_kind, topic_terms, claim_a, claim_b, summary]
+      properties:
+        conflict_kind:
+          type: string
+          enum: [numeric_discrepancy, date_discrepancy, polarity_conflict]
+        topic_terms: { type: array, items: { type: string } }
+        claim_a: { $ref: '#/components/schemas/ClaimExcerpt' }
+        claim_b: { $ref: '#/components/schemas/ClaimExcerpt' }
+        summary: { type: string }
+    EvidenceBundle:
+      type: object
+      description: LLM を使わずに組み立てた根拠。引用の位置と検証、出典の独立性、出典間の一致と食い違い。
+      required: [query, generated_at, sources, quotes, independence, comparisons, conflicts]
+      properties:
+        query: { type: string }
+        generated_at: { type: string, format: date-time }
+        sources:
+          type: array
+          items: { $ref: '#/components/schemas/GroundedSource' }
+        quotes:
+          type: array
+          items: { $ref: '#/components/schemas/LocatedQuote' }
+        independence: { $ref: '#/components/schemas/IndependenceReport' }
+        comparisons:
+          type: array
+          items: { $ref: '#/components/schemas/TopicComparison' }
+        conflicts:
+          type: array
+          items: { $ref: '#/components/schemas/EvidenceConflict' }
+    CitationCheck:
+      type: object
+      required: [citation, source_index, sentence, in_range, supported, matched_terms]
+      properties:
+        citation: { type: string, description: "レポート中の表記（例: `[1]`）" }
+        source_index: { type: integer, minimum: 0, description: 1 から数えた出典番号 }
+        sentence: { type: string }
+        in_range: { type: boolean, description: その番号の出典が存在する }
+        supported: { type: boolean, description: 出典の本文が主張の語を十分に含む }
+        matched_terms: { type: array, items: { type: string } }
+    ResearchRequest:
+      type: object
+      description: 省略した上限には設定の値を使う。
+      required: [question]
+      properties:
+        question: { type: string, minLength: 1, maxLength: 2048 }
+        queries:
+          type: array
+          items: { type: string, maxLength: 2048 }
+          description: 計画の代わりに使う検索語。重複を除き max_queries 件まで使う。
+        max_queries: { type: integer, minimum: 1, maximum: 10, description: 最初の段階の検索数。範囲外は丸める }
+        max_sources: { type: integer, minimum: 1, maximum: 50, description: レポートの出典数。範囲外は丸める }
+        depth: { type: integer, minimum: 1, maximum: 3, description: "1（既定）は検索と本文取得、2 は構造化抽出と追加検索、3 はサイトマップと関連ページ。範囲外は 400" }
+        timeout_secs: { type: integer, minimum: 1, description: 全体の期限（秒）。research.deadline が上限 }
+        max_requests: { type: integer, minimum: 1, maximum: 60, description: 検索・ページ取得・サイトマップの合計回数。範囲外は丸める }
+        max_tokens: { type: integer, minimum: 256, maximum: 64000, description: JSON 全体のトークン上限。範囲外は 400 }
+        tokenizer: { type: string, enum: [cl100k_base, o200k_base], description: 既定 cl100k_base }
+        include_evidence: { type: boolean, description: 既定は depth 2 以上で true }
+        stream: { type: boolean, description: 途中経過を逐次返す。形式の既定は sse }
+        stream_format: { type: string, enum: [sse, ndjson], description: 指定すると stream も有効になる }
+    ResearchSource:
+      type: object
+      required: [url, title, content, query, source_id, stage]
+      properties:
+        url: { type: string }
+        title: { type: string }
+        content: { type: string, description: ページ本文。fetched_at が無ければ検索スニペット }
+        query: { type: string, description: この出典を見つけた検索語 }
+        source_id: { type: string, description: "evidence が使う ID。`s1` は `[1]` の出典" }
+        stage: { type: integer, minimum: 1, maximum: 3, description: 出典を見つけた段階 }
+        published: { type: string }
+        modified: { type: string }
+        fetched_at: { type: string, format: date-time, description: ページを読んだ時刻。スニペットだけの出典では省略 }
+    BudgetUsage:
+      type: object
+      required: [elapsed_ms, requests_used, max_requests, tokens_used, max_tokens, budget_exhausted]
+      properties:
+        elapsed_ms: { type: integer, minimum: 0 }
+        requests_used: { type: integer, minimum: 0, description: 開始した検索・ページ取得・サイトマップの数 }
+        max_requests: { type: integer, minimum: 0 }
+        tokens_used: { type: integer, minimum: 0, description: このレポートの JSON のトークン数 }
+        max_tokens: { type: [integer, "null"] }
+        budget_exhausted: { type: boolean }
+    ResearchReport:
+      type: object
+      description: 調査結果。予算切れや中断でも、それまでに集めた内容を返す。
+      required: [question, queries, sources, report, llm_used, elapsed_ms, status, truncated, depth, stages_completed, budget_usage]
+      properties:
+        question: { type: string }
+        queries: { type: array, items: { type: string }, description: 実際に検索した語。追加検索を含む }
+        sources:
+          type: array
+          items: { $ref: '#/components/schemas/ResearchSource' }
+          description: 重複を除いた出典。良いものから順
+        report: { type: [string, "null"], description: "`[n]` 引用付きの Markdown。LLM 未設定なら null" }
+        llm_used: { type: boolean }
+        elapsed_ms: { type: integer, minimum: 0 }
+        status: { type: string, enum: [complete, partial, cancelled] }
+        truncated: { type: boolean, description: 予算か中断で省いた内容がある }
+        stop_reason:
+          type: string
+          enum: [timeout, request_budget, token_budget, cancelled]
+          description: 打ち切った理由。最後まで終えたときは省略
+        depth: { type: integer, minimum: 1, maximum: 3 }
+        stages_completed: { type: integer, minimum: 0, maximum: 3 }
+        budget_usage: { $ref: '#/components/schemas/BudgetUsage' }
+        extracted_records:
+          type: array
+          items: { type: object, additionalProperties: true }
+          description: 読んだページの構造化レコード（Record に取得元の `url` を加えた形、depth 2 以上）。空なら省略
+        mapped_urls: { type: array, items: { type: string }, description: 上位サイトが宣言する URL（depth 3）。空なら省略 }
+        evidence:
+          $ref: '#/components/schemas/EvidenceBundle'
+          description: include_evidence が有効なときだけ返る。
+        citation_checks:
+          type: array
+          items: { $ref: '#/components/schemas/CitationCheck' }
+          description: report の `[n]` 引用を出典と照合した結果。空なら省略
   parameters:
+    Tokenizer:
+      name: tokenizer
+      in: query
+      required: false
+      schema: { type: string, enum: [cl100k_base, o200k_base] }
+      description: max_tokens の数え方。既定 cl100k_base。未知の名前は 400。
+    MaxTokens:
+      name: max_tokens
+      in: query
+      required: false
+      schema: { type: integer, minimum: 256, maximum: 64000 }
+      description: |
+        JSON 応答全体のトークン上限。範囲外は 400。収まらない分は削り、`truncated_by_budget`
+        （`/research` では `truncated` と `stop_reason`）で知らせる。`/research` 以外では、必須項目だけでも
+        収まらなければ 400。
     Q:
       name: q
       in: query
@@ -419,6 +679,7 @@ components:
 paths:
   /search:
     get:
+      operationId: getSearch
       summary: Search
       parameters:
         - $ref: '#/components/parameters/Q'
@@ -454,6 +715,14 @@ paths:
             設定が local_only のとき、または外部エンジンが
             1 つもないときは、どの値を指定しても local_only として扱う。local_only では
             include_raw_content=1 でも本文を取得しない。
+        - name: include_evidence
+          in: query
+          schema: { type: string, enum: ['0', '1', 'true', 'false', 'on', 'off', 'yes', 'no'] }
+          description: |
+            1 で JSON に evidence を加える。返却した結果の本文（include_raw_content=1 のとき）か
+            スニペットから、LLM を使わずに引用・独立性・食い違いをまとめる。html/csv/rss では無視する。
+        - $ref: '#/components/parameters/Tokenizer'
+        - $ref: '#/components/parameters/MaxTokens'
       responses:
         '200':
           description: 検索結果
@@ -461,7 +730,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/SearchResponse' }
         '400':
-          description: 入力不正（format 不正、q 空、q 過長、pageno 超過、timeout_limit 不正、mode 不正、engine エラー）
+          description: 入力不正（format 不正、q 空、q 過長、pageno 超過、timeout_limit 不正、mode 不正、tokenizer/max_tokens 不正、engine エラー）
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -471,6 +740,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
     post:
+      operationId: postSearch
       summary: Search（フォーム送信）
       requestBody:
         content:
@@ -481,6 +751,7 @@ paths:
         '400': { description: get と同じ }
   /autocompleter:
     get:
+      operationId: getAutocompleter
       summary: 検索候補
       description: 既知のバックエンド（duckduckgo / wikipedia / mwmbl）だけを対象にし、全体 5 秒で打ち切る。limiter の対象。
       parameters:
@@ -497,6 +768,7 @@ paths:
           description: limiter
   /map:
     get:
+      operationId: getMap
       summary: サイトの URL 一覧（上流にない拡張）
       description: |
         robots.txt の Sitemap 宣言 → sitemap index → シードページのリンクの順に発見する。
@@ -520,6 +792,7 @@ paths:
         '502': { description: "予期しない取得層の失敗（robots.txt・sitemap・シードの個別失敗は 200 の `errors[]` に入る）" }
   /extract:
     get:
+      operationId: getExtract
       summary: ページからの構造化抽出（上流にない拡張）
       description: |
         JSON-LD・定義リスト・表のすべてからレコードを集めて返す（各レコードの `source` で形式を判別できる）。
@@ -541,23 +814,29 @@ paths:
         '502': { description: 取得失敗 }
   /scrape:
     get:
+      operationId: getScrape
       summary: 1 ページの取得結果（上流にない拡張）
       description: |
         ページを 1 回だけ取得し、指定した形式で返す: `markdown`（見出し・リンク・
         リスト・コード・引用・表の構造を保持した Markdown）、`links`（同一 origin の
-        リンク）、`records`（構造化レコード）、`raw`（取得本文）。
+        リンク）、`records`（構造化レコード）、`raw`（取得本文）、`chunks`（Markdown の
+        意味的な分割）。
         `title`/`description`/`canonical`/`language` メタデータも常に返す。
         相対リンクは最終配信 URL またはページ宣言の `<base href>` で解決する。
         PDF は `markdown` に抽出テキストを返す（markup 由来のフィールドは空）。
         検証済みリーダー（非公開アドレス拒否・robots.txt 遵守）を使い、limiter の対象。
       parameters:
         - { name: url, in: query, required: true, schema: { type: string }, description: 対象 URL（絶対 http(s)） }
-        - { name: formats, in: query, schema: { type: string }, description: "カンマ区切り（markdown,links,records,raw）。既定 markdown。未知の名前は 400。" }
+        - { name: formats, in: query, schema: { type: string }, description: "カンマ区切り（markdown,links,records,raw,chunks）。既定 markdown。未知の名前は 400。" }
         - { name: max_chars, in: query, schema: { type: integer, minimum: 1, maximum: 20000 }, description: markdown/raw の文字数上限（既定 4000） }
         - { name: include_fingerprint, in: query, schema: { type: string }, description: 本文の content fingerprint（16 桁 hex）を返す。0/false/no/off 以外で有効 }
         - { name: accept_language, in: query, schema: { type: string }, description: 上流取得時の Accept-Language（例 ja,en;q=0.8）。不正な値は 400 }
         - { name: if_modified_since, in: query, schema: { type: string, maxLength: 256 }, description: 条件付き再取得の If-Modified-Since。304 は status not_modified }
         - { name: if_none_match, in: query, schema: { type: string, maxLength: 256 }, description: 条件付き再取得の If-None-Match（前回の etag）。304 は status not_modified }
+        - { name: chunk_tokens, in: query, schema: { type: integer, minimum: 64, maximum: 4096 }, description: "chunks の 1 区切りの目標トークン数（既定 512）。範囲外は丸める" }
+        - { name: chunk_overlap, in: query, schema: { type: integer, minimum: 0, maximum: 512 }, description: "隣り合う chunks で重ねるトークン数（既定 64）。範囲外は丸める" }
+        - $ref: '#/components/parameters/Tokenizer'
+        - $ref: '#/components/parameters/MaxTokens'
       responses:
         '200':
           description: 取得結果（要求した形式のフィールドのみ返る）
@@ -565,13 +844,14 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ScrapeResult' }
         '400':
-          description: url 欠落・不正、formats の未知の名前
+          description: url 欠落・不正、formats の未知の名前、tokenizer/max_tokens 不正
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '429': { description: limiter }
         '502': { description: 取得失敗 }
     post:
+      operationId: postScrape
       summary: 複数ページの一括取得
       description: |
         `urls`（16 件まで）を同時 4 件・全体 60 秒の期限で取得する。
@@ -592,12 +872,16 @@ paths:
                   items: { type: string }
                 formats:
                   type: array
-                  items: { type: string, enum: [markdown, links, records, raw] }
+                  items: { type: string, enum: [markdown, links, records, raw, chunks] }
                 max_chars: { type: integer, minimum: 1, maximum: 20000 }
                 include_fingerprint: { type: boolean }
                 accept_language: { type: string, description: 上流取得時の Accept-Language }
                 if_modified_since: { type: string, maxLength: 256, description: 全 URL への If-Modified-Since }
                 if_none_match: { type: string, maxLength: 256, description: 全 URL への If-None-Match }
+                chunk_tokens: { type: integer, minimum: 64, maximum: 4096, description: 範囲外は丸める }
+                chunk_overlap: { type: integer, minimum: 0, maximum: 512, description: 範囲外は丸める }
+                tokenizer: { type: string, enum: [cl100k_base, o200k_base] }
+                max_tokens: { type: integer, minimum: 256, maximum: 64000, description: バッチ全体の JSON のトークン上限 }
       responses:
         '200':
           description: URL ごとの結果（要求順）
@@ -605,13 +889,14 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ScrapeBatchReport' }
         '400':
-          description: urls 空・16 件超過、formats の未知の名前
+          description: urls 空・16 件超過、formats の未知の名前、tokenizer/max_tokens 不正、フィールドの型違い
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '429': { description: limiter }
   /crawl:
     get:
+      operationId: getCrawl
       summary: サイト内クロール（上流にない拡張）
       description: |
         シードから同一 origin のリンクを幅優先で辿り、各ページの構造化 Markdown・
@@ -629,9 +914,12 @@ paths:
         - { name: exclude_paths, in: query, schema: { type: string }, description: "同上。include より優先。リダイレクト先にも適用される" }
         - { name: include_links, in: query, schema: { type: string }, description: "各ページの同一 origin リンク一覧も返す。0/false/no/off 以外で有効" }
         - { name: include_records, in: query, schema: { type: string }, description: "各ページの構造化レコード（JSON-LD/表/定義リスト、1ページ最大8件）も返す。0/false/no/off 以外で有効" }
+        - { name: include_chunks, in: query, schema: { type: string }, description: "各ページの Markdown を chunks（512 トークン目安、64 トークン重複）でも返す。0/false/no/off 以外で有効" }
         - { name: include_sitemap, in: query, schema: { type: string }, description: "サイトの sitemap が宣言する URL（リンクで辿れない孤立ページ）も depth=1 候補として取得。0/false/no/off 以外で有効" }
         - { name: max_chars, in: query, schema: { type: integer, minimum: 1, maximum: 20000 }, description: ページごとの文字数上限（既定 4000） }
         - { name: accept_language, in: query, schema: { type: string }, description: 全ページ取得時の Accept-Language。不正な値は 400 }
+        - $ref: '#/components/parameters/Tokenizer'
+        - $ref: '#/components/parameters/MaxTokens'
       responses:
         '200':
           description: "ページごとの結果と集計（期限到達時は truncated: true）"
@@ -639,7 +927,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/CrawlReport' }
         '400':
-          description: url 欠落・不正、include/exclude_paths の regex 不正
+          description: url 欠落・不正、include/exclude_paths の regex 不正、tokenizer/max_tokens 不正
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -647,18 +935,39 @@ paths:
         '502': { description: シードの取得失敗 }
   /research:
     get:
+      operationId: getResearch
       summary: 深掘り調査（上流にない拡張）
       description: |
         サブクエリ計画 → 検索 → 本文取得 →（LLM 設定時）引用付きレポート。
         全体期限 research.deadline（既定 120 秒）、同時実行 research.max_concurrency（既定 2）。
+        予算を使い切っても、それまでに集めた内容を 200 で返す。
+        逐次返却では `stage`・`query`・`source`・`evidence`・`warning` のイベントを送り、
+        最後の `done` が `report` にレポート全体を持つ。`Accept: text/event-stream` または
+        `application/x-ndjson` でも有効になる。
       parameters:
         - $ref: '#/components/parameters/Q'
         - { name: max_queries, in: query, schema: { type: integer, minimum: 1, maximum: 10 } }
         - { name: max_sources, in: query, schema: { type: integer, minimum: 1, maximum: 50 } }
+        - { name: depth, in: query, schema: { type: integer, minimum: 1, maximum: 3 }, description: "1（既定）は検索と本文取得、2 は構造化抽出と追加検索、3 はサイトマップと関連ページ。範囲外は 400" }
+        - { name: timeout_secs, in: query, schema: { type: integer, minimum: 1 }, description: 全体の期限（秒）。research.deadline が上限 }
+        - { name: max_requests, in: query, schema: { type: integer, minimum: 1, maximum: 60 }, description: 検索・ページ取得・サイトマップの合計回数。範囲外は丸める }
+        - $ref: '#/components/parameters/Tokenizer'
+        - $ref: '#/components/parameters/MaxTokens'
+        - { name: include_evidence, in: query, schema: { type: string }, description: "根拠（evidence）を返す。既定は depth 2 以上で有効。0/false/no/off で無効" }
+        - { name: stream, in: query, schema: { type: string }, description: "途中経過を逐次返す。0/false/no/off 以外で有効。形式の既定は sse" }
+        - { name: stream_format, in: query, schema: { type: string, enum: [sse, ndjson] }, description: 指定すると stream も有効になる。未知の値は 400 }
       responses:
-        '200': { description: 証拠バンドルと任意のレポート }
+        '200':
+          description: 調査レポート。予算を使い切ったときは `status` が partial になる
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResearchReport' }
+            text/event-stream:
+              schema: { type: string, description: "1 イベント 1 フレーム。`event:` は `type` と同じ" }
+            application/x-ndjson:
+              schema: { type: string, description: 1 行 1 イベント }
         '400':
-          description: q が空
+          description: q が空・過長、depth/max_tokens/tokenizer/stream_format 不正
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -668,12 +977,47 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '504':
-          description: research.deadline 超過
+          description: 何も集まらないうちに期限を超えた
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    post:
+      operationId: postResearch
+      summary: 深掘り調査（JSON ボディ）
+      description: GET と同じ調査。検索語を `queries` で直接渡せる。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ResearchRequest' }
+      responses:
+        '200':
+          description: 調査レポート。予算を使い切ったときは `status` が partial になる
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResearchReport' }
+            text/event-stream:
+              schema: { type: string, description: "1 イベント 1 フレーム。`event:` は `type` と同じ" }
+            application/x-ndjson:
+              schema: { type: string, description: 1 行 1 イベント }
+        '400':
+          description: question が空・過長、depth/max_tokens/tokenizer 不正、フィールドの型違い
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: limiter または同時実行超過
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '504':
+          description: 何も集まらないうちに期限を超えた
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
   /healthz:
     get:
+      operationId: getHealthz
       summary: プロセスの生存確認
       responses:
         '200':
@@ -683,6 +1027,7 @@ paths:
               schema: { type: string }
   /readyz:
     get:
+      operationId: getReadyz
       summary: 検索可能性の確認
       description: |
         有効な外部エンジンか開いているローカル索引があれば 200。
@@ -700,17 +1045,20 @@ paths:
               schema: { $ref: '#/components/schemas/Readiness' }
   /config:
     get:
+      operationId: getConfig
       summary: 公開設定と有効なエンジン一覧
       responses:
         '200':
           description: JSON
   /stats:
     get:
+      operationId: getStats
       summary: 実行統計（HTML）
       responses:
         '200': { description: 統計ページ }
   /stats/errors:
     get:
+      operationId: getStatsErrors
       summary: エンジン状態とエラー統計（JSON）
       description: "`/stats` に表示するものと同じエンジン状態を機械可読な配列で返す。休止、空結果による待機、サーキットブレーカーの状態を監視や運用スクリプトから読める。"
       responses:

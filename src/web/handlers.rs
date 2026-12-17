@@ -61,6 +61,12 @@ pub struct SearchParams {
     pub strategy: Option<String>,
     /// Sources to use: `hybrid`, `local_first`, `local_only` or `external_only`.
     pub mode: Option<String>,
+    /// Agent-facing extension: ground the JSON results in verified quotes.
+    pub include_evidence: Option<String>,
+    /// Encoding behind `max_tokens`: `cl100k_base` (default) or `o200k_base`.
+    pub tokenizer: Option<String>,
+    /// Bound of the serialised JSON answer, 256-64000.
+    pub max_tokens: Option<usize>,
 }
 
 /// Parameters of `/autocompleter`.
@@ -185,6 +191,14 @@ async fn run_search(
             return format_error(&state, &format, StatusCode::BAD_REQUEST, &message);
         }
     };
+
+    let budget =
+        match super::scrape_api::token_budget(params.tokenizer.as_deref(), params.max_tokens) {
+            Ok((_, budget)) => budget,
+            Err(message) => {
+                return format_error(&state, &format, StatusCode::BAD_REQUEST, &message);
+            }
+        };
 
     let mode = match params
         .mode
@@ -361,7 +375,34 @@ async fn run_search(
                 .as_deref()
                 .map(|value| matches!(value, "1" | "true" | "on" | "yes"))
                 .unwrap_or(false);
-            if full {
+            let include_evidence = params
+                .include_evidence
+                .as_deref()
+                .is_some_and(|value| matches!(value, "1" | "true" | "on" | "yes"));
+            if include_evidence || budget.info().is_some() {
+                let options = super::feeds::JsonOptions {
+                    full,
+                    include_evidence,
+                    budget,
+                };
+                // Grounding and token counting are CPU work.
+                let built = tokio::task::spawn_blocking(move || {
+                    super::feeds::agent_json(&response, &suspended, options)
+                })
+                .await;
+                match built {
+                    Ok(Ok(value)) => axum::Json(value).into_response(),
+                    Ok(Err(message)) => {
+                        format_error(&state, &format, StatusCode::BAD_REQUEST, &message)
+                    }
+                    Err(_) => format_error(
+                        &state,
+                        &format,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "the response could not be prepared",
+                    ),
+                }
+            } else if full {
                 axum::Json(super::feeds::json_response_full(&response, &suspended)).into_response()
             } else {
                 axum::Json(super::feeds::upstream_json(&response, &suspended)).into_response()
