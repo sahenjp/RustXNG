@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rustxng"
+version = "0.70.0"
+description = "Zero-dependency Python client for the RustXNG HTTP API"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "AGPL-3.0-or-later"
+keywords = ["searxng", "metasearch", "web-search", "scraping", "agent"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Internet :: WWW/HTTP :: Indexing/Search",
+]
+# Deliberately empty: the client is stdlib-only so it can be dropped into any
+# agent environment without installing anything.
+dependencies = []
+
+[tool.setuptools]
+packages = ["rustxng"]
