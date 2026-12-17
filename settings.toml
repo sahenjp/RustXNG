@@ -56,7 +56,7 @@ local_index_merge = true
 #                   リクエストの mode= でも解除できない
 #   external_only … 外部エンジンだけを使う（engines=local_index の明示指定は有効）
 # mode = "hybrid"
-# local_first が外部を呼ばずに済ませる条件: 重複を除いた件数（1〜100）と、
+# local_first が外部を呼ばずに済ませる条件: 重複を除いた件数（1〜40）と、
 # 最上位ヒットの BM25 スコア（0〜1000）。両方を満たす必要がある。
 local_first_min_results = 5
 local_first_min_score = 1.0
