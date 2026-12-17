@@ -1097,7 +1097,7 @@ pub(super) fn lock_operation(path: &Path) -> Result<File, String> {
     )
     .map_err(|error| format!("open operation lock {lock:?}: {error}"))?;
     file.try_lock()
-        .map_err(|error| format!("lock index {path:?}: {error}"))?;
+        .map_err(|error| format!("lock index writer {path:?}: {error}"))?;
     let recovery = sibling(path, "rxng-recovery")?;
     match recovery.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(file),
