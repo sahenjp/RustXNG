@@ -78,6 +78,10 @@ curl --fail --get 'http://127.0.0.1:29483/search' \
 
 검색 매개변수로는 `language`, `engines`, `include_domains`, `exclude_domains`, `time_range`, `include_raw_content=1`, `accept_language`를 사용할 수 있습니다. 알 수 없는 검색원 이름을 오류로 처리하려면 `strict_engines=1`을 지정하세요. 기본값은 SearXNG 호환 대체 동작입니다. 기간 필터는 제공자 지원 여부에 따라 달라집니다.
 
+`explain=1`을 지정하면 JSON에 각 결과의 `score_breakdown`과 응답 전체의 `query_understanding`이 추가됩니다. `max_results`(1~200)로 반환할 결과 수를 제한할 수 있으며, 생략하면 수집한 결과를 모두 반환합니다.
+
+`search.max_results_per_domain`은 검색원이나 `include_domains`를 지정하지 않은 일반 카테고리 검색에서 같은 호스트의 결과가 설정 수를 넘으면 초과분을 다른 사이트 뒤로 옮깁니다. 특정 사이트로 이동하려는 검색과 검색어에 명시된 사이트의 공식 호스트는 적용 대상에서 제외됩니다. `0`으로 설정하면 이 기능이 꺼집니다.
+
 MCP 서버를 stdio로 시작합니다.
 
 ```bash
@@ -94,7 +98,7 @@ auth_token = "change-me"
 
 MCP 도구는 읽기 전용입니다.
 
-- `search`: 순위순으로 최대 10개(기본 5개)를 반환하며 발췌문은 결과당 500자로 제한됩니다.
+- `search`: 순위순으로 최대 10개(기본 5개)를 반환하며 발췌문은 결과당 500자로 제한됩니다. `explain: true`를 지정하면 응답 크기 한도 안에서 점수 내역과 검색어 분석을 반환합니다.
 - `read_page`: 같은 세션의 `search`가 반환한 URL의 본문을 반환합니다. `query`를 지정하면 추출된 본문에서 관련 구절 최대 3개로 좁힙니다. 기본 4,000자, `max_chars`는 최대 20,000자이며 `offset`과 `next_offset`으로 이어서 읽습니다.
 - `scrape_page`: `search`가 반환한 URL에서 Markdown, 메타데이터, 링크, 레코드, 핑거프린트를 반환합니다. `/scrape`와 같은 수집 경로입니다.
 

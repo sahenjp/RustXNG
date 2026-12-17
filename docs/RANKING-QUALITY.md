@@ -111,7 +111,7 @@ spam_penalty = text_match_weight * (content_flag + 0.5 * domain_flag)
 次の場合は適用しない。
 
 - 値が 0、または `SearchIntent::Navigational` と判定したクエリ
-- 検索元・カテゴリ・`include_domains` を指定した検索（単一エンジン指定を含む）
+- 検索元を明示した検索、`general` 以外のカテゴリを含む検索、`include_domains` を指定した検索
 - `canonical_host_for_query` が返す名指しサイトの結果（同じサイトのほかの結果も数えない）
 - ホストを持たない結果
 
@@ -125,8 +125,10 @@ HTTP の `format=json&explain=1` と MCP `search` の `explain: true` は、各�
 
 - 内訳は上の式の各項で、合計は丸め誤差を除いて `score` と一致する。
   重複を統合した結果では、代表として残った側の値である。
+- HTTP では根拠を加えた分だけ JSON 応答が大きくなる。`max_results` を指定すると
+  1〜200 件の範囲で件数を制限できる。省略時は検索で集約した結果を返す。
 - MCP の根拠は応答サイズの上限に含まれる。スニペットを縮めても収まらない場合は、
-  結果を減らす前に根拠を省き、`truncated` を true にする。
+  根拠を省き、元のスニペットから通常の応答と同じ方法でサイズを調整する。
 - Rust からは `SearchRequest::explain`、または `ResultContainer::set_explain` と
   `close_with_understanding` を使う。
 
@@ -164,7 +166,8 @@ HTTP の `format=json&explain=1` と MCP `search` の `explain: true` は、各�
 ## 設定の検証
 
 - `Settings::validate` で `consensus_weight` と `text_match_weight` が
-  有限かつ 0〜100 であることを検査する。
+  有限かつ 0〜100 であることを検査する。`relevance_weight`、`authority_weight`、
+  `embedding_weight`、`official_sites_weight` と検索元の `weight` は有限かつ 0〜1000 とする。
 - `max_results_per_domain` は 0〜200 であることを検査する。
 - `Settings::warnings` は 20 を超える値に対して「位置融合を打ち消し得る」と
   警告する。既定値では警告しない（既存の警告テストも維持）。

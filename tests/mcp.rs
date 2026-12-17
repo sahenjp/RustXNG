@@ -11,8 +11,8 @@ use axum::Router;
 use axum::http::header;
 use axum::response::Redirect;
 use axum::routing::get;
-use rmcp::model::{CallToolRequestParams, CallToolResult};
-use rmcp::service::RunningService;
+use rmcp::model::{CallToolRequestParams, CallToolResult, ErrorCode};
+use rmcp::service::{RunningService, ServiceError};
 use rmcp::{RoleClient, ServiceExt};
 use serde_json::{Value, json};
 
@@ -204,6 +204,9 @@ async fn tools_are_listed_read_only_with_schemas() {
         assert!(tool.output_schema.is_some(), "{}", tool.name);
         let input = serde_json::to_value(&*tool.input_schema).unwrap();
         assert_eq!(input["additionalProperties"], json!(false), "{}", tool.name);
+        if tool.name == "search" {
+            assert_eq!(input["properties"]["query"]["maxLength"], 2048);
+        }
         // No nullable types: strict tool-calling clients reject them.
         assert!(
             !input.to_string().contains("null"),
@@ -367,6 +370,49 @@ async fn search_explains_the_ranking_only_on_request() {
             serde_json::from_value(result["score_breakdown"].clone()).unwrap();
         assert!((breakdown.total() - result["score"].as_f64().unwrap()).abs() < 1e-9);
     }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn search_restores_snippets_when_explanations_do_not_fit() {
+    let Fixture { client, .. } = connect().await;
+    for (budget, query, offset, limit) in [(780, "latest rust", 0, 3), (350, "rust", 5, 1)] {
+        let mut args = json!({
+            "query": query, "offset": offset, "limit": limit, "max_payload_chars": budget
+        });
+        let plain = call(&client, "search", args.clone()).await;
+        args["explain"] = true.into();
+        let explained = call(&client, "search", args).await;
+        assert_ne!(plain.is_error, Some(true), "{budget} plain: {plain:?}");
+        assert_ne!(
+            explained.is_error,
+            Some(true),
+            "{budget} explained: {explained:?}"
+        );
+        let plain = structured(&plain);
+        assert_eq!(structured(&explained), plain, "{budget} characters");
+        assert!(!plain["results"][0]["snippet"].as_str().unwrap().is_empty());
+    }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn search_rejects_queries_above_the_character_limit() {
+    let Fixture { client, .. } = connect().await;
+    let Value::Object(arguments) = json!({"query": "語".repeat(2049)}) else {
+        unreachable!()
+    };
+    let error = client
+        .call_tool(CallToolRequestParams::new("search").with_arguments(arguments))
+        .await
+        .unwrap_err();
+    let ServiceError::McpError(error) = error else {
+        panic!("expected invalid params, got {error:?}");
+    };
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+    assert!(error.message.contains("2048 characters"), "{error:?}");
+    let accepted = call(&client, "search", json!({"query": "語".repeat(2048)})).await;
+    assert_eq!(structured(&accepted)["query"], "語".repeat(2048));
     client.cancel().await.unwrap();
 }
 

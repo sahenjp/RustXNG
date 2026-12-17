@@ -308,9 +308,20 @@ pub(super) fn score_candidate(
     now: DateTime<Utc>,
 ) -> (f64, ScoreBreakdown) {
     let rel = relevance_score(result, terms);
+    let bounded = |weight: f64| {
+        if (0.0..=1000.0).contains(&weight) {
+            weight
+        } else {
+            0.0
+        }
+    };
+    let relevance = bounded(options.relevance);
+    let consensus_weight = bounded(options.consensus);
+    let text_weight = bounded(options.text_match);
+    let authority_weight = bounded(options.authority);
     let mut score = ScoreBreakdown {
-        position,
-        relevance: options.relevance * rel,
+        position: if position.is_finite() { position } else { 0.0 },
+        relevance: relevance * rel,
         agreement: 0.0,
         text_match: 0.0,
         freshness: 0.0,
@@ -321,20 +332,19 @@ pub(super) fn score_candidate(
         embedding: 0.0,
         site_promotion: 0.0,
     };
-    if options.consensus > 0.0 {
+    if consensus_weight > 0.0 {
         score.agreement =
-            options.consensus * consensus(result.engines.len()) * normalized_rrf(&result.positions);
+            consensus_weight * consensus(result.engines.len()) * normalized_rrf(&result.positions);
     }
-    if options.text_match > 0.0 {
-        score.text_match =
-            options.text_match * text_match(&result.title, &result.content, terms, signals);
+    if text_weight > 0.0 {
+        score.text_match = text_weight * text_match(&result.title, &result.content, terms, signals);
         let recency_weight = if signals.recent { 1.0 } else { 0.5 };
         score.freshness =
             recency_weight * score.text_match * freshness(result.published_date.as_deref(), now);
-        score.spam_penalty = options.text_match * spam_penalty(result);
+        score.spam_penalty = text_weight * spam_penalty(result);
     }
-    if options.authority > 0.0 {
-        score.authority = options.authority * (authority(query, &result.url) - 0.5);
+    if authority_weight > 0.0 {
+        score.authority = authority_weight * (authority(query, &result.url) - 0.5);
     }
     let adjustment = page_language_adjustment(query, &result.url);
     let language = wikipedia_language_penalty(query, &result.url)
@@ -343,7 +353,7 @@ pub(super) fn score_candidate(
         } else {
             adjustment
         };
-    score.language = options.relevance * language;
+    score.language = relevance * language;
     (rel, score)
 }
 
@@ -686,57 +696,52 @@ fn canonical_matches(host: &str, domain: &str) -> bool {
 /// site-scoped second pass when the site's own page did not surface.
 pub fn canonical_host_for_query(query: &str) -> Option<&'static str> {
     let lower = query.to_lowercase();
-    let words: Vec<&str> = lower
-        .split(|character: char| {
-            !character.is_alphanumeric() && character != '.' && character != '-'
-        })
-        .collect();
-    for authority in AUTHORITIES {
-        let named = authority.names.iter().any(|name| {
-            words.iter().any(|word| word == name)
-                || (name.chars().count() >= 6 && lower.contains(name))
-        });
-        if named {
-            // Prefer the most specific canonical host (the documentation one).
-            return authority
-                .canonical
-                .iter()
-                .max_by_key(|domain| domain.split('.').count())
-                .copied();
-        }
-    }
-    None
+    let (_, preferred) = named_canonical(&lower)?;
+    Some(preferred)
 }
 
-/// Pick the canonical host this query is really asking for.
-///
-/// A site can name several hosts, and the right one depends on the wording:
-/// "docker hub" wants hub.docker.com while "docker run reference" wants
-/// docs.docker.com. Score each host by how many of its distinctive labels
-/// appear in the query, then prefer the more specific host on a tie.
-fn best_canonical_for(query: &str, host: &str, authority: &Authority) -> Option<bool> {
-    let words: Vec<String> = query
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(str::to_string)
+fn named_canonical(lower: &str) -> Option<(&'static Authority, &'static str)> {
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '.' && c != '-')
         .collect();
-    let score = |domain: &str| -> (usize, usize) {
-        let labels: Vec<&str> = domain.split('.').collect();
-        let distinctive = labels[..labels.len().saturating_sub(2)]
+    let mut matched: Option<(&Authority, usize)> = None;
+    for authority in AUTHORITIES {
+        // A short name only matches a whole word. A longer name can occur in a compound.
+        let length = authority
+            .names
             .iter()
-            .filter(|label| words.iter().any(|word| word == *label))
-            .count();
-        (distinctive, labels.len())
-    };
-    let global = authority.canonical.iter().map(|d| score(d)).max()?;
-    let matching = authority
+            .filter(|name| {
+                words.contains(name) || (name.chars().count() >= 6 && lower.contains(*name))
+            })
+            .map(|name| name.chars().count())
+            .max();
+        if let Some(length) = length
+            && matched.is_none_or(|(_, best)| length > best)
+        {
+            matched = Some((authority, length));
+        }
+    }
+    let (authority, _) = matched?;
+    let preferred = authority
         .canonical
         .iter()
-        .filter(|domain| canonical_matches(host, domain))
-        .map(|domain| score(domain))
-        .max()?;
-    Some(matching == global)
+        .copied()
+        .max_by_key(|domain| canonical_host_score(lower, domain))?;
+    Some((authority, preferred))
+}
+
+fn canonical_host_score(lower: &str, domain: &str) -> (usize, usize) {
+    let labels = domain.rsplit('.');
+    let count = labels.clone().count();
+    let matching = labels
+        .skip(2)
+        .filter(|label| {
+            lower
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| word == *label)
+        })
+        .count();
+    (matching, count)
 }
 
 /// How authoritative a result is for this query, in 0.0 ..= 1.0.
@@ -750,47 +755,27 @@ pub(crate) fn authority(query: &str, url: &str) -> f64 {
         Some(host) => host,
         None => return 0.5,
     };
-    let words: Vec<&str> = lower
-        .split(|character: char| {
-            !character.is_alphanumeric() && character != '.' && character != '-'
-        })
-        .collect();
-    // Several sites can be named at once ("docker hub" also names "docker"), so
-    // take the most specific name that matched: the longer phrase wins.
-    let mut matched: Option<(&Authority, usize)> = None;
-    for authority in AUTHORITIES {
-        // A short name only matches a whole word ("git" must not match "github");
-        // a distinctive name may appear inside a compound ("postgresql").
-        let score = authority
-            .names
-            .iter()
-            .filter(|name| {
-                words.iter().any(|word| word == *name)
-                    || (name.chars().count() >= 6 && lower.contains(*name))
-            })
-            .map(|name| name.chars().count())
-            .max();
-        if let Some(score) = score {
-            if matched.is_none_or(|(_, best)| score > best) {
-                matched = Some((authority, score));
-            }
-        }
+    let is_mirror = || MIRRORS.iter().any(|domain| domain_matches(&host, domain));
+    let Some((authority, preferred)) = named_canonical(&lower) else {
+        return if is_mirror() { 0.2 } else { 0.5 };
+    };
+    if canonical_matches(&host, preferred) {
+        return 1.0;
     }
+    if let Some(score) = authority
+        .canonical
+        .iter()
+        .filter(|domain| canonical_matches(&host, domain))
+        .map(|domain| canonical_host_score(&lower, domain))
+        .max()
     {
-        let Some((authority, _)) = matched else {
-            if MIRRORS.iter().any(|mirror| domain_matches(&host, mirror)) {
-                return 0.2;
-            }
-            return 0.5;
+        return if score == canonical_host_score(&lower, preferred) {
+            1.0
+        } else {
+            0.85
         };
-        if let Some(best) = best_canonical_for(query, &host, authority) {
-            return if best { 1.0 } else { 0.85 };
-        }
-        if MIRRORS.iter().any(|mirror| domain_matches(&host, mirror)) {
-            return 0.0;
-        }
-        0.4
     }
+    if is_mirror() { 0.0 } else { 0.4 }
 }
 
 /// Moves results beyond `max_per_host` per site behind the rest, dropping none.
@@ -1391,6 +1376,83 @@ mod tests {
             Some("docs.docker.com")
         );
         assert_eq!(canonical_host_for_query("some random topic"), None);
+    }
+
+    #[test]
+    fn named_site_exemption_follows_the_longest_authority_match() {
+        let query = "docker hub";
+        let hub = "https://hub.docker.com";
+        let docs = "https://docs.docker.com";
+        assert_eq!(canonical_host_for_query(query), Some("hub.docker.com"));
+        assert_eq!(authority(query, hub), 1.0);
+        assert!(authority(query, docs) < 1.0);
+        let urls = [
+            format!("{hub}/one"),
+            format!("{hub}/two"),
+            format!("{docs}/one"),
+            format!("{docs}/two"),
+            "https://example.org/".into(),
+        ];
+        let results = urls.iter().map(|url| SearchResult::new(url, url)).collect();
+        let ranked = diversify_by_host(results, 1, canonical_host_for_query(query));
+        assert_eq!(
+            ranked.iter().map(|result| &result.url).collect::<Vec<_>>(),
+            [&urls[0], &urls[1], &urls[2], &urls[4], &urls[3]]
+        );
+    }
+
+    #[test]
+    fn host_allowances_distinguish_ipv6_and_normalize_dns_dots() {
+        let urls = [
+            "https://[2001:db8::1]/a",
+            "https://[2001:db8::1]:8080/b",
+            "https://[2001:db8::2]/a",
+            "https://example.org./a",
+            "https://EXAMPLE.ORG/b",
+            "https://example.net/a",
+        ];
+        let results = urls
+            .iter()
+            .map(|url| SearchResult::new(*url, *url))
+            .collect();
+        let ranked = diversify_by_host(results, 1, None);
+        assert_eq!(
+            ranked
+                .iter()
+                .map(|result| result.url.as_str())
+                .collect::<Vec<_>>(),
+            [urls[0], urls[2], urls[3], urls[5], urls[1], urls[4]]
+        );
+    }
+
+    #[test]
+    fn non_finite_ranking_inputs_yield_numeric_breakdown_fields() {
+        let result = SearchResult::new("https://example.org/rust", "rust");
+        for weight in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e18] {
+            let options = RankingOptions {
+                relevance: weight,
+                authority: weight,
+                consensus: weight,
+                text_match: weight,
+            };
+            let (_, breakdown) = score_candidate(
+                &result,
+                f64::INFINITY,
+                &query_terms("rust"),
+                "rust",
+                &options,
+                &RankingSignals::default(),
+                Utc::now(),
+            );
+            assert_eq!(breakdown.total(), 0.0);
+            let json = serde_json::to_value(breakdown).unwrap();
+            assert!(
+                json.as_object()
+                    .unwrap()
+                    .values()
+                    .all(|field| field.is_number())
+            );
+        }
     }
 
     #[test]
