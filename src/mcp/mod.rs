@@ -769,16 +769,17 @@ fn fit_search_payload(
     }
     let original_truncated = output.truncated;
     let original_items = (output.query_understanding.is_some()
-        || output
-            .results
-            .iter()
-            .any(|item| item.score.is_some() || item.score_breakdown.is_some()))
+        || output.search_mode.is_some()
+        || output.fallback_used.is_some()
+        || output.results.iter().any(|item| {
+            item.score.is_some() || item.score_breakdown.is_some() || item.source_family.is_some()
+        }))
     .then(|| output.results.clone());
     if fit_search_snippets(output, &fits)? {
         return Ok(());
     }
     if let Some(items) = original_items {
-        // Reuse the budget spent on explanations for the original snippets.
+        // Restore snippets with the budget spent on optional metadata.
         output.results = items;
         output.truncated = original_truncated;
         output.query_understanding = None;
@@ -787,9 +788,7 @@ fn fit_search_payload(
         for item in &mut output.results {
             item.score = None;
             item.score_breakdown = None;
-            // Without a reported mode, only local evidence is worth naming.
-            item.source_family
-                .take_if(|family| family.as_str() == "external");
+            item.source_family = None;
         }
         if fits(output)? || fit_search_snippets(output, &fits)? {
             return Ok(());

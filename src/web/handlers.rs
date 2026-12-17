@@ -949,7 +949,7 @@ fn prometheus_metrics(state: &AppState) -> String {
     let readiness = crate::diagnostics::Readiness::evaluate(
         state.settings(),
         state.searcher.registry.len(),
-        Some(state.searcher.local_index.is_some() || state.searcher.wiki_index.is_some()),
+        Some(state.searcher.has_open_index()),
     );
     render_prometheus(
         &state.searcher.metrics.snapshot(),
@@ -1069,7 +1069,7 @@ fn render_prometheus(
     ));
     gauge(
         "searxng_local_index",
-        "1 when a configured local index exists on disk",
+        "1 when a configured local index is open",
         &mut out,
     );
     out.push_str(&format!(
@@ -1292,7 +1292,7 @@ pub async fn readyz(State(state): State<AppState>) -> Response {
     let readiness = crate::diagnostics::Readiness::evaluate(
         state.settings(),
         state.searcher.registry.len(),
-        Some(state.searcher.local_index.is_some() || state.searcher.wiki_index.is_some()),
+        Some(state.searcher.has_open_index()),
     );
     let status = if readiness.ready {
         StatusCode::OK
@@ -1697,7 +1697,7 @@ searxng_ready 1
 # HELP searxng_engines_configured Engines built from the configuration
 # TYPE searxng_engines_configured gauge
 searxng_engines_configured 1
-# HELP searxng_local_index 1 when a configured local index exists on disk
+# HELP searxng_local_index 1 when a configured local index is open
 # TYPE searxng_local_index gauge
 searxng_local_index 0
 # HELP searxng_limiter_requests_total Requests seen by the limiter, by verdict
