@@ -632,6 +632,8 @@ struct ExtractedPage {
     max_chars: usize,
     content: PageContent,
     generation: Option<Arc<()>>,
+    redirect_chain: Vec<reqwest::Url>,
+    max_age: Option<Duration>,
     saved: Instant,
 }
 
@@ -800,12 +802,27 @@ impl PageReader {
                 return Ok(page);
             }
             let page = source.fetch(&parsed, max_chars).await?;
-            self.store_extracted(key, max_chars, &page, None);
+            self.store_extracted(key, max_chars, &page, None, Vec::new(), None);
             return Ok(page);
+        }
+        // Check session-cached extracted text for redirected pages while re-validating
+        // every hop against public-address and robots.txt rules.
+        if let Some((page, chain)) = self.extracted_redirected_page(&key, max_chars) {
+            let mut allowed = true;
+            for hop in &chain {
+                if !is_fetchable(hop) || !self.robots_allow(hop).await {
+                    allowed = false;
+                    break;
+                }
+            }
+            if allowed {
+                return Ok(page);
+            }
+            self.remove_extracted(&key);
         }
         // The direct fetch checks robots.txt on the initial URL and every
         // redirect before sending a page request.
-        let (body, _, generation) = tokio::time::timeout(
+        let (body, _, generation, redirect_chain) = tokio::time::timeout(
             FETCH_TIMEOUT,
             self.fetch_cached(parsed, language, false, None, &ConditionalHeaders::NONE),
         )
@@ -816,6 +833,12 @@ impl PageReader {
         {
             return Ok(page);
         }
+        let body_policy = match &body {
+            PageBody::Text { cache_policy, .. } | PageBody::Pdf { cache_policy, .. } => {
+                *cache_policy
+            }
+            PageBody::NotModified { cache_policy, .. } => cache_policy.unwrap_or_default(),
+        };
         let mut degraded: Option<(Option<String>, Option<String>)> = None;
         let (text, source_truncated) = match body {
             PageBody::Text {
@@ -891,9 +914,44 @@ impl PageReader {
             error: degraded.as_ref().and_then(|(_, error)| error.clone()),
         };
         if let Some(generation) = generation {
-            self.store_extracted(key, max_chars, &content, Some(generation));
+            self.store_extracted(key, max_chars, &content, Some(generation), Vec::new(), None);
+        } else if !redirect_chain.is_empty()
+            && !body_policy.prohibited
+            && body_policy.max_age != Some(Duration::ZERO)
+        {
+            self.store_extracted(
+                key,
+                max_chars,
+                &content,
+                None,
+                redirect_chain,
+                body_policy.max_age,
+            );
         }
         Ok(content)
+    }
+
+    fn extracted_redirected_page(
+        &self,
+        key: &str,
+        max_chars: usize,
+    ) -> Option<(PageContent, Vec<reqwest::Url>)> {
+        let base_ttl = self.page_cache.ttl();
+        if base_ttl.is_zero() {
+            return None;
+        }
+        let mut cache = self.extracted.lock().unwrap_or_else(|p| p.into_inner());
+        let position = cache.iter().position(|entry| {
+            entry.key == key
+                && entry.max_chars == max_chars
+                && entry.generation.is_none()
+                && !entry.redirect_chain.is_empty()
+                && entry.saved.elapsed() < entry.max_age.map_or(base_ttl, |age| age.min(base_ttl))
+        })?;
+        let entry = cache.remove(position)?;
+        let result = (entry.content.clone(), entry.redirect_chain.clone());
+        cache.push_back(entry);
+        Some(result)
     }
 
     fn extracted_page(
@@ -908,7 +966,10 @@ impl PageReader {
                 && entry.max_chars == max_chars
                 && match (&entry.generation, generation) {
                     (Some(saved), Some(current)) => Arc::ptr_eq(saved, current),
-                    (None, None) => entry.saved.elapsed() < self.page_cache.ttl(),
+                    (None, None) => {
+                        entry.redirect_chain.is_empty()
+                            && entry.saved.elapsed() < self.page_cache.ttl()
+                    }
                     _ => false,
                 }
         })?;
@@ -924,6 +985,8 @@ impl PageReader {
         max_chars: usize,
         content: &PageContent,
         generation: Option<Arc<()>>,
+        redirect_chain: Vec<reqwest::Url>,
+        max_age: Option<Duration>,
     ) {
         if key.len() + content.text.len() > MAX_EXTRACTED_ENTRY_BYTES
             || self.page_cache.ttl().is_zero()
@@ -950,6 +1013,8 @@ impl PageReader {
             max_chars,
             content: content.clone(),
             generation,
+            redirect_chain,
+            max_age,
             saved: Instant::now(),
         });
     }
@@ -1132,7 +1197,7 @@ impl PageReader {
             .acquire()
             .await
             .map_err(|error| error.to_string())?;
-        let (mut body, hops, _) = tokio::time::timeout(
+        let (mut body, hops, _, _) = tokio::time::timeout(
             FETCH_TIMEOUT,
             self.fetch_cached(parsed, language, true, origin, conditional),
         )
@@ -1266,14 +1331,14 @@ impl PageReader {
         markup: bool,
         origin: Option<&reqwest::Url>,
         conditional: &ConditionalHeaders,
-    ) -> Result<(PageBody, u16, Option<Arc<()>>), String> {
+    ) -> Result<(PageBody, u16, Option<Arc<()>>, Vec<reqwest::Url>), String> {
         let key = PageCache::key(&url, language.as_str());
         let _guard = self.page_cache.inflight(&key).await;
         if origin.is_some() || !conditional.is_unconditional() {
-            let (body, hops) = self
+            let (body, hops, chain) = self
                 .fetch(url, language, markup, origin, conditional, None)
                 .await?;
-            return Ok((body, hops, None));
+            return Ok((body, hops, None, chain));
         }
         let matches_request = |page: &ServedPage| {
             page.redirect_hops == 0
@@ -1294,6 +1359,7 @@ impl PageReader {
                 page_body_from_served(&page, &metadata),
                 0,
                 Some(metadata.generation),
+                Vec::new(),
             ));
         }
 
@@ -1311,7 +1377,7 @@ impl PageReader {
                     if_none_match: page.etag.clone(),
                 }
             });
-        let (body, hops) = self
+        let (body, hops, chain) = self
             .fetch(url, language, markup, None, &conditional, Some(&key))
             .await?;
         if let PageBody::NotModified {
@@ -1332,7 +1398,7 @@ impl PageReader {
             }
             let body = page_body_from_served(&page, &metadata);
             let generation = self.store_page(&key, page, metadata);
-            return Ok((body, hops, generation));
+            return Ok((body, hops, generation, Vec::new()));
         }
         let generation = if hops == 0 {
             let (policy, body_bytes) = match &body {
@@ -1365,7 +1431,7 @@ impl PageReader {
         } else {
             None
         };
-        Ok((body, hops, generation))
+        Ok((body, hops, generation, chain))
     }
 
     fn store_page(&self, key: &str, page: ServedPage, metadata: CacheMetadata) -> Option<Arc<()>> {
@@ -1418,8 +1484,10 @@ impl PageReader {
         origin: Option<&reqwest::Url>,
         conditional: &ConditionalHeaders,
         cache_key: Option<&str>,
-    ) -> Result<(PageBody, u16), String> {
+    ) -> Result<(PageBody, u16, Vec<reqwest::Url>), String> {
         let mut redirects: u16 = 0;
+        let mut chain: Vec<reqwest::Url> = Vec::new();
+        let mut combined_policy = CachePolicy::default();
         // One politeness retry when a site asks for it: a 429/503 carrying a
         // Retry-After gets one bounded wait, never an open-ended loop.
         let mut rate_retried = false;
@@ -1444,6 +1512,9 @@ impl PageReader {
                     "the site's robots.txt asks automated tools not to read this page".into(),
                 );
             }
+            if chain.last() != Some(&url) {
+                chain.push(url.clone());
+            }
             let request = self.page_client.get(url.clone()).header(
                 "Accept",
                 "text/html,application/xhtml+xml;q=0.9,application/pdf;q=0.9,application/json;q=0.8,application/rss+xml;q=0.8,application/atom+xml;q=0.8,application/xml;q=0.8,text/xml;q=0.8,text/markdown;q=0.8,text/csv;q=0.8,text/tab-separated-values;q=0.8,text/plain;q=0.8",
@@ -1462,6 +1533,13 @@ impl PageReader {
                 .map_err(|error| format!("the page could not be fetched: {error}"))?;
             let status = received.status();
             let policy = cache_policy(received.headers());
+            if let Some(hop_policy) = policy {
+                combined_policy.prohibited |= hop_policy.prohibited;
+                if let Some(age) = hop_policy.max_age {
+                    combined_policy.max_age =
+                        Some(combined_policy.max_age.map_or(age, |prev| prev.min(age)));
+                }
+            }
             let redirected = status.is_redirection() && status != reqwest::StatusCode::NOT_MODIFIED;
             if let Some(key) = cache_key
                 && redirects == 0
@@ -1536,6 +1614,7 @@ impl PageReader {
                     cache_policy: policy,
                 },
                 redirects,
+                chain,
             ));
         }
         if !response.status().is_success() {
@@ -1601,7 +1680,7 @@ impl PageReader {
                 .collect();
             (!values.is_empty()).then(|| values.join(", "))
         };
-        let cache_policy = policy.unwrap_or_default();
+        let cache_policy = combined_policy;
         // Read at most the configured decoded bytes, whatever Content-Length says.
         let max_bytes = self.max_body_bytes;
         let mut body = Vec::new();
@@ -1631,6 +1710,7 @@ impl PageReader {
                     body_bytes,
                 },
                 redirects,
+                chain,
             ))
         } else if is_pdf {
             Err("the response is not a PDF document".into())
@@ -1649,6 +1729,7 @@ impl PageReader {
                     body_bytes,
                 },
                 redirects,
+                chain,
             ))
         } else {
             let shown: String = content_type.trim().chars().take(80).collect();
