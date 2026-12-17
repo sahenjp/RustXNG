@@ -10,9 +10,11 @@ use crate::engine::EngineItem;
 mod rank;
 
 pub use rank::{
-    ScoreBreakdown, canonical_host_for_query, page_language, query_terms, relevance_score,
+    ScoreBreakdown, canonical_host_for_query, diversify_by_host, page_language, query_terms,
+    relevance_score,
 };
 
+pub(crate) use rank::diversify_for_query;
 use rank::order_results;
 
 /// Result priority, upstream `MainResult.PriorityType`.
@@ -147,6 +149,9 @@ pub struct SearchResult {
     /// 検索クエリとの関連性（0.0〜1.0）。蒸留の可視化と、転載統合時の代表選択に使う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relevance_score: Option<f64>,
+    /// Components of `score`, only when the request asked for an explanation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_breakdown: Option<ScoreBreakdown>,
     /// Whether the result belongs to the group of the previous one (UI only).
     #[serde(skip)]
     pub open_group: bool,
@@ -309,6 +314,7 @@ pub struct ResultContainer {
     index: HashMap<String, usize>,
     source_ranks: Vec<Vec<SourceRank>>,
     dedup: DedupPolicy,
+    explain: bool,
     pub infoboxes: Vec<Infobox>,
     pub suggestions: BTreeSet<String>,
     pub answers: Vec<String>,
@@ -525,6 +531,11 @@ impl ResultContainer {
         self.dedup = policy;
     }
 
+    /// Keeps each result's [ScoreBreakdown] when the container closes.
+    pub fn set_explain(&mut self, explain: bool) {
+        self.explain = explain;
+    }
+
     /// Score and freeze the container (upstream close).
     ///
     /// This keeps the historical signature: the consensus and title/snippet
@@ -558,7 +569,8 @@ impl ResultContainer {
     }
 
     /// Like [Self::close_with], reporting each scored candidate before duplicate
-    /// consolidation. No breakdown is stored in the result or its JSON.
+    /// consolidation. Breakdowns stay out of the results unless
+    /// [Self::set_explain] enabled them.
     pub fn close_with_explanations(
         &mut self,
         weight_of: impl Fn(&str) -> f64,
@@ -570,7 +582,9 @@ impl ResultContainer {
         self.close_with_understanding(weight_of, query_terms, query_text, options, None, explain);
     }
 
-    pub(crate) fn close_with_understanding(
+    /// Like [Self::close_with_explanations], with the query analysis the search
+    /// pipeline uses: recency, focus terms, concepts and subquestions.
+    pub fn close_with_understanding(
         &mut self,
         weight_of: impl Fn(&str) -> f64,
         query_terms: &[String],
@@ -616,6 +630,7 @@ impl ResultContainer {
             );
             result.relevance_score = Some(relevance);
             result.score = breakdown.total();
+            result.score_breakdown = self.explain.then_some(breakdown);
             explain(result, breakdown);
         }
 
@@ -2247,6 +2262,46 @@ mod tests {
             assert_eq!(rank(true, &options), second, "{text}");
             assert_eq!(rank(true, &RankingOptions::default()), first, "{text}");
         }
+    }
+
+    #[test]
+    fn kept_breakdowns_include_the_query_analysis_and_follow_the_representative() {
+        let text = r#"latest "async runtime""#;
+        let query = crate::query::QueryUnderstanding::analyze(text);
+        let close = |explain: bool, query: Option<&crate::query::QueryUnderstanding>| {
+            let mut container = ResultContainer::new();
+            container.set_explain(explain);
+            let mut page = SearchResult::new("https://b.test/y", "Async runtime");
+            page.published_date = Some("2020-01-01".into());
+            container.extend("a", 1.0, vec![result("https://a.test/x", "Async runtime")]);
+            container.extend("b", 5.0, vec![EngineItem::Result(page)]);
+            container.close_with_understanding(
+                |_| 1.0,
+                &query_terms(text),
+                text,
+                &RankingOptions {
+                    text_match: 1.0,
+                    ..RankingOptions::default()
+                },
+                query,
+                |_, _| {},
+            );
+            container.ordered().to_vec()
+        };
+        let merged = close(true, Some(&query));
+        assert_eq!(merged.len(), 1, "the copies are consolidated");
+        assert_eq!(merged[0].url, "https://b.test/y");
+        let score = merged[0].score_breakdown.expect("kept breakdown");
+        assert_eq!(score.total(), merged[0].score);
+        assert_eq!(score.position, 5.0);
+        let plain = close(true, None)[0].score_breakdown.unwrap();
+        assert!(score.text_match > plain.text_match, "focus terms count");
+
+        let silent = close(false, Some(&query));
+        assert_eq!(silent[0].score, merged[0].score);
+        assert!(silent[0].score_breakdown.is_none());
+        let json = serde_json::to_value(&silent[0]).unwrap();
+        assert!(json.get("score_breakdown").is_none());
     }
 
     #[test]

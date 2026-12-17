@@ -29,6 +29,9 @@ fn default_shutdown_grace() -> u64 {
 /// this value. Kept here so diagnostics and the web layer share one number.
 pub const MAX_PAGENO: u32 = 1000;
 
+/// Largest `search.max_results_per_domain`, the most results one request returns.
+pub const MAX_RESULTS_PER_DOMAIN: usize = 200;
+
 /// The built-in defaults, embedded at compile time.
 pub const DEFAULT_SETTINGS: &str = include_str!("../settings.toml");
 
@@ -577,6 +580,10 @@ pub struct Search {
     /// and body are nearly identical. The rules are deliberately strict, so a
     /// false positive (merging two different pages) is unlikely.
     pub dedup_fuzzy: bool,
+    /// Results one site may place in a general search before its further pages
+    /// move behind the other sites. Nothing is dropped. 0 disables the pass;
+    /// a query that names a site or domain is not spread.
+    pub max_results_per_domain: usize,
     /// OpenAI-compatible embeddings endpoint for semantic re-ranking
     /// (e.g. the bundled tools/embed_server.py, or any cloud embeddings API).
     /// Empty disables semantic re-ranking.
@@ -700,6 +707,7 @@ impl Default for Search {
             consensus_weight: 0.5,
             text_match_weight: 0.1,
             dedup_fuzzy: true,
+            max_results_per_domain: 3,
             embedding_url: String::new(),
             embedding_model: "BAAI/bge-small-en-v1.5".into(),
             local_index_path: String::new(),
@@ -1334,6 +1342,12 @@ impl Settings {
                     "{name} must be a finite number between 0 and 100, got {value}"
                 )));
             }
+        }
+        if self.search.max_results_per_domain > MAX_RESULTS_PER_DOMAIN {
+            return Err(SettingsError::Validation(format!(
+                "search.max_results_per_domain must be 0-{MAX_RESULTS_PER_DOMAIN}, got {}",
+                self.search.max_results_per_domain
+            )));
         }
         Ok(())
     }
@@ -2459,6 +2473,18 @@ engines:
                 .any(|warning| warning.contains("consensus_weight")),
             "a weight that can override fusion is explained"
         );
+    }
+
+    #[test]
+    fn the_per_domain_allowance_is_bounded_and_can_be_disabled() {
+        let mut settings = Settings::defaults();
+        assert_eq!(settings.search.max_results_per_domain, 3);
+        for value in [0, 1, MAX_RESULTS_PER_DOMAIN] {
+            settings.search.max_results_per_domain = value;
+            settings.validate().expect("an allowed value");
+        }
+        settings.search.max_results_per_domain = MAX_RESULTS_PER_DOMAIN + 1;
+        assert!(settings.validate().is_err());
     }
 
     #[test]

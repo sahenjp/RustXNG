@@ -7,9 +7,13 @@
 
 use std::collections::HashMap;
 
-use super::{RankingOptions, SearchResult, domain_matches, host_of};
-use crate::query::{Freshness, QueryUnderstanding, RankingHints, contains_concept, query_language};
+use super::{RankingOptions, SearchResult, content_host, domain_matches, host_of};
+use crate::query::{
+    Freshness, QueryUnderstanding, RankingHints, SearchIntent, contains_concept, query_language,
+};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use rmcp::schemars::{self, JsonSchema};
+use serde::{Deserialize, Serialize};
 
 /// Lowercase query terms (latin words of 3+, plus CJK bigrams) used by
 /// [`relevance`].
@@ -250,17 +254,36 @@ fn spam_penalty(result: &SearchResult) -> f64 {
 
 /// Weighted contributions before duplicate consolidation. The page factor
 /// discounts the first six terms, including adjustments to text coverage.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ScoreBreakdown {
+    /// Engine weights fused with the result's position in each engine.
     pub position: f64,
+    /// Query-term coverage of the URL, title and snippet.
     pub relevance: f64,
+    /// Agreement between independent engines.
     pub agreement: f64,
+    /// Query-term, concept and question coverage of the title and snippet.
     pub text_match: f64,
+    /// Recency bonus, scaled by `text_match`.
     pub freshness: f64,
+    /// Subtracted for repeated-word stuffing.
     pub spam_penalty: f64,
+    /// Multiplier for deeper result pages; 1 on the first page.
     pub page_factor: f64,
+    /// Canonical-site lift, negative for mirrors.
     pub authority: f64,
+    /// Page-language adjustment.
     pub language: f64,
+    /// Semantic re-ranking contribution; omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub embedding: f64,
+    /// Lift from the site-scoped second pass; omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub site_promotion: f64,
+}
+
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
 }
 
 impl ScoreBreakdown {
@@ -270,6 +293,8 @@ impl ScoreBreakdown {
             * self.page_factor
             + self.authority
             + self.language
+            + self.embedding
+            + self.site_promotion
     }
 }
 
@@ -293,6 +318,8 @@ pub(super) fn score_candidate(
         page_factor: 0.5f64.powf(f64::from(result.deep_page)),
         authority: 0.0,
         language: 0.0,
+        embedding: 0.0,
+        site_promotion: 0.0,
     };
     if options.consensus > 0.0 {
         score.agreement =
@@ -766,6 +793,52 @@ pub(crate) fn authority(query: &str, url: &str) -> f64 {
     }
 }
 
+/// Moves results beyond `max_per_host` per site behind the rest, dropping none.
+///
+/// Both groups keep rank order. `0` disables the pass; results without a host
+/// and those on `exempt` (or its subdomains) are never deferred.
+pub fn diversify_by_host(
+    results: Vec<SearchResult>,
+    max_per_host: usize,
+    exempt: Option<&str>,
+) -> Vec<SearchResult> {
+    if max_per_host == 0 || results.len() <= max_per_host {
+        return results;
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut kept = Vec::with_capacity(results.len());
+    let mut deferred = Vec::new();
+    for result in results {
+        let host = content_host(&result.url);
+        if host.is_empty() || exempt.is_some_and(|site| domain_matches(&host, site)) {
+            kept.push(result);
+            continue;
+        }
+        let count = counts.entry(host).or_insert(0);
+        *count += 1;
+        if *count <= max_per_host {
+            kept.push(result);
+        } else {
+            deferred.push(result);
+        }
+    }
+    kept.append(&mut deferred);
+    kept
+}
+
+/// Applies [`diversify_by_host`] unless the query asks for one specific site.
+pub(crate) fn diversify_for_query(
+    results: Vec<SearchResult>,
+    max_per_host: usize,
+    query: &str,
+    understanding: &QueryUnderstanding,
+) -> Vec<SearchResult> {
+    if understanding.intent == SearchIntent::Navigational {
+        return results;
+    }
+    diversify_by_host(results, max_per_host, canonical_host_for_query(query))
+}
+
 pub(crate) fn order_results(results: &[SearchResult]) -> Vec<SearchResult> {
     let mut sorted: Vec<SearchResult> = results.to_vec();
     sorted.sort_by(|a, b| {
@@ -1017,6 +1090,144 @@ mod tests {
         let json = serde_json::to_value(hit).unwrap();
         assert!(json.get("agreement").is_none());
         assert!(json.get("breakdown").is_none());
+    }
+
+    fn urls(results: &[SearchResult]) -> Vec<&str> {
+        results.iter().map(|result| result.url.as_str()).collect()
+    }
+
+    fn pages(urls: &[&str]) -> Vec<SearchResult> {
+        urls.iter()
+            .map(|url| SearchResult::new(*url, "page"))
+            .collect()
+    }
+
+    #[test]
+    fn diversity_defers_excess_pages_in_rank_order_without_dropping_any() {
+        let ranked = [
+            "https://a.test/1",
+            "https://www.a.test/2",
+            "https://m.a.test/3",
+            "https://b.test/1",
+            "https://a.test/4",
+            "https://c.test/1",
+        ];
+        assert_eq!(
+            urls(&diversify_by_host(pages(&ranked), 2, None)),
+            [
+                "https://a.test/1",
+                "https://www.a.test/2",
+                "https://b.test/1",
+                "https://c.test/1",
+                "https://m.a.test/3",
+                "https://a.test/4",
+            ],
+            "www and mobile hosts share one allowance"
+        );
+        assert_eq!(
+            urls(&diversify_by_host(pages(&ranked), 1, None)),
+            [
+                "https://a.test/1",
+                "https://b.test/1",
+                "https://c.test/1",
+                "https://www.a.test/2",
+                "https://m.a.test/3",
+                "https://a.test/4",
+            ]
+        );
+    }
+
+    #[test]
+    fn diversity_leaves_the_order_alone_when_there_is_nothing_to_spread() {
+        let single = ["https://a.test/1", "https://a.test/2", "https://a.test/3"];
+        assert_eq!(urls(&diversify_by_host(pages(&single), 1, None)), single);
+        let mixed = ["https://a.test/1", "https://a.test/2", "https://b.test/1"];
+        assert_eq!(urls(&diversify_by_host(pages(&mixed), 0, None)), mixed);
+        assert_eq!(urls(&diversify_by_host(pages(&mixed), 2, None)), mixed);
+        assert!(diversify_by_host(Vec::new(), 1, None).is_empty());
+        // Separate subdomains are separate sites; hostless rows are never moved.
+        let hosts = [
+            "https://docs.a.test/1",
+            "https://blog.a.test/1",
+            "keyvalue:1",
+            "keyvalue:2",
+        ];
+        assert_eq!(urls(&diversify_by_host(pages(&hosts), 1, None)), hosts);
+    }
+
+    #[test]
+    fn diversity_exempts_the_named_site_and_navigational_queries() {
+        let ranked = [
+            "https://docs.python.org/1",
+            "https://docs.python.org/2",
+            "https://blog.test/1",
+            "https://blog.test/2",
+            "https://other.test/1",
+        ];
+        let order = |query: &str| {
+            let understanding = QueryUnderstanding::analyze(query);
+            urls(&diversify_for_query(
+                pages(&ranked),
+                1,
+                query,
+                &understanding,
+            ))
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order("python dict get"),
+            [
+                "https://docs.python.org/1",
+                "https://docs.python.org/2",
+                "https://blog.test/1",
+                "https://other.test/1",
+                "https://blog.test/2",
+            ]
+        );
+        assert_eq!(order("blog.test"), ranked, "a named host is navigational");
+        assert_eq!(order("dict get")[1], "https://blog.test/1");
+        // Every language edition belongs to the exempt encyclopedia.
+        let wiki = [
+            "https://ja.wikipedia.org/1",
+            "https://ja.wikipedia.org/2",
+            "https://a.test/1",
+        ];
+        assert_eq!(
+            urls(&diversify_by_host(pages(&wiki), 1, Some("wikipedia.org"))),
+            wiki
+        );
+    }
+
+    #[test]
+    fn breakdowns_omit_passes_that_did_not_run() {
+        let mut score = ScoreBreakdown {
+            position: 1.0,
+            relevance: 2.0,
+            agreement: 0.5,
+            text_match: 0.25,
+            freshness: 0.0,
+            spam_penalty: 0.25,
+            page_factor: 0.5,
+            authority: -1.0,
+            language: 0.5,
+            embedding: 0.0,
+            site_promotion: 0.0,
+        };
+        assert_eq!(score.total(), 1.25);
+        let json = serde_json::to_value(score).unwrap();
+        assert_eq!(json.as_object().unwrap().len(), 9);
+        assert_eq!(
+            serde_json::from_value::<ScoreBreakdown>(json).unwrap(),
+            score
+        );
+        score.embedding = 0.75;
+        score.site_promotion = 2.0;
+        assert_eq!(score.total(), 4.0);
+        let json = serde_json::to_value(score).unwrap();
+        assert_eq!(json["embedding"], 0.75);
+        assert_eq!(json["site_promotion"], 2.0);
     }
 
     #[test]

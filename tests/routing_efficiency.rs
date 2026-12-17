@@ -127,6 +127,7 @@ async fn trial(text: &str, gold: &str, order: [&str; 3], dense: bool) -> (usize,
 
 #[tokio::test]
 async fn routing_efficiency() {
+    let mut measured = Vec::new();
     for (group, cases) in GROUPS {
         let mut sparse_calls = 0;
         let mut dense_calls = 0;
@@ -149,8 +150,16 @@ async fn routing_efficiency() {
         println!(
             "{group} n={n} sparse requests={sparse_calls} hits@1={sparse_hits} dense requests={dense_calls} hits@1={dense_hits}"
         );
-        if group == "neutral" {
-            assert_eq!((sparse_calls, dense_hits), (2 * n, n / 3));
-        }
+        measured.push((group, sparse_calls, dense_hits));
     }
+    // Compared after printing, so older revisions still report every group.
+    // In the misleading group one question form still promotes science over news.
+    assert_eq!(
+        measured,
+        [
+            ("neutral", 36, 6),
+            ("matching", 18, 18),
+            ("misleading", 39, 4)
+        ]
+    );
 }

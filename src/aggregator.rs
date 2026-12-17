@@ -14,7 +14,7 @@ use crate::engine::{EngineHandle, EngineItem, EngineRegistry, FailureKind};
 use crate::metrics::Metrics;
 use crate::network::Network;
 use crate::plugins::{PluginContext, PluginManager, UserInfo};
-use crate::query::{Query, SearchIntent, TimeRange};
+use crate::query::{Query, QueryUnderstanding, SearchIntent, TimeRange};
 use crate::results::{
     DedupPolicy, Infobox, RankingOptions, ResultContainer, SearchResult, Timing, UnresponsiveEngine,
 };
@@ -75,6 +75,8 @@ pub struct SearchRequest {
     /// Fail the request when explicit engine names do not exist, instead of
     /// SearXNG-compatible silent fallback to the default set.
     pub strict_engines: bool,
+    /// Return each result's score components and the query analysis.
+    pub explain: bool,
 }
 
 impl SearchRequest {
@@ -101,6 +103,7 @@ impl SearchRequest {
             strategy: crate::settings::SearchStrategy::Parallel,
             site_retry_done: false,
             strict_engines: false,
+            explain: false,
             query,
         }
     }
@@ -175,6 +178,9 @@ pub struct SearchResponse {
     pub paging: bool,
     /// Set when the request itself could not be served (no engine, ...).
     pub error: Option<String>,
+    /// The query analysis, only when the request asked for an explanation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_understanding: Option<QueryUnderstanding>,
 }
 
 impl SearchResponse {
@@ -196,6 +202,7 @@ impl SearchResponse {
             pageno: 1,
             paging: false,
             error: None,
+            query_understanding: None,
         }
     }
 }
@@ -527,15 +534,17 @@ impl Searcher {
     }
 
     /// The stable health sort keeps language and intent preferences only on equal scores.
+    /// A weak intent is ignored: a wrong first tier costs more than a neutral one.
     /// Start with the selected set so a preference cannot add a provider.
     fn rank_engines_by_health(
         &self,
         engines: &mut [EngineHandle],
-        intent: SearchIntent,
+        understanding: &QueryUnderstanding,
         prefer_language: bool,
     ) {
         use crate::categories::{CODE, IT, NEWS, PACKAGES, QA, REPOSITORIES, SCIENCE};
-        let preferred: &[&str] = match intent {
+        let preferred: &[&str] = match understanding.intent {
+            _ if !understanding.has_strong_intent() => &[],
             SearchIntent::CodeTechnical => &[IT, CODE, REPOSITORIES, PACKAGES, QA],
             SearchIntent::News => &[NEWS],
             SearchIntent::Factual => &[SCIENCE],
@@ -760,6 +769,7 @@ impl Searcher {
             }
         }
         let understanding = request.query.understanding();
+        response.query_understanding = request.explain.then(|| understanding.clone());
         // Inferred recency influences ranking. Only explicit ranges restrict providers.
         request.time_range = request.time_range.or(request.query.time_range);
         let mut engines = self.select_engines(&request);
@@ -800,7 +810,7 @@ impl Searcher {
         // providers that are actually answering.
         self.rank_engines_by_health(
             &mut engines,
-            understanding.intent,
+            &understanding,
             request.prefers_language_support(&understanding.language),
         );
 
@@ -926,6 +936,7 @@ impl Searcher {
             url_variants: self.settings.search.dedup_fuzzy,
             near_duplicates: self.settings.search.dedup_fuzzy,
         });
+        container.set_explain(request.explain);
         for outcome in outcomes {
             response.engines.push(outcome.engine.clone());
             match outcome.items {
@@ -1119,6 +1130,17 @@ impl Searcher {
         // site-scoped query surfaces the reference page itself.
         if !request.site_retry_done {
             results = self.site_scoped_retry(&request, results).await;
+        }
+
+        // Both passes above sort by score, so spreading hosts has to come last.
+        // Named engines, categories and domains are the caller's own choice.
+        if request.is_general_search() && request.include_domains.is_empty() {
+            results = crate::results::diversify_for_query(
+                results,
+                self.settings.search.max_results_per_domain,
+                &query_text,
+                &understanding,
+            );
         }
 
         crate::results::filter_results(
@@ -1601,11 +1623,12 @@ impl Searcher {
             }
             let key = crate::results::dedup_key(&candidate.url);
             if let Some(index) = by_key.get(&key).copied() {
-                results[index].score = results[index].score.max(reference * 0.95);
+                let score = results[index].score.max(reference * 0.95);
+                promote(&mut results[index], score);
                 continue;
             }
             let mut promoted = candidate;
-            promoted.score = reference * (0.95 - 0.10 * added as f64);
+            promote(&mut promoted, reference * (0.95 - 0.10 * added as f64));
             by_key.insert(key, results.len());
             results.push(promoted);
             added += 1;
@@ -1651,7 +1674,11 @@ impl Searcher {
         let query_vec = &vectors[0];
         for (index, result) in results.iter_mut().take(topk).enumerate() {
             let cosine = dot(query_vec, &vectors[index + 1]);
-            result.score += settings.embedding_weight * cosine;
+            let lift = settings.embedding_weight * cosine;
+            result.score += lift;
+            if let Some(breakdown) = &mut result.score_breakdown {
+                breakdown.embedding += lift;
+            }
         }
         results[..topk].sort_by(|a, b| {
             b.score
@@ -1825,6 +1852,14 @@ impl Searcher {
         self.states
             .snapshot_configured(&self.registry.names(), self.registry.failed())
     }
+}
+
+/// Sets a site-scoped score, keeping the breakdown's total equal to it.
+fn promote(result: &mut SearchResult, score: f64) {
+    if let Some(breakdown) = &mut result.score_breakdown {
+        breakdown.site_promotion += score - result.score;
+    }
+    result.score = score;
 }
 
 /// Reject a parsed response that looks fabricated or unrelated.
@@ -2344,10 +2379,14 @@ mod orchestration_tests {
     }
 
     #[tokio::test]
-    async fn intent_breaks_health_ties_within_strict_selection() {
-        for (text, first, second) in [
-            ("latest rust release", "headlines", "developer"),
-            ("tokio::runtime panics on drop", "developer", "headlines"),
+    async fn only_a_strong_intent_breaks_health_ties_within_strict_selection() {
+        for (text, expected) in [
+            ("breaking rust release", ["headlines", "plain", "developer"]),
+            (
+                "tokio::runtime panics on drop",
+                ["developer", "plain", "headlines"],
+            ),
+            ("latest rust release", ["plain", "developer", "headlines"]),
         ] {
             let searcher = searcher(vec![
                 FakeEngine::build("plain", &["general"], 1, false),
@@ -2359,8 +2398,105 @@ mod orchestration_tests {
             request.engines = vec!["plain".into(), "developer".into(), "headlines".into()];
             request.strict_engines = true;
             let response = searcher.search(request).await;
-            assert_eq!(response.engines, [first, "plain", second]);
+            assert_eq!(response.engines, expected, "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn explanations_are_opt_in_and_add_up_to_the_score() {
+        let searcher = searcher(vec![
+            FakeEngine::build("a", &["general"], 3, false),
+            FakeEngine::build("b", &["general"], 2, false),
+        ]);
+        let mut request = SearchRequest::new(query("latest result", &searcher.registry));
+        let plain = searcher.search(request.clone()).await;
+        assert!(plain.query_understanding.is_none());
+        assert!(plain.results.iter().all(|r| r.score_breakdown.is_none()));
+        assert!(
+            serde_json::to_value(&plain)
+                .unwrap()
+                .get("query_understanding")
+                .is_none()
+        );
+
+        request.explain = true;
+        let explained = searcher.search(request).await;
+        assert_eq!(
+            explained.query_understanding.as_ref().unwrap().intent,
+            SearchIntent::News
+        );
+        assert_eq!(explained.results.len(), 5);
+        for result in &explained.results {
+            assert_eq!(result.score_breakdown.unwrap().total(), result.score);
+        }
+    }
+
+    #[tokio::test]
+    async fn embedding_and_site_lifts_are_part_of_the_explanation() {
+        let (address, _calls, server) = marker_embeddings("result 1").await;
+        let mut searcher = searcher(vec![FakeEngine::build("a", &["general"], 3, false)]);
+        let settings = &mut Arc::make_mut(&mut searcher.settings).search;
+        settings.embedding_url = format!("http://{address}");
+        settings.embedding_weight = 100.0;
+        let mut request = SearchRequest::new(query("needle", &searcher.registry));
+        let order = |response: &SearchResponse| -> Vec<String> {
+            response.results.iter().map(|r| r.url.clone()).collect()
+        };
+        let plain = searcher.search(request.clone()).await;
+        request.explain = true;
+        let explained = searcher.search(request).await;
+        server.abort();
+        assert_eq!(order(&plain), order(&explained));
+        let top = &explained.results[0];
+        let mut breakdown = top.score_breakdown.unwrap();
+        assert_eq!(breakdown.embedding, 100.0);
+        assert_eq!(breakdown.total(), top.score);
+        assert_eq!(explained.results[1].score_breakdown.unwrap().embedding, 0.0);
+
+        let mut promoted = top.clone();
+        promote(&mut promoted, 7.5);
+        breakdown = promoted.score_breakdown.unwrap();
+        assert_eq!(promoted.score, 7.5);
+        assert!((breakdown.total() - 7.5).abs() < 1e-9);
+        assert_eq!(breakdown.embedding, 100.0);
+    }
+
+    #[tokio::test]
+    async fn general_searches_spread_hosts_and_scoped_searches_do_not() {
+        let mut remote = FakeEngine::build("remote", &["general"], 4, false);
+        Arc::get_mut(&mut remote).unwrap().meta.weight = 100.0;
+        let (_directory, mut searcher) = with_local_index(vec![remote]);
+        let limit_hosts = |searcher: &mut Searcher, limit| {
+            Arc::make_mut(&mut searcher.settings)
+                .search
+                .max_results_per_domain = limit;
+        };
+        let hosts = |response: SearchResponse| -> Vec<String> {
+            response
+                .results
+                .iter()
+                .map(|result| crate::results::host_of(&result.url).unwrap())
+                .collect()
+        };
+        let request = SearchRequest::new(query("needle", &searcher.registry));
+        limit_hosts(&mut searcher, 0);
+        let ranked = hosts(searcher.search(request.clone()).await);
+        let (site, other) = ("example.com", "docs.example");
+        assert_eq!(ranked, [site, site, site, site, other]);
+
+        limit_hosts(&mut searcher, 1);
+        let spread = hosts(searcher.search(request.clone()).await);
+        assert_eq!(spread, [site, other, site, site, site]);
+        let mut limited = request.clone();
+        limited.max_results = Some(2);
+        assert_eq!(hosts(searcher.search(limited).await), [site, other]);
+
+        let mut named = request.clone();
+        named.engines = vec!["remote".into(), "local_index".into()];
+        assert_eq!(hosts(searcher.search(named).await), ranked);
+        let mut scoped = request;
+        scoped.include_domains = vec![site.into(), other.into()];
+        assert_eq!(hosts(searcher.search(scoped).await), ranked);
     }
 
     #[tokio::test]

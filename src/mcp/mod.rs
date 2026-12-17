@@ -22,7 +22,8 @@ use rmcp::{Json, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
 
 use crate::aggregator::{SearchRequest, Searcher};
-use crate::query::{Query, TimeRange};
+use crate::query::{Query, QueryUnderstanding, TimeRange};
+use crate::results::ScoreBreakdown;
 use crate::version::VERSION;
 
 #[cfg(test)]
@@ -120,6 +121,10 @@ pub struct SearchArgs {
     /// Drop results from these domains (subdomains included).
     #[serde(default)]
     pub exclude_domains: Vec<String>,
+    /// Explain the ranking: adds score components per result and the query
+    /// analysis. They count towards the payload limits (default: false).
+    #[serde(default)]
+    pub explain: bool,
 }
 
 /// One search result.
@@ -142,6 +147,12 @@ pub struct SearchItem {
     pub metadata: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub published_date: Option<String>,
+    /// Final ranking score, only with `explain`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    /// Components of `score`, only with `explain`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score_breakdown: Option<ScoreBreakdown>,
 }
 
 /// The answer of the `search` tool.
@@ -162,6 +173,9 @@ pub struct SearchOutput {
     /// Pass as `offset` to continue, when additional results remain.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<usize>,
+    /// How the query was analysed, only with `explain`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_understanding: Option<QueryUnderstanding>,
 }
 
 /// Arguments of the `read_page` tool.
@@ -548,6 +562,7 @@ impl McpServer {
         request.include_domains = args.include_domains;
         request.exclude_domains = args.exclude_domains;
         request.max_results = Some(MAX_COLLECTED_RESULTS);
+        request.explain = args.explain;
         Ok((request, limit))
     }
 
@@ -646,6 +661,7 @@ fn compact_search(
     let end = offset + result_count;
     let has_more_collected_results = end < response.results.len();
     let source_has_more = has_more_collected_results || response.paging;
+    let explain = response.query_understanding.is_some();
     let results: Vec<SearchItem> = response
         .results
         .iter()
@@ -672,6 +688,8 @@ fn compact_search(
                         .join(" | ")
                 }),
                 published_date: result.published_date.clone(),
+                score: explain.then_some(result.score),
+                score_breakdown: result.score_breakdown,
             }
         })
         .collect();
@@ -692,6 +710,7 @@ fn compact_search(
         truncated: content_was_cut || source_has_more,
         source_truncated: content_was_cut || source_has_more,
         next_offset: (has_more_collected_results && result_count > 0).then_some(end),
+        query_understanding: response.query_understanding.clone(),
     }
 }
 
@@ -736,6 +755,13 @@ fn fit_search_payload(
         while !fits(output)? && !output.results[index].snippet.is_empty() {
             let len = output.results[index].snippet.chars().count();
             output.results[index].snippet = truncate_chars(&original, len / 2).0;
+        }
+    }
+    // Results outrank their explanation when both cannot fit.
+    if !fits(output)? {
+        output.query_understanding = None;
+        for item in &mut output.results {
+            item.score_breakdown = None;
         }
     }
     while !fits(output)? {
@@ -993,6 +1019,7 @@ mod tests {
             language: String::new(),
             include_domains: Vec::new(),
             exclude_domains: Vec::new(),
+            explain: false,
         }
     }
 
@@ -1095,6 +1122,8 @@ mod tests {
             author: None,
             metadata: None,
             published_date: None,
+            score: None,
+            score_breakdown: None,
         };
         let mut output = SearchOutput {
             query: "test".into(),
@@ -1106,6 +1135,7 @@ mod tests {
             truncated: false,
             source_truncated: false,
             next_offset: None,
+            query_understanding: None,
         };
         fit_search_payload(&mut output, 700, 700, TokenBudget::default()).unwrap();
         assert!(output.truncated);
@@ -1126,6 +1156,36 @@ mod tests {
         long_url.query = "q".into();
         long_url.results[0].url = format!("https://example.test/{}", "u".repeat(600));
         assert!(fit_search_payload(&mut long_url, 256, 512, TokenBudget::default()).is_err());
+    }
+
+    #[test]
+    fn explanations_yield_to_results_when_the_budget_is_tight() {
+        let query = Query::parse(
+            &"ownership ".repeat(40),
+            &crate::engine::EngineRegistry::default(),
+            &[],
+        );
+        let mut response = crate::aggregator::SearchResponse::new(&query);
+        response.query_understanding = Some(query.understanding());
+        for page in ["a", "b"] {
+            response.results.push(crate::results::SearchResult::new(
+                format!("https://example.test/{page}"),
+                page,
+            ));
+        }
+        let packed = |max: usize| {
+            let mut output = compact_search(&response, 0, 5, TokenBudget::default());
+            fit_search_payload(&mut output, max, max, TokenBudget::default()).unwrap();
+            output
+        };
+        let whole = packed(DEFAULT_PAYLOAD_CHARS);
+        assert!(whole.query_understanding.is_some());
+        assert_eq!(whole.results[0].score, Some(0.0));
+        assert!(!whole.truncated);
+        let tight = packed(1_200);
+        assert!(tight.query_understanding.is_none());
+        assert_eq!(tight.results.len(), 2);
+        assert!(tight.truncated);
     }
 
     #[test]

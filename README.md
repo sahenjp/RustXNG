@@ -76,7 +76,7 @@ curl --fail --get 'http://127.0.0.1:29483/search' \
 | `GET /healthz`, `GET /readyz` | Liveness, and whether any source is configured. `/readyz` answers 503 when a profile can serve pages but cannot search. |
 | `GET /stats`, `GET /metrics` | Runtime metrics. |
 
-Search options include `language`, `engines`, `include_domains`, `exclude_domains`, `time_range`, `include_raw_content=1` and `accept_language`. Add `strict_engines=1` when a client should get an error for an unknown engine name instead of SearXNG-compatible fallback behavior. Time filtering depends on provider support.
+Search options include `language`, `engines`, `include_domains`, `exclude_domains`, `time_range`, `include_raw_content=1` and `accept_language`. `explain=1` adds each result's `score_breakdown` and the `query_understanding` to JSON responses. Add `strict_engines=1` when a client should get an error for an unknown engine name instead of SearXNG-compatible fallback behavior. Time filtering depends on provider support.
 
 Start the MCP server over stdio:
 
@@ -94,7 +94,7 @@ auth_token = "change-me"
 
 The MCP tools are read-only:
 
-- `search` returns up to 10 ranked results (5 by default) with snippets capped at 500 characters.
+- `search` returns up to 10 ranked results (5 by default) with snippets capped at 500 characters. `explain: true` adds score components and the query analysis.
 - `read_page` returns page text for a URL that `search` returned in the same session, optionally narrowed by `query` to three relevant passages. Default 4,000 characters, `max_chars` up to 20,000, and `offset` / `next_offset` to continue.
 - `scrape_page` returns Markdown, metadata, links, records and a fingerprint from a `search` URL — the same fetch that `/scrape` serves.
 
