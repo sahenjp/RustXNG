@@ -39,16 +39,15 @@ use rustxng::crawl::{self, ChangeFreq, Directives, SitemapUrl};
 use rustxng::crawler::adaptive::{AdaptivePolicy, StorageBudget, StorageVerdict};
 use rustxng::crawler::frontier::{CrawlSource, FrontierEntry, PriorityFrontier};
 use rustxng::crawler::metadata::{ChangeOutcome, UrlMetaStore};
-use rustxng::crawler::politeness::HostPoliteness;
+use rustxng::crawler::politeness::{HostPermit, HostPoliteness};
 use rustxng::localindex::schedule::{self, CrawlPlan, PlannedSite, Schedule};
 use rustxng::localindex::vector::{VECTORS_FILE, VectorStore};
 use rustxng::localindex::{LocalIndex, Page, has_cjk};
 use rustxng::robots::Robots;
 use scraper::{Html, Selector};
-use tantivy::collector::TopDocs;
-use tantivy::query::TermQuery;
-use tantivy::schema::IndexRecordOption;
-use tantivy::{ReloadPolicy, TantivyDocument, Term};
+use tantivy::collector::DocSetCollector;
+use tantivy::query::AllQuery;
+use tantivy::{ReloadPolicy, TantivyDocument};
 
 /// Skip files that are not pages.
 const SKIP_EXTENSIONS: &[&str] = &[
@@ -89,7 +88,7 @@ crawl (also --crawl)
   --sitemaps              also read the hosts' sitemaps
   --auto-sitemaps         also discover sitemaps (robots.txt, <link rel=\"sitemap\">,
                           /sitemap.xml) and seed them with priority/changefreq
-  --resume                resume the pending URLs of <index>/crawl-frontier.json
+  --resume                resume the pending URLs from the matching checkpoint
   --checkpoint-interval N save frontier and url metadata every N pages (default 50)
   --max-concurrent-per-host N in-flight requests to one host (default 1)
   --max-retries N         requeue transient failures with backoff (default 3)
@@ -98,7 +97,7 @@ crawl (also --crawl)
   --within-seed-path      stay under the seeds' directories
   --skip-indexed          do not download sitemap URLs the index already holds
   --since RFC3339         refetch only documents indexed before this instant
-                          (needs --sitemaps)
+                          (needs --sitemaps or --auto-sitemaps)
   --prune-missing         delete documents in scope that this run never visited
   --scope PREFIX          URL prefix covered by --prune-missing (repeatable)
   --dry-run               report what --prune-missing would delete
@@ -153,16 +152,15 @@ fn main() {
         return;
     }
     // Commands work both as `rustxng-index verify` and as `rustxng-index --verify`.
-    let name = command.trim_start_matches('-');
+    let name = command.strip_prefix("--").unwrap_or(&command);
     let result = match name {
         "crawl" | "search" | "stats" | "schedule" | "report-schedule" => {
-            let options = Options::parse(&args[1..]);
-            match name {
+            Options::parse_for(name, &args[1..]).and_then(|options| match name {
                 "crawl" => crawl(&options),
                 "search" => search(&options),
                 "stats" => stats(&options),
                 _ => report_schedule(&options),
-            }
+            })
         }
         "verify" | "compact" | "backup" | "restore" | "migrate" | "upsert-url" | "delete-url"
         | "embed" => run_maintenance(name, &args[1..]),
@@ -182,44 +180,45 @@ const FRONTIER_CHECKPOINT_FILE: &str = "crawl-frontier.json";
 
 /// Set by the SIGINT/SIGTERM listener; the crawl winds down like a clean stop.
 static INTERRUPT: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
 static INTERRUPT_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// Unix SIGINT/SIGTERM set the flag; the crawl then stops accepting URLs,
 /// commits, and saves its checkpoints. Other platforms keep the default
 /// signal behaviour.
 #[cfg(unix)]
-fn install_interrupt_hook() {
+fn install_interrupt_hook() -> Result<(), String> {
     if INTERRUPT_HOOK_INSTALLED.swap(true, Ordering::SeqCst) {
-        return;
+        return Ok(());
     }
-    std::thread::spawn(|| {
-        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+    let (ready, started) = std::sync::mpsc::sync_channel(0);
+    std::thread::spawn(move || -> std::io::Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()
-        else {
-            return;
-        };
+            .build()?;
         runtime.block_on(async {
             use tokio::signal::unix::{SignalKind, signal};
-            let mut interrupt = match signal(SignalKind::interrupt()) {
-                Ok(stream) => stream,
-                Err(_) => return,
-            };
-            let mut terminate = match signal(SignalKind::terminate()) {
-                Ok(stream) => stream,
-                Err(_) => return,
-            };
-            tokio::select! {
-                _ = interrupt.recv() => {}
-                _ = terminate.recv() => {}
+            let mut interrupt = signal(SignalKind::interrupt())?;
+            let mut terminate = signal(SignalKind::terminate())?;
+            let _ = ready.send(());
+            loop {
+                tokio::select! {
+                    _ = interrupt.recv() => {}
+                    _ = terminate.recv() => {}
+                }
+                INTERRUPT.store(true, Ordering::SeqCst);
             }
-            INTERRUPT.store(true, Ordering::SeqCst);
-        });
+        })
     });
+    started
+        .recv()
+        .map_err(|_| "could not install crawl signal handlers".into())
 }
 
 #[cfg(not(unix))]
-fn install_interrupt_hook() {}
+fn install_interrupt_hook() -> Result<(), String> {
+    Ok(())
+}
 
 fn interrupt_requested() -> bool {
     INTERRUPT.load(Ordering::Acquire)
@@ -231,13 +230,54 @@ fn now_ms() -> u64 {
     BASE.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+fn option_value<'a>(
+    args: &mut impl Iterator<Item = &'a String>,
+    flag: &str,
+) -> Result<&'a str, String> {
+    args.next()
+        .map(String::as_str)
+        .filter(|value| !value.starts_with("--"))
+        .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+fn number<T: std::str::FromStr + Default + PartialEq>(
+    value: &str,
+    flag: &str,
+    allow_zero: bool,
+) -> Result<T, String> {
+    let parsed = value
+        .parse::<T>()
+        .ok()
+        .filter(|_| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()));
+    parsed
+        .filter(|parsed| allow_zero || *parsed != T::default())
+        .ok_or_else(|| {
+            let range = if allow_zero {
+                "non-negative"
+            } else {
+                "positive"
+            };
+            format!("{flag} requires a {range} integer")
+        })
+}
+
+fn invalidate_metadata(index: &Path, url: &str) -> Result<(), String> {
+    let mut meta =
+        UrlMetaStore::load(index).map_err(|error| format!("load url metadata: {error}"))?;
+    if meta.remove(url).is_some() {
+        meta.save(index)
+            .map_err(|error| format!("save url metadata: {error}"))?;
+    }
+    Ok(())
+}
+
 /// The maintenance and single-document commands, in flag or subcommand form.
 fn run_maintenance(command: &str, args: &[String]) -> Result<(), String> {
     let mut index = PathBuf::from("index-data");
     let mut positional: Vec<String> = Vec::new();
     let mut directory: Option<PathBuf> = None;
     let mut title = String::new();
-    let mut body = String::new();
+    let mut body = None;
     let mut body_file: Option<PathBuf> = None;
     let mut lang: Option<String> = None;
     let mut snippet: Option<String> = None;
@@ -246,51 +286,44 @@ fn run_maintenance(command: &str, args: &[String]) -> Result<(), String> {
     let mut embedding_api_key: Option<String> = None;
     let mut allow_private_embedding = false;
     let mut batch_size = 64_usize;
-    let mut index_arg = 0;
-    while index_arg < args.len() {
-        let arg = &args[index_arg];
-        let mut next = || {
-            index_arg += 1;
-            args.get(index_arg).cloned()
-        };
-        match arg.as_str() {
-            "--index" => {
-                if let Some(value) = next() {
-                    index = PathBuf::from(value);
+    let max_positionals = usize::from(matches!(
+        command,
+        "backup" | "restore" | "upsert-url" | "delete-url"
+    ));
+    let mut args = args.iter();
+    while let Some(arg) = args.next().map(String::as_str) {
+        let mut next = || option_value(&mut args, arg);
+        match (command, arg) {
+            (_, "--index") => {
+                let value = next()?;
+                if value.is_empty() {
+                    return Err("--index requires a directory".into());
                 }
+                index = PathBuf::from(value);
             }
-            "--out" | "--dest" | "--from" => directory = next().map(PathBuf::from),
-            "--url" => {
-                if let Some(value) = next() {
-                    positional.push(value);
-                }
+            ("backup", "--out" | "--dest") | ("restore", "--from") if directory.is_none() => {
+                directory = Some(PathBuf::from(next()?));
             }
-            "--title" => {
-                if let Some(value) = next() {
-                    title = value;
-                }
+            ("upsert-url" | "delete-url", "--url") => positional.push(next()?.to_string()),
+            ("upsert-url", "--title") => title = next()?.to_string(),
+            ("upsert-url", "--body") => body = Some(next()?.to_string()),
+            ("upsert-url", "--body-file") => body_file = Some(PathBuf::from(next()?)),
+            ("upsert-url", "--lang") => lang = Some(next()?.to_string()),
+            ("upsert-url", "--snippet") => snippet = Some(next()?.to_string()),
+            ("embed", "--embedding-url") => embedding_url = Some(next()?.to_string()),
+            ("embed", "--embedding-model") => embedding_model = Some(next()?.to_string()),
+            ("embed", "--embedding-api-key") => embedding_api_key = Some(next()?.to_string()),
+            ("embed", "--allow-private-embedding-url") => allow_private_embedding = true,
+            ("embed", "--batch-size") => batch_size = number(next()?, arg, false)?,
+            (_, value) if !value.starts_with('-') && positional.len() < max_positionals => {
+                positional.push(value.to_string());
             }
-            "--body" => {
-                if let Some(value) = next() {
-                    body = value;
-                }
-            }
-            "--body-file" => body_file = next().map(PathBuf::from),
-            "--lang" => lang = next(),
-            "--snippet" => snippet = next(),
-            "--embedding-url" => embedding_url = next(),
-            "--embedding-model" => embedding_model = next(),
-            "--embedding-api-key" => embedding_api_key = next(),
-            "--allow-private-embedding-url" => allow_private_embedding = true,
-            "--batch-size" => {
-                if let Some(value) = next().and_then(|v| v.parse::<usize>().ok()) {
-                    batch_size = value.max(1);
-                }
-            }
-            other if !other.starts_with("--") => positional.push(other.to_string()),
-            _ => {}
+            ("embed", _) => return Err("unexpected argument for embed".into()),
+            _ => return Err(format!("unexpected argument for {command}: {arg}")),
         }
-        index_arg += 1;
+    }
+    if positional.len() > max_positionals || (directory.is_some() && !positional.is_empty()) {
+        return Err(format!("{command} accepts only one positional argument"));
     }
     match command {
         "verify" => {
@@ -330,14 +363,26 @@ fn run_maintenance(command: &str, args: &[String]) -> Result<(), String> {
             let raw = positional.first().ok_or("upsert-url needs a URL")?;
             let url =
                 crawl::normalize_url(raw).ok_or_else(|| format!("not an HTTP(S) URL: {raw}"))?;
-            if body.is_empty() {
-                if let Some(path) = &body_file {
-                    body = std::fs::read_to_string(path)
-                        .map_err(|error| format!("read {path:?}: {error}"))?;
+            if body.is_some() && body_file.is_some() {
+                return Err("--body and --body-file cannot be combined".into());
+            }
+            let body = if let Some(path) = body_file {
+                let mut bytes = Vec::new();
+                std::fs::File::open(&path)
+                    .and_then(|file| file.take(MAX_BODY_BYTES as u64 + 1).read_to_end(&mut bytes))
+                    .map_err(|error| format!("read {path:?}: {error}"))?;
+                if bytes.len() > MAX_BODY_BYTES {
+                    return Err(format!("--body-file exceeds {MAX_BODY_BYTES} bytes"));
                 }
+                String::from_utf8(bytes).map_err(|_| format!("{path:?} is not UTF-8"))?
+            } else {
+                body.unwrap_or_default()
+            };
+            if title.trim().is_empty() && body.trim().is_empty() {
+                return Err("upsert-url requires a non-empty title or body".into());
             }
             let lang = lang.unwrap_or_else(|| {
-                if has_cjk(&format!("{title}{body}")) {
+                if has_cjk(&title) || has_cjk(&body) {
                     "ja".to_string()
                 } else {
                     "en".to_string()
@@ -351,6 +396,7 @@ fn run_maintenance(command: &str, args: &[String]) -> Result<(), String> {
                 lang: &lang,
                 snippet: snippet.as_deref().unwrap_or(""),
             })?;
+            invalidate_metadata(&index, &url)?;
             print_json(&serde_json::json!({
                 "ok": true,
                 "url": url,
@@ -363,6 +409,7 @@ fn run_maintenance(command: &str, args: &[String]) -> Result<(), String> {
                 crawl::normalize_url(raw).ok_or_else(|| format!("not an HTTP(S) URL: {raw}"))?;
             let handle = LocalIndex::open_for_write(&index)?;
             let deleted = handle.delete_url(&url)?;
+            invalidate_metadata(&index, &url)?;
             print_json(&serde_json::json!({
                 "ok": true,
                 "url": url,
@@ -389,30 +436,9 @@ fn print_json(value: &impl serde::Serialize) -> Result<(), String> {
     Ok(())
 }
 
-/// Read every indexed document's title and body through Tantivy's store.
 fn indexed_documents(index_dir: &Path) -> Result<Vec<(String, String)>, String> {
     let index = tantivy::Index::open_in_dir(index_dir)
         .map_err(|error| format!("open index at {index_dir:?}: {error}"))?;
-    // The custom tokenizers of the current schema, registered by hand because
-    // the library keeps its own registration crate-private.
-    {
-        use tantivy::tokenizer::{LowerCaser, NgramTokenizer, TextAnalyzer};
-        let manager = index.tokenizers();
-        if let Ok(bigram) = NgramTokenizer::new(2, 2, false) {
-            manager.register(
-                "bigram",
-                TextAnalyzer::builder(bigram).filter(LowerCaser).build(),
-            );
-        }
-        manager.register(
-            rustxng::localindex::tokenizer::PLAIN_V4,
-            rustxng::localindex::tokenizer::PlainTokenizer::default(),
-        );
-        manager.register(
-            rustxng::localindex::tokenizer::CJK_V4,
-            rustxng::localindex::tokenizer::CjkTokenizer::default(),
-        );
-    }
     let reader = index
         .reader_builder()
         .reload_policy(ReloadPolicy::Manual)
@@ -427,115 +453,108 @@ fn indexed_documents(index_dir: &Path) -> Result<Vec<(String, String)>, String> 
     };
     let url_field = field("url")?;
     let title_field = field("title")?;
-    let body_field = field("body")?;
-    let handle = LocalIndex::open(index_dir)?;
-    let mut documents = Vec::new();
-    for url in handle.urls()? {
-        let hits = searcher
-            .search(
-                &TermQuery::new(
-                    Term::from_field_text(url_field, &url),
-                    IndexRecordOption::Basic,
-                ),
-                &TopDocs::with_limit(1).order_by_score(),
-            )
-            .map_err(|error| format!("find document: {error}"))?;
-        let Some((_, address)) = hits.first() else {
-            continue;
-        };
+    let snippet_field = schema.get_field("snippet").ok();
+    let body_field = schema.get_field("body").ok();
+    let addresses = searcher
+        .search(&AllQuery, &DocSetCollector)
+        .map_err(|error| format!("list documents: {error}"))?;
+    let mut documents = Vec::with_capacity(addresses.len());
+    for address in addresses {
         let document: TantivyDocument = searcher
-            .doc(*address)
+            .doc(address)
             .map_err(|error| format!("doc: {error}"))?;
         let text = |field| {
             document
                 .get_first(field)
                 .and_then(|value| tantivy::schema::Value::as_str(&value))
                 .unwrap_or_default()
-                .to_string()
         };
+        let url = text(url_field);
+        if url.is_empty() {
+            continue;
+        }
         let title = text(title_field);
-        let body = text(body_field);
-        // Bound the text sent to the endpoint, as a page body can be huge.
-        let body: String = body.chars().take(8_000).collect();
-        documents.push((url, format!("{title}\n{body}")));
+        let snippet = snippet_field
+            .map(text)
+            .filter(|snippet| !snippet.trim().is_empty())
+            .or_else(|| body_field.map(text))
+            .unwrap_or_default();
+        let input: String = [title, "\n", snippet]
+            .into_iter()
+            .flat_map(str::chars)
+            .take(8_000)
+            .collect();
+        if input.trim().is_empty() {
+            return Err("an indexed document has no text to embed".into());
+        }
+        documents.push((url.to_string(), input));
     }
+    documents.sort_by(|(left, _), (right, _)| left.cmp(right));
     Ok(documents)
 }
 
-/// POST one embeddings batch, following redirects only to validated addresses.
+const MAX_EMBEDDING_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(serde::Deserialize)]
+struct EmbeddingResponse {
+    data: Vec<EmbeddingItem>,
+}
+
+#[derive(serde::Deserialize)]
+struct EmbeddingItem {
+    index: usize,
+    embedding: Vec<f32>,
+}
+
 fn post_embeddings(
     client: &reqwest::blocking::Client,
     endpoint: &url::Url,
     model: &str,
     api_key: Option<&str>,
     input: &[String],
-    allow_private: bool,
 ) -> Result<Vec<Vec<f32>>, String> {
     let payload = serde_json::json!({ "model": model, "input": input });
-    let mut target = endpoint.clone();
-    for _hop in 0..=MAX_REDIRECTS {
-        let mut request = client.post(target.clone()).json(&payload);
-        if let Some(key) = api_key {
-            request = request.bearer_auth(key);
-        }
-        let response = request
-            .send()
-            .map_err(|error| format!("embeddings request: {error}"))?;
-        if response.status().is_redirection() {
-            let location = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .ok_or("the embeddings endpoint redirected without a Location")?;
-            target = target
-                .join(location)
-                .map_err(|error| format!("bad redirect from the embeddings endpoint: {error}"))?;
-            if !allow_private && !rustxng::fetch::is_fetchable(&target) {
-                return Err(format!(
-                    "the embeddings endpoint redirected to a non-public address: {target}"
-                ));
-            }
-            continue;
-        }
-        if !response.status().is_success() {
-            return Err(format!(
-                "the embeddings endpoint answered {}",
-                response.status()
-            ));
-        }
-        let body: serde_json::Value = response
-            .json()
-            .map_err(|error| format!("parse embeddings response: {error}"))?;
-        let data = body
-            .get("data")
-            .and_then(|data| data.as_array())
-            .ok_or("the embeddings response has no data array")?;
-        let mut embeddings = vec![Vec::new(); input.len()];
-        for item in data {
-            let position = item
-                .get("index")
-                .and_then(|value| value.as_u64())
-                .and_then(|value| usize::try_from(value).ok())
-                .unwrap_or(usize::MAX);
-            let vector = item
-                .get("embedding")
-                .and_then(|value| value.as_array())
-                .ok_or("an embedding entry has no vector")?;
-            let vector: Vec<f32> = vector
-                .iter()
-                .map(|value| value.as_f64().map(|v| v as f32))
-                .collect::<Option<Vec<f32>>>()
-                .ok_or("an embedding component is not a number")?;
-            if position < embeddings.len() {
-                embeddings[position] = vector;
-            }
-        }
-        if embeddings.iter().any(|vector| vector.is_empty()) {
-            return Err("the embeddings endpoint returned fewer vectors than texts".into());
-        }
-        return Ok(embeddings);
+    let mut request = client.post(endpoint.clone()).json(&payload);
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
     }
-    Err("the embeddings endpoint redirected too many times".to_string())
+    let response = request.send().map_err(|_| "embeddings request failed")?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "the embeddings endpoint answered HTTP {}",
+            status.as_u16()
+        ));
+    }
+    let mut body = Vec::new();
+    response
+        .take(MAX_EMBEDDING_RESPONSE_BYTES as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| "read embeddings response failed")?;
+    if body.len() > MAX_EMBEDDING_RESPONSE_BYTES {
+        return Err("embeddings response exceeds 16 MiB".into());
+    }
+    let response: EmbeddingResponse =
+        serde_json::from_slice(&body).map_err(|_| "invalid embeddings response JSON")?;
+    if response.data.len() != input.len() {
+        return Err("the embeddings endpoint returned the wrong number of vectors".into());
+    }
+    let dimension = response.data.first().map_or(0, |item| item.embedding.len());
+    let mut embeddings = vec![Vec::new(); input.len()];
+    for item in response.data {
+        let slot = embeddings
+            .get_mut(item.index)
+            .filter(|slot| slot.is_empty())
+            .ok_or("the embeddings response has a duplicate or out-of-range index")?;
+        if dimension == 0 || item.embedding.len() != dimension {
+            return Err("the embeddings response has inconsistent or empty dimensions".into());
+        }
+        if item.embedding.iter().any(|value| !value.is_finite()) {
+            return Err("the embeddings response has a non-finite component".into());
+        }
+        *slot = item.embedding;
+    }
+    Ok(embeddings)
 }
 
 /// Build `<index>/vectors.bin` from an OpenAI-compatible embeddings endpoint.
@@ -550,39 +569,44 @@ fn cmd_embed(
     let Some(embedding_url) = embedding_url else {
         return Err("--embed needs --embedding-url <URL>; nothing was embedded".to_string());
     };
-    let Some(model) = embedding_model else {
+    let Some(model) = embedding_model.filter(|model| !model.trim().is_empty()) else {
         return Err("--embed needs --embedding-model <MODEL>".to_string());
     };
-    let endpoint = url::Url::parse(&embedding_url)
-        .map_err(|error| format!("--embedding-url is not a URL ({embedding_url}): {error}"))?;
+    let endpoint =
+        url::Url::parse(&embedding_url).map_err(|_| "--embedding-url is not a valid URL")?;
     if !matches!(endpoint.scheme(), "http" | "https") {
-        return Err(format!("--embedding-url must be HTTP(S): {embedding_url}"));
+        return Err("--embedding-url must be HTTP(S)".into());
+    }
+    if !endpoint.username().is_empty() || endpoint.password().is_some() {
+        return Err("--embedding-url must not contain credentials".into());
     }
     if !allow_private && !rustxng::fetch::is_fetchable(&endpoint) {
-        return Err(format!(
-            "--embedding-url must be a public HTTP(S) endpoint ({embedding_url}); \
-             pass --allow-private-embedding-url only for an operator-run local service"
-        ));
+        return Err(
+            "--embedding-url must be a public HTTP(S) endpoint; pass --allow-private-embedding-url only for an operator-run local service".into()
+        );
     }
     let api_key = embedding_api_key.or_else(|| std::env::var("RUSTXNG_EMBEDDING_API_KEY").ok());
     let documents = indexed_documents(index_dir)?;
-    let client = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|error| format!("embeddings client: {error}"))?;
+    let client = if allow_private {
+        reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|_| "could not build embeddings client")?
+    } else {
+        rustxng::fetch::public_blocking_client("rustxng-index")?
+    };
     let mut entries: Vec<(String, Vec<f32>)> = Vec::with_capacity(documents.len());
     for chunk in documents.chunks(batch_size) {
         let input: Vec<String> = chunk.iter().map(|(_, text)| text.clone()).collect();
-        let vectors = post_embeddings(
-            &client,
-            &endpoint,
-            &model,
-            api_key.as_deref(),
-            &input,
-            allow_private,
-        )?;
+        let vectors = post_embeddings(&client, &endpoint, &model, api_key.as_deref(), &input)?;
+        if entries
+            .first()
+            .is_some_and(|(_, vector)| vector.len() != vectors[0].len())
+        {
+            return Err("the embeddings endpoint changed dimensions between batches".into());
+        }
         for ((url, _), vector) in chunk.iter().zip(vectors) {
             entries.push((url.clone(), vector));
         }
@@ -603,6 +627,7 @@ struct Options {
     seeds: Option<PathBuf>,
     /// TOML plan of sites and intervals, instead of one seed list.
     plan: Option<PathBuf>,
+    site: Option<String>,
     /// With a plan: crawl only the sites whose interval has elapsed.
     due: bool,
     index: PathBuf,
@@ -651,10 +676,11 @@ struct Options {
 }
 
 impl Options {
-    fn parse(args: &[String]) -> Self {
-        let mut options = Self {
+    fn defaults() -> Self {
+        Self {
             seeds: None,
             plan: None,
+            site: None,
             due: false,
             index: PathBuf::from("index-data"),
             max_pages: 500,
@@ -681,108 +707,68 @@ impl Options {
             auto_sitemaps: false,
             max_index_bytes: None,
             evict_on_budget: false,
-        };
-        let mut index = 0;
-        while index < args.len() {
-            let arg = &args[index];
-            let mut next = || {
-                index += 1;
-                args.get(index).cloned()
-            };
-            match arg.as_str() {
-                "--seeds" => options.seeds = next().map(PathBuf::from),
-                "--plan" => options.plan = next().map(PathBuf::from),
-                "--due" => options.due = true,
-                "--index" | "--out" => {
-                    if let Some(value) = next() {
-                        options.index = PathBuf::from(value);
-                    }
-                }
-                "--max-pages" => {
-                    if let Some(value) = next().and_then(|v| v.parse::<usize>().ok()) {
-                        options.max_pages = value;
-                    }
-                }
-                "--max-depth" => {
-                    if let Some(value) = next().and_then(|v| v.parse::<usize>().ok()) {
-                        options.max_depth = value;
-                    }
-                }
-                "--delay-ms" => {
-                    if let Some(value) = next().and_then(|v| v.parse::<u64>().ok()) {
-                        options.delay_ms = value;
-                    }
-                }
-                "--max-per-host" => {
-                    if let Some(value) = next().and_then(|v| v.parse::<usize>().ok()) {
-                        options.max_per_host = value.max(1);
-                    }
-                }
-                "--max-sitemaps" => {
-                    if let Some(value) = next().and_then(|v| v.parse::<usize>().ok()) {
-                        options.max_sitemaps = value;
-                    }
-                }
-                "--max-queue" => {
-                    if let Some(value) = next().and_then(|v| v.parse::<usize>().ok()) {
-                        options.max_queue = value.max(1);
-                    }
-                }
-                "--contact" => {
-                    if let Some(value) = next() {
-                        options.contact = value;
-                    }
-                }
-                "--sitemaps" => options.use_sitemaps = true,
-                "--within-seed-path" => options.within_seed_path = true,
-                "--skip-indexed" => options.skip_indexed = true,
-                "--prune-missing" => options.prune_missing = true,
-                "--dry-run" => options.dry_run = true,
-                "--scope" => {
-                    if let Some(value) = next() {
-                        options.scope.push(value);
-                    }
-                }
-                "--since" => options.since = next(),
-                "--resume" => options.resume = true,
-                "--checkpoint-interval" => {
-                    if let Some(value) = next().and_then(|v| v.parse::<usize>().ok()) {
-                        options.checkpoint_interval = value.max(1);
-                    }
-                }
-                "--max-concurrent-per-host" => {
-                    if let Some(value) = next().and_then(|v| v.parse::<usize>().ok()) {
-                        options.max_concurrent_per_host = value.max(1);
-                    }
-                }
-                "--max-retries" => {
-                    if let Some(value) = next().and_then(|v| v.parse::<u32>().ok()) {
-                        options.max_retries = value;
-                    }
-                }
-                "--auto-sitemaps" => options.auto_sitemaps = true,
-                "--max-index-bytes" => {
-                    if let Some(value) = next().and_then(|v| v.parse::<u64>().ok()) {
-                        options.max_index_bytes = Some(value);
-                    }
-                }
-                "--evict-on-budget" => options.evict_on_budget = true,
-                "--workers" => {
-                    if let Some(value) = next().and_then(|v| v.parse::<usize>().ok()) {
-                        options.workers = value.clamp(1, 32);
-                    }
-                }
-                "--limit" => {
-                    if let Some(value) = next().and_then(|v| v.parse::<usize>().ok()) {
-                        options.limit = value;
-                    }
-                }
-                other if !other.starts_with("--") => options.query.push(other.to_string()),
-                _ => {}
-            }
-            index += 1;
         }
-        options
+    }
+
+    fn parse_for(command: &str, args: &[String]) -> Result<Self, String> {
+        let mut options = Self::defaults();
+        let mut args = args.iter();
+        while let Some(arg) = args.next().map(String::as_str) {
+            let mut next = || option_value(&mut args, arg);
+            match (command, arg) {
+                (_, "--index") | ("crawl", "--out") => {
+                    let value = next()?;
+                    if value.is_empty() {
+                        return Err(format!("{arg} requires a directory"));
+                    }
+                    options.index = PathBuf::from(value);
+                }
+                ("search", "--limit") => options.limit = number(next()?, arg, true)?,
+                ("search", "--") => {
+                    options.query.extend(args.cloned());
+                    break;
+                }
+                ("search", word) if !word.starts_with('-') => options.query.push(word.to_string()),
+                ("crawl", "--seeds") => options.seeds = Some(PathBuf::from(next()?)),
+                ("crawl", "--plan") => options.plan = Some(PathBuf::from(next()?)),
+                ("crawl", "--due") => options.due = true,
+                ("crawl", "--max-pages") => options.max_pages = number(next()?, arg, false)?,
+                ("crawl", "--max-depth") => options.max_depth = number(next()?, arg, true)?,
+                ("crawl", "--delay-ms") => options.delay_ms = number(next()?, arg, true)?,
+                ("crawl", "--max-per-host") => options.max_per_host = number(next()?, arg, false)?,
+                ("crawl", "--max-sitemaps") => options.max_sitemaps = number(next()?, arg, true)?,
+                ("crawl", "--max-queue") => options.max_queue = number(next()?, arg, false)?,
+                ("crawl", "--contact") => options.contact = next()?.to_string(),
+                ("crawl", "--sitemaps") => options.use_sitemaps = true,
+                ("crawl", "--within-seed-path") => options.within_seed_path = true,
+                ("crawl", "--skip-indexed") => options.skip_indexed = true,
+                ("crawl", "--prune-missing") => options.prune_missing = true,
+                ("crawl", "--dry-run") => options.dry_run = true,
+                ("crawl", "--scope") => options.scope.push(next()?.to_string()),
+                ("crawl", "--since") => options.since = Some(next()?.to_string()),
+                ("crawl", "--resume") => options.resume = true,
+                ("crawl", "--checkpoint-interval") => {
+                    options.checkpoint_interval = number(next()?, arg, false)?;
+                }
+                ("crawl", "--max-concurrent-per-host") => {
+                    options.max_concurrent_per_host = number(next()?, arg, false)?;
+                }
+                ("crawl", "--max-retries") => options.max_retries = number(next()?, arg, true)?,
+                ("crawl", "--auto-sitemaps") => options.auto_sitemaps = true,
+                ("crawl", "--max-index-bytes") => {
+                    options.max_index_bytes = Some(number(next()?, arg, true)?);
+                }
+                ("crawl", "--evict-on-budget") => options.evict_on_budget = true,
+                ("crawl", "--workers") => {
+                    options.workers = number::<usize>(next()?, arg, false)?.min(32);
+                }
+                _ => return Err(format!("unexpected argument for {command}: {arg}")),
+            }
+        }
+        if command == "crawl" {
+            validate_crawl(&options)?;
+        }
+        Ok(options)
     }
 }
 
@@ -942,44 +928,46 @@ fn read_capped(response: reqwest::blocking::Response, limit: usize) -> Option<Ve
     (body.len() <= limit).then_some(body)
 }
 
-/// What a worker hands back to the writer.
 struct Fetched {
-    /// The canonical address the page is indexed under.
     url: String,
     aliases: Vec<String>,
     title: String,
     body: String,
     lang: String,
+    check: PageCheck,
     links: Vec<String>,
-    depth: usize,
 }
 
-/// The outcome of asking for one page.
+struct PageCheck {
+    hash: u64,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    not_modified: bool,
+}
+
 enum Fetch {
     Page(Fetched),
-    /// The stored document already has this content (304 or same hash):
-    /// keep it, only the metadata was refreshed.
-    Unchanged {
-        url: String,
-        aliases: Vec<String>,
-        links: Vec<String>,
-    },
-    /// Not indexed, but its links may still be worth following.
+    Unchanged(PageCheck),
     Links(Vec<String>),
     Remove {
         urls: Vec<String>,
         links: Vec<String>,
     },
-    /// The host asked us to slow down.
     Backoff,
-    /// A transient failure (5xx, timeout): worth another attempt later.
     Transient,
     Skipped,
+    Interrupted,
 }
 
-enum IndexUpdate {
-    Page(Fetched),
-    Remove(Vec<String>),
+struct IndexUpdate {
+    url: String,
+    fetch: Fetch,
+}
+
+struct Completion {
+    url: String,
+    removals: Vec<String>,
+    check: Option<(String, PageCheck)>,
 }
 
 struct InFlight<'a>(&'a AtomicUsize);
@@ -1002,6 +990,7 @@ enum FetchError {
     RobotsBlocked,
     Backoff,
     Failed,
+    Interrupted,
 }
 
 /// Counters printed at the end of a crawl.
@@ -1075,41 +1064,52 @@ fn push_entry(
     }
 }
 
-/// Mark a dispatched URL done in the frontier.
-fn finish_entry(crawl: &Crawl, url: &str) {
-    if let Ok(mut queue) = crawl.queue.lock() {
-        queue.mark_visited(url);
-    }
-}
-
-/// Requeue a transiently failed URL with backoff, or finish it at the limit.
-fn retry_entry(crawl: &Crawl, entry: FrontierEntry) {
-    let now = schedule::unix_now();
-    let delay = crawl
-        .retry_base_delay_secs
-        .saturating_mul(1u64 << entry.retries.min(20));
-    crawl.back_off(&host_key(&entry.url), Duration::from_secs(delay));
-    if let Ok(mut queue) = crawl.queue.lock() {
-        queue.requeue_retry(entry, now, crawl.max_retries, crawl.retry_base_delay_secs);
-    }
-}
-
-/// Persist the frontier and the url metadata beside the index.
-fn save_checkpoints(crawl: &Crawl, index_dir: &Path) {
-    if crawl.dry_run {
+fn retry_entry(crawl: &Crawl, entry: FrontierEntry, backed_off: bool) {
+    if crawl.stopped.load(Ordering::Acquire) || interrupt_requested() {
         return;
     }
-    if let Some(path) = &crawl.checkpoint_path
-        && let Ok(queue) = crawl.queue.lock()
-        && let Err(error) = queue.save_checkpoint(path)
-    {
-        eprintln!("warning: crawl checkpoint not saved: {error}");
+    if !backed_off && entry.retries < crawl.max_retries {
+        let delay = crawl
+            .retry_base_delay_secs
+            .saturating_mul(1u64 << entry.retries.min(20));
+        crawl.back_off(&entry.host, Duration::from_secs(delay));
     }
-    if let Ok(meta) = crawl.meta.lock()
-        && let Err(error) = meta.save(index_dir)
-    {
-        eprintln!("warning: url metadata not saved: {error}");
+    let mut queue = crawl.queue.lock().unwrap_or_else(|p| p.into_inner());
+    if !queue.requeue_retry(
+        entry,
+        schedule::unix_now(),
+        crawl.max_retries,
+        crawl.retry_base_delay_secs,
+    ) {
+        crawl.counters.failed.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+fn save_checkpoints(crawl: &Crawl, index_dir: &Path, retire: bool) -> Result<(), String> {
+    if crawl.dry_run {
+        return Ok(());
+    }
+    crawl
+        .meta
+        .lock()
+        .map_err(|_| "url metadata poisoned")?
+        .save(index_dir)
+        .map_err(|error| format!("save url metadata: {error}"))?;
+    if let Some(path) = &crawl.checkpoint_path {
+        let queue = crawl.queue.lock().map_err(|_| "crawl frontier poisoned")?;
+        if retire && queue.is_empty() && !interrupt_requested() {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("retire crawl checkpoint: {error}")),
+            }
+        } else {
+            queue
+                .save_checkpoint(path)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 /// Shared crawl state. Workers pull URLs, the main thread writes documents.
@@ -1136,8 +1136,9 @@ struct Crawl {
     wake: Condvar,
     stopped: AtomicBool,
     /// Pages claimed per host, against `max_per_host`.
-    per_host: Mutex<HashMap<String, usize>>,
+    per_host: Mutex<HashMap<String, HashSet<String>>>,
     in_flight: AtomicUsize,
+    submitted: AtomicUsize,
     counters: Counters,
     /// With `--within-seed-path`: the path prefixes each host may be crawled
     /// under (the directories of its seeds). `None` crawls whole hosts.
@@ -1157,7 +1158,8 @@ struct Crawl {
     /// A dry run reports but never writes: no metadata, no checkpoints.
     dry_run: bool,
     /// Read handle on the index, to tell "unchanged" from "never stored".
-    index_handle: Mutex<Option<Arc<LocalIndex>>>,
+    index_handle: Option<Arc<LocalIndex>>,
+    prune_missing: bool,
 }
 
 impl Crawl {
@@ -1180,6 +1182,7 @@ impl Crawl {
             stopped: AtomicBool::new(false),
             per_host: Mutex::new(HashMap::new()),
             in_flight: AtomicUsize::new(0),
+            submitted: AtomicUsize::new(0),
             counters: Counters::default(),
             scope: None,
             from_sitemap: Mutex::new(HashSet::new()),
@@ -1191,35 +1194,48 @@ impl Crawl {
             retry_base_delay_secs: 1,
             evict_on_budget: false,
             dry_run: false,
-            index_handle: Mutex::new(None),
+            index_handle: None,
+            prune_missing: false,
         }
     }
 
     /// Apply the command line options that shape this crawl.
-    fn configure(&mut self, options: &Options, index_dir: &Path) -> Result<(), String> {
+    fn configure(&mut self, options: &Options, seeds: &[String]) -> Result<(), String> {
         self.max_queue = options.max_queue;
         *self.queue.lock().unwrap_or_else(|p| p.into_inner()) =
             PriorityFrontier::new(options.max_queue);
         self.checkpoint_interval = options.checkpoint_interval;
-        self.checkpoint_path = Some(index_dir.join(FRONTIER_CHECKPOINT_FILE));
-        self.politeness = HostPoliteness::new(options.max_concurrent_per_host, options.delay_ms);
+        let file = if let Some(site) = &options.site {
+            let scope = serde_json::to_vec(&(site, seeds, options.within_seed_path))
+                .map_err(|error| format!("encode checkpoint scope: {error}"))?;
+            format!(
+                "crawl-frontier-{}.json",
+                crawl::body_digest(&scope).replace(':', "-")
+            )
+        } else {
+            FRONTIER_CHECKPOINT_FILE.to_string()
+        };
+        self.checkpoint_path = Some(options.index.join(file));
+        self.politeness = HostPoliteness::new(options.max_concurrent_per_host, 0);
         self.max_retries = options.max_retries;
         self.retry_base_delay_secs = (options.delay_ms / 1000).clamp(1, 60);
         self.evict_on_budget = options.evict_on_budget;
         self.dry_run = options.dry_run;
+        self.prune_missing = options.prune_missing;
         self.budget = StorageBudget {
             max_bytes: options.max_index_bytes,
             warn_ratio: 0.9,
         };
         *self.meta.lock().unwrap_or_else(|p| p.into_inner()) =
-            UrlMetaStore::load(index_dir).map_err(|error| format!("load url metadata: {error}"))?;
+            UrlMetaStore::load(&options.index)
+                .map_err(|error| format!("load url metadata: {error}"))?;
         Ok(())
     }
 
     /// Adopt the checkpoint of an interrupted crawl, if there is one.
-    fn resume_checkpoint(&mut self, index_dir: &Path) -> Result<bool, String> {
-        let path = index_dir.join(FRONTIER_CHECKPOINT_FILE);
-        match PriorityFrontier::load_checkpoint(&path) {
+    fn resume_checkpoint(&self) -> Result<bool, String> {
+        let path = self.checkpoint_path.as_ref().ok_or("no checkpoint path")?;
+        match PriorityFrontier::load_checkpoint(path) {
             Ok(frontier) => {
                 *self.queue.lock().unwrap_or_else(|p| p.into_inner()) = frontier;
                 Ok(true)
@@ -1235,15 +1251,6 @@ impl Crawl {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(url.to_string());
-    }
-
-    /// Give back a per-host slot claimed for a page that was not fetched.
-    fn refund_host(&self, url: &str) {
-        if let Ok(mut counts) = self.per_host.lock() {
-            if let Some(count) = counts.get_mut(&host_key(url)) {
-                *count = count.saturating_sub(1);
-            }
-        }
     }
 
     /// Whether `url` lies under one of its host's seed directories.
@@ -1263,43 +1270,58 @@ impl Crawl {
             })
     }
 
-    fn claim(&self, max_per_host: usize) -> Option<FrontierEntry> {
+    fn claim(&self, max_per_host: usize) -> Option<(FrontierEntry, HostPermit<'_>)> {
         let mut queue = self.queue.lock().ok()?;
         loop {
             if self.stopped.load(Ordering::Acquire) || interrupt_requested() {
                 return None;
             }
-            let entry = queue.pop_ready(schedule::unix_now())?;
-            let within_cap = self
-                .per_host
-                .lock()
-                .map(|mut counts| {
-                    let count = counts.entry(host_key(&entry.url)).or_insert(0);
-                    *count += 1;
-                    *count <= max_per_host
-                })
-                .unwrap_or(true);
-            if within_cap {
+            let now = now_ms();
+            let slots = self.next_slot.lock().ok()?;
+            let mut permit = None;
+            let entry = queue.pop_ready_matching(schedule::unix_now(), |host| {
+                if !self.politeness.is_host_available(host, now)
+                    || slots.get(host).is_some_and(|slot| *slot > Instant::now())
+                {
+                    return false;
+                }
+                permit = self.politeness.try_acquire(host, now);
+                permit.is_some()
+            })?;
+            let permit = permit?;
+            drop(slots);
+            let mut counts = self.per_host.lock().ok()?;
+            let urls = counts.entry(entry.host.clone()).or_default();
+            if urls.contains(&entry.url) || urls.len() < max_per_host {
+                urls.insert(entry.url.clone());
                 self.in_flight.fetch_add(1, Ordering::SeqCst);
-                return Some(entry);
+                return Some((entry, permit));
             }
             self.counters.host_capped.fetch_add(1, Ordering::Relaxed);
             queue.mark_visited(&entry.url);
         }
     }
 
-    /// Acquire a per-host in-flight slot. The permit releases itself on every
-    /// exit path; `None` means the crawl is stopping.
-    fn acquire_permit(&self, host: &str) -> Option<rustxng::crawler::politeness::HostPermit<'_>> {
-        loop {
-            if self.stopped.load(Ordering::Acquire) || interrupt_requested() {
-                return None;
-            }
-            if let Some(permit) = self.politeness.try_acquire(host, now_ms()) {
-                return Some(permit);
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+    fn workers_idle(&self) -> bool {
+        // Submitted entries stay in the frontier until their batch commits.
+        let queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        self.in_flight.load(Ordering::SeqCst) == 0
+            && queue.len() == self.submitted.load(Ordering::SeqCst)
+    }
+
+    fn stored_hash_matches(&self, url: &str, hash: u64) -> bool {
+        self.index_handle
+            .as_ref()
+            .is_some_and(|index| index.content_hash(url).ok().flatten() == Some(hash))
+    }
+
+    fn matching_meta_hash(&self, url: &str) -> Option<u64> {
+        self.meta
+            .lock()
+            .ok()?
+            .get(url)
+            .map(|meta| meta.content_hash)
+            .filter(|hash| self.stored_hash_matches(url, *hash))
     }
 
     /// Wait until this host may be asked again, so several workers still keep
@@ -1319,7 +1341,9 @@ impl Crawl {
                 *slot = next;
                 return true;
             }
-            let pause = slot.saturating_duration_since(now);
+            let pause = slot
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(100));
             (slots, _) = self
                 .wake
                 .wait_timeout(slots, pause)
@@ -1369,16 +1393,25 @@ impl Crawl {
             let policy = match self.request(client, robots_url, delay, Resource::Robots) {
                 Ok(response) => {
                     let status = response.status().as_u16();
+                    if status >= 500 {
+                        self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                    }
                     match read_capped(response, ROBOTS_MAX_BYTES) {
                         Some(body) => Robots::from_response(
                             status,
                             &String::from_utf8_lossy(&body),
                             crawl::PRODUCT,
                         ),
-                        None => Robots::deny_all(),
+                        None => {
+                            self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                            Robots::deny_all()
+                        }
                     }
                 }
-                Err(_) => Robots::deny_all(),
+                Err(_) => {
+                    self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                    Robots::deny_all()
+                }
             };
             Arc::new(policy)
         }))
@@ -1414,7 +1447,7 @@ impl Crawl {
             {
                 return Err(FetchError::Failed);
             }
-            let host = host_key(url.as_str());
+            let host = url.host_str().unwrap_or_default().trim_end_matches('.');
             let spacing = if resource == Resource::Robots {
                 delay
             } else {
@@ -1424,18 +1457,22 @@ impl Crawl {
                     return Err(FetchError::RobotsBlocked);
                 }
                 if let Some(own) = robots.crawl_delay() {
-                    self.politeness
-                        .set_crawl_delay(&host, own.as_millis() as u64);
                     own.max(delay)
                 } else {
                     delay
                 }
             };
-            if !self.wait_for_host(&host, spacing) {
-                return Err(FetchError::Failed);
+            if !self.wait_for_host(host, spacing) {
+                return Err(
+                    if interrupt_requested() || self.stopped.load(Ordering::Acquire) {
+                        FetchError::Interrupted
+                    } else {
+                        FetchError::Failed
+                    },
+                );
             }
             let mut request = client.get(url.clone());
-            if resource == Resource::Page {
+            if resource == Resource::Page && hop == 0 {
                 if let Some(etag) = &if_none_match {
                     request = request.header(reqwest::header::IF_NONE_MATCH, etag);
                 }
@@ -1446,8 +1483,14 @@ impl Crawl {
             let response = request.send().map_err(|_| FetchError::Failed)?;
             if matches!(response.status().as_u16(), 429 | 503) {
                 let pause = retry_after(&response);
-                self.back_off(&host, pause);
+                self.back_off(host, pause);
+                if resource == Resource::Sitemap {
+                    self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                }
                 return Err(FetchError::Backoff);
+            }
+            if resource == Resource::Page && matches!(response.status().as_u16(), 200 | 304) {
+                self.politeness.record_success(host, now_ms());
             }
             // 304 counts as 3xx in the http crate but is an answer, not a hop.
             if response.status().as_u16() == 304 || !response.status().is_redirection() {
@@ -1559,7 +1602,8 @@ fn auto_sitemap_entries(
     let candidates = crawl::candidate_sitemap_urls(seed, robots.sitemaps(), &html_links);
     let mut pending: VecDeque<(String, usize)> = VecDeque::new();
     let mut scheduled = HashSet::new();
-    let mut out = Vec::new();
+    let mut out: Vec<SitemapUrl> = Vec::new();
+    let mut pages: HashMap<String, usize> = HashMap::new();
     for location in candidates {
         let Ok(url) = url::Url::parse(&location) else {
             continue;
@@ -1607,9 +1651,19 @@ fn auto_sitemap_entries(
                     pending.push_back((entry.url, depth + 1));
                 }
             } else if state.in_scope(&entry.url) {
-                out.push(entry);
-                if out.len() >= limit {
-                    break;
+                if let Some(&position) = pages.get(&entry.url) {
+                    let previous = &mut out[position];
+                    previous.priority = match (previous.priority, entry.priority) {
+                        (Some(left), Some(right)) => Some(left.max(right)),
+                        (left, right) => left.or(right),
+                    };
+                    previous.changefreq = previous.changefreq.or(entry.changefreq);
+                } else {
+                    pages.insert(entry.url.clone(), out.len());
+                    out.push(entry);
+                    if out.len() >= limit {
+                        break;
+                    }
                 }
             }
         }
@@ -1645,6 +1699,8 @@ struct CrawlSummary {
     checked: usize,
     /// Pages that were new or changed.
     changed: usize,
+    interrupted: bool,
+    budget_exhausted: bool,
 }
 
 impl CrawlSummary {
@@ -1654,12 +1710,15 @@ impl CrawlSummary {
     /// that wrote nothing while recording failures or back-offs means the site
     /// itself is in trouble, and only that advances the backoff.
     fn is_site_failure(self) -> bool {
-        self.visited > 0 && self.indexed == 0 && (self.failed > 0 || self.backoffs > 0)
+        self.visited > 0
+            && self.indexed == 0
+            && self.checked == 0
+            && (self.failed > 0 || self.backoffs > 0)
     }
 }
 
 fn crawl(options: &Options) -> Result<(), String> {
-    install_interrupt_hook();
+    install_interrupt_hook()?;
     let client = build_client(&options.contact)?;
     if options.plan.is_some() {
         crawl_plan(options, client)
@@ -1711,6 +1770,9 @@ fn read_seeds(path: &Path) -> Result<Vec<String>, String> {
 
 /// Flags that shape every pass, checked before the first request.
 fn validate_crawl(options: &Options) -> Result<(), String> {
+    if options.plan.is_some() && options.seeds.is_some() {
+        return Err("--plan lists the seeds; do not pass --seeds as well".into());
+    }
     if options.max_pages == 0 {
         return Err("--max-pages must be positive".into());
     }
@@ -1719,6 +1781,9 @@ fn validate_crawl(options: &Options) -> Result<(), String> {
     }
     if !options.scope.is_empty() && !options.prune_missing {
         return Err("--scope only applies with --prune-missing".into());
+    }
+    if options.resume && options.prune_missing {
+        return Err("--resume cannot be combined with --prune-missing".into());
     }
     if options.prune_missing && options.skip_indexed {
         return Err(
@@ -1750,9 +1815,9 @@ fn since_cutoff(options: &Options) -> Result<Option<i64>, String> {
     let Some(text) = options.since.as_deref() else {
         return Ok(None);
     };
-    if !options.use_sitemaps {
+    if !options.use_sitemaps && !options.auto_sitemaps {
         return Err(
-            "--since needs --sitemaps: only sitemap URLs are skipped, so link discovery keeps working"
+            "--since needs --sitemaps or --auto-sitemaps: only sitemap URLs are skipped, so link discovery keeps working"
                 .into(),
         );
     }
@@ -1774,13 +1839,23 @@ fn crawl_seeds(
         return Err("no seeds".to_string());
     }
     let delay = Duration::from_millis(options.delay_ms);
+    let index = if options.dry_run {
+        match options.index.join("meta.json").try_exists() {
+            Ok(true) => Some(Arc::new(LocalIndex::open(&options.index)?)),
+            Ok(false) => None,
+            Err(error) => return Err(format!("inspect index: {error}")),
+        }
+    } else {
+        Some(Arc::new(LocalIndex::open_for_write(&options.index)?))
+    };
     let mut state = Crawl::new();
-    state.configure(options, &options.index)?;
-    if options.resume && state.resume_checkpoint(&options.index)? {
+    state.configure(options, seed_urls)?;
+    state.index_handle = index.clone();
+    if options.resume && state.resume_checkpoint()? {
         println!(
             "resumed {} pending url(s) from {}",
             state.queue.lock().map(|q| q.len()).unwrap_or(0),
-            options.index.join(FRONTIER_CHECKPOINT_FILE).display()
+            state.checkpoint_path.as_ref().unwrap().display()
         );
     }
     if options.within_seed_path {
@@ -1799,7 +1874,7 @@ fn crawl_seeds(
         push_entry(&state, seed, 0, CrawlSource::Seed, None, now);
     }
 
-    if options.use_sitemaps {
+    if options.use_sitemaps && !options.auto_sitemaps {
         let mut expanded = Vec::new();
         let mut asked = HashSet::new();
         for url in seed_urls {
@@ -1866,267 +1941,83 @@ fn crawl_seeds(
         }
     }
 
-    let index = LocalIndex::open_for_write(&options.index)?;
-    let crawl = Arc::clone(&state);
-    let (sender, receiver) = std::sync::mpsc::sync_channel(options.workers);
-    let max_depth = options.max_depth;
-    let max_per_host = options.max_per_host;
-    // `--skip-indexed` and `--since`: a resumed crawl does not download pages
-    // it already holds or pages that are still fresh (their links are then not
-    // followed; sitemaps cover that).
-    let skip_indexed = options.skip_indexed;
-    let fresh_since = since;
-    // A first run has no index yet: every page is fetched, and the unchanged
-    // check has no stored document to compare against.
-    let known = LocalIndex::open(&options.index).ok().map(Arc::new);
-    if options.skip_indexed && known.is_none() {
-        return Err(format!("no index at {:?}", options.index));
-    }
-    *state.index_handle.lock().unwrap_or_else(|p| p.into_inner()) = known.clone();
-
-    let mut workers = Vec::new();
-    for _ in 0..options.workers {
-        let crawl = Arc::clone(&crawl);
-        let known = known.clone();
-        let sender = sender.clone();
-        let client = client.clone();
-        workers.push(std::thread::spawn(move || {
-            loop {
-                if crawl.stopped.load(Ordering::Acquire) || interrupt_requested() {
-                    return;
-                }
-                let Some(entry) = crawl.claim(max_per_host) else {
-                    if crawl.in_flight.load(Ordering::SeqCst) == 0 {
-                        // Nothing running: leave only when nothing is pending
-                        // at all, so delayed retries still get their turn.
-                        let pending = crawl
-                            .queue
-                            .lock()
-                            .map(|queue| !queue.is_empty())
-                            .unwrap_or(true);
-                        if !pending {
-                            return;
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                };
-                let _active = InFlight(&crawl.in_flight);
-                let url = entry.url.clone();
-                // Every claimed URL counts as visited, however the fetch ends:
-                // a deletion pass must never read a failure as a removal.
-                crawl.mark_seen(&url);
-                // One in-flight request per host at most; the permit releases
-                // itself when this iteration ends, however it ends.
-                let host = host_key(&url);
-                let Some(_permit) = crawl.acquire_permit(&host) else {
-                    crawl.refund_host(&url);
-                    finish_entry(&crawl, &url);
-                    continue;
-                };
-                let listed = crawl
-                    .from_sitemap
-                    .lock()
-                    .map(|listed| listed.contains(&url))
-                    .unwrap_or(false);
-                if listed {
-                    let remembered = known.as_ref().is_some_and(|index| {
-                        if skip_indexed {
-                            index.has_url(&url)
-                        } else {
-                            fresh_since.is_some_and(|since| {
-                                index
-                                    .indexed_at(&url)
-                                    .ok()
-                                    .flatten()
-                                    .is_some_and(|indexed_at| indexed_at as i64 >= since)
-                            })
-                        }
-                    });
-                    if remembered {
-                        crawl.refund_host(&url);
-                        finish_entry(&crawl, &url);
-                        continue;
-                    }
-                }
-                let depth = entry.depth;
-                let outcome = fetch(&client, &url, depth, max_depth, &crawl, delay);
-                let (update, finished) = match outcome {
-                    Fetch::Page(mut page) => {
-                        queue_links(&crawl, std::mem::take(&mut page.links), page.depth + 1);
-                        (Some(IndexUpdate::Page(page)), true)
-                    }
-                    Fetch::Unchanged {
-                        url: canonical,
-                        aliases,
-                        links,
-                    } => {
-                        queue_links(&crawl, links, depth + 1);
-                        for alias in &aliases {
-                            crawl.mark_seen(alias);
-                        }
-                        finish_entry(&crawl, &canonical);
-                        (None, true)
-                    }
-                    Fetch::Links(found) => {
-                        queue_links(&crawl, found, depth + 1);
-                        (None, true)
-                    }
-                    Fetch::Remove { urls, links } => {
-                        queue_links(&crawl, links, depth + 1);
-                        (Some(IndexUpdate::Remove(urls)), true)
-                    }
-                    Fetch::Backoff => {
-                        crawl.counters.backoffs.fetch_add(1, Ordering::Relaxed);
-                        (None, false)
-                    }
-                    Fetch::Transient => (None, false),
-                    Fetch::Skipped => (None, true),
-                };
-                if let Some(update) = update {
-                    if sender.send(update).is_err() {
-                        // The writer is gone (the run was truncated or
-                        // stopped): keep the URL pending so `--resume` picks
-                        // it up instead of reading it as done.
-                        retry_entry(&crawl, entry);
-                        return;
-                    }
-                }
-                if finished {
-                    finish_entry(&crawl, &url);
-                } else {
-                    retry_entry(&crawl, entry);
-                }
-            }
-        }));
-    }
-    drop(sender);
-
-    let mut indexed = 0;
+    save_checkpoints(&state, &options.index, false)?;
+    let mut writer = CrawlWriter::default();
+    let mut budget_exhausted =
+        !enforce_budget(index.as_deref(), &state, &options.index, &mut writer)?;
     let mut truncated = false;
-    let writing = (|| -> Result<(), String> {
-        let mut fingerprints = HashSet::new();
-        let mut content_hashes = HashMap::new();
-        for update in &receiver {
-            let (page, removals) = match update {
-                IndexUpdate::Page(mut page) => {
-                    let mut aliases = std::mem::take(&mut page.aliases);
-                    aliases.retain(|url| url != &page.url);
-                    // The index stores a page under its canonical address,
-                    // which a redirect or a canonical link can make different
-                    // from the requested one. The deletion pass compares this
-                    // set with the stored URLs, so both have to be in it.
-                    crawl.mark_seen(&page.url);
-                    for url in &aliases {
-                        crawl.mark_seen(url);
-                    }
-                    (Some(page), aliases)
-                }
-                IndexUpdate::Remove(urls) => (None, urls),
-            };
-            for url in removals {
-                if let Some(hash) = content_hashes.remove(&url) {
-                    fingerprints.remove(&hash);
-                }
-                if !options.dry_run {
-                    index.remove(&url)?;
-                }
-            }
-            let Some(page) = page else {
-                continue;
-            };
-            if let Some(hash) = content_hashes.remove(&page.url) {
-                fingerprints.remove(&hash);
-            }
-            let fingerprint = crawl::content_fingerprint(&page.body);
-            if !fingerprints.insert(fingerprint) {
-                if !options.dry_run {
-                    index.remove(&page.url)?;
-                }
-                crawl.counters.duplicates.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            content_hashes.insert(page.url.clone(), fingerprint);
-            if !options.dry_run {
-                index.add(&Page {
-                    url: &page.url,
-                    title: &page.title,
-                    body: &page.body,
-                    lang: &page.lang,
-                    snippet: "",
-                })?;
-            }
-            indexed += 1;
-            if indexed % 50 == 0 {
-                if !options.dry_run {
-                    index.commit()?;
-                }
-                let queued = crawl.queue.lock().map(|q| q.len()).unwrap_or(0);
-                println!("indexed {indexed} pages (queue {queued})");
-                let _ = std::io::stdout().flush();
-            }
-            if indexed % crawl.checkpoint_interval == 0 {
-                if !options.dry_run {
-                    index.commit()?;
-                }
-                save_checkpoints(&crawl, &options.index);
-            }
-            // The storage quota is checked against the index directory on every
-            // page, so the budget cannot be overshot between checkpoints.
-            if crawl.budget.max_bytes.is_some() {
-                let size = crawl::dir_size_bytes(&options.index).unwrap_or(0);
-                match crawl.budget.check(size) {
-                    StorageVerdict::Exceeded { over_by } => {
-                        if crawl.evict_on_budget {
-                            let evicted = evict_oldest(&index, &crawl, 8)?;
-                            if !options.dry_run && !evicted.is_empty() {
-                                index.commit()?;
-                                index.compact()?;
-                            }
-                            println!(
-                                "budget: evicted {} page(s), index is {} bytes",
-                                evicted.len(),
-                                crawl::dir_size_bytes(&options.index).unwrap_or(0)
-                            );
-                        } else {
-                            println!(
-                                "budget: index is {size} bytes, {over_by} over the limit; stopping after {indexed} page(s)"
-                            );
-                            truncated = true;
-                            crawl.stop();
-                            break;
-                        }
-                    }
-                    StorageVerdict::NearLimit => {
-                        println!("budget: index is {size} bytes, near the limit");
-                    }
-                    StorageVerdict::Ok => {}
-                }
-            }
-            if indexed >= options.max_pages {
-                truncated = true;
-                break;
-            }
+    if !budget_exhausted && !interrupt_requested() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(options.workers);
+        let mut workers = Vec::new();
+        for _ in 0..options.workers {
+            let crawl = Arc::clone(&state);
+            let sender = sender.clone();
+            let client = client.clone();
+            let options = options.clone();
+            workers.push(std::thread::spawn(move || {
+                crawl_worker(&crawl, &client, &options, since, delay, &sender);
+            }));
         }
-        if options.dry_run {
-            Ok(())
-        } else {
-            index.commit()
+        drop(sender);
+        let writing = (|| -> Result<(), String> {
+            let mut completed_since_checkpoint = 0;
+            while !interrupt_requested() {
+                let update = match receiver.recv_timeout(Duration::from_millis(100)) {
+                    Ok(update) => update,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                if interrupt_requested() {
+                    break;
+                }
+                let before = writer.indexed;
+                writer.stage(index.as_deref(), &state, update)?;
+                let at_page_limit = writer.indexed >= options.max_pages;
+                if at_page_limit {
+                    state.stop();
+                }
+                let progress = writer.indexed != before && writer.indexed % 50 == 0;
+                completed_since_checkpoint += 1;
+                let checkpoint = completed_since_checkpoint >= state.checkpoint_interval;
+                let budget = state.budget.max_bytes.is_some() && !state.dry_run;
+                if progress || checkpoint || budget {
+                    writer.commit(index.as_deref(), &state)?;
+                }
+                if checkpoint || budget {
+                    save_checkpoints(&state, &options.index, false)?;
+                    completed_since_checkpoint = 0;
+                }
+                if progress {
+                    let queued = state.queue.lock().map(|q| q.len()).unwrap_or(0);
+                    println!("indexed {} pages (queue {queued})", writer.indexed);
+                    let _ = std::io::stdout().flush();
+                }
+                budget_exhausted =
+                    !enforce_budget(index.as_deref(), &state, &options.index, &mut writer)?;
+                if budget_exhausted || at_page_limit {
+                    truncated = true;
+                    break;
+                }
+            }
+            writer.commit(index.as_deref(), &state)
+        })();
+        state.stop();
+        drop(receiver);
+        let mut worker_failed = false;
+        for worker in workers {
+            worker_failed |= worker.join().is_err();
         }
-    })();
-    crawl.stop();
-    drop(receiver);
-    let mut worker_failed = false;
-    for worker in workers {
-        worker_failed |= worker.join().is_err();
+        writing?;
+        if worker_failed {
+            return Err("crawler worker panicked".into());
+        }
     }
-    if worker_failed {
-        return Err("crawler worker panicked".into());
-    }
-    writing?;
-    // Clean stop or interrupt: leave a checkpoint so `--resume` continues here.
-    save_checkpoints(&crawl, &options.index);
-    if interrupt_requested() {
+    let crawl = &state;
+    let indexed = writer.indexed;
+    let interrupted = interrupt_requested();
+    truncated |= interrupted || budget_exhausted;
+    save_checkpoints(crawl, &options.index, !interrupted)?;
+    if interrupted {
         println!(
             "interrupted: index committed, checkpoints saved; rerun with --resume to continue"
         );
@@ -2135,7 +2026,7 @@ fn crawl_seeds(
     // Deletion sync. Only a complete pass over the scope may delete: a run
     // that stopped at a limit leaves documents unvisited for a reason that is
     // not a removal.
-    if options.prune_missing {
+    if options.prune_missing && !interrupt_requested() {
         let counters = &crawl.counters;
         let capped = truncated
             || counters.queue_capped.load(Ordering::Relaxed) > 0
@@ -2154,14 +2045,18 @@ fn crawl_seeds(
                 .seen
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            prune_missing(&index, options, seed_urls, &seen)?;
+            if let Some(index) = index.as_deref() {
+                prune_missing(index, options, seed_urls, &seen, crawl)?;
+            } else {
+                println!("prune: no documents missing");
+            }
         }
     }
 
     let counters = &crawl.counters;
     println!(
         "crawled {indexed} pages, index now has {} documents",
-        index.document_count()
+        index.as_ref().map_or(0, |index| index.document_count())
     );
     println!(
         "skipped: {} by robots.txt, {} noindex, {} duplicate text, {} over the per-host cap, {} over the queue cap; {} failed, {} back-offs",
@@ -2181,25 +2076,287 @@ fn crawl_seeds(
         backoffs: counters.backoffs.load(Ordering::Relaxed),
         checked: counters.checked.load(Ordering::Relaxed),
         changed: counters.changed.load(Ordering::Relaxed),
+        interrupted: interrupted || interrupt_requested(),
+        budget_exhausted,
     })
 }
 
-/// Remove the least-changed pages from the index and its metadata, for
-/// `--evict-on-budget`. Returns the evicted URLs.
-fn evict_oldest(index: &LocalIndex, crawl: &Crawl, count: usize) -> Result<Vec<String>, String> {
-    let candidates = {
-        let meta = crawl.meta.lock().map_err(|_| "url metadata poisoned")?;
-        crawl.budget.select_eviction_candidates(&meta, count)
-    };
-    let mut evicted = Vec::new();
-    for url in candidates {
-        index.remove(&url)?;
-        if let Ok(mut meta) = crawl.meta.lock() {
-            meta.remove(&url);
+fn crawl_worker(
+    crawl: &Crawl,
+    client: &reqwest::blocking::Client,
+    options: &Options,
+    since: Option<i64>,
+    delay: Duration,
+    sender: &std::sync::mpsc::SyncSender<IndexUpdate>,
+) {
+    while !crawl.stopped.load(Ordering::Acquire) && !interrupt_requested() {
+        let Some((entry, permit)) = crawl.claim(options.max_per_host) else {
+            if crawl.workers_idle() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        let _active = InFlight(&crawl.in_flight);
+        crawl.mark_seen(&entry.url);
+        let listed = crawl
+            .from_sitemap
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&entry.url);
+        let skip = listed
+            && crawl.index_handle.as_ref().is_some_and(|index| {
+                if options.skip_indexed {
+                    index.has_url(&entry.url)
+                } else {
+                    since.is_some_and(|since| {
+                        index
+                            .indexed_at(&entry.url)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|indexed_at| indexed_at as i64 >= since)
+                    })
+                }
+            });
+        let mut fetch = if skip {
+            if let Some(urls) = crawl
+                .per_host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_mut(&entry.host)
+            {
+                urls.remove(&entry.url);
+            }
+            Fetch::Skipped
+        } else {
+            fetch(
+                client,
+                &entry.url,
+                entry.depth,
+                options.max_depth,
+                crawl,
+                delay,
+            )
+        };
+        if crawl.stopped.load(Ordering::Acquire) || interrupt_requested() {
+            return;
         }
-        evicted.push(url);
+        if matches!(fetch, Fetch::Backoff | Fetch::Transient) {
+            let backed_off = matches!(fetch, Fetch::Backoff);
+            if backed_off {
+                crawl.counters.backoffs.fetch_add(1, Ordering::Relaxed);
+            }
+            retry_entry(crawl, entry, backed_off);
+            continue;
+        }
+        drop(permit);
+        let links = match &mut fetch {
+            Fetch::Page(page) => std::mem::take(&mut page.links),
+            Fetch::Links(links) | Fetch::Remove { links, .. } => std::mem::take(links),
+            Fetch::Interrupted => return,
+            _ => Vec::new(),
+        };
+        queue_links(crawl, links, entry.depth + 1);
+        crawl.submitted.fetch_add(1, Ordering::SeqCst);
+        if sender
+            .send(IndexUpdate {
+                url: entry.url,
+                fetch,
+            })
+            .is_err()
+        {
+            return;
+        }
     }
-    Ok(evicted)
+}
+
+#[derive(Default)]
+struct CrawlWriter {
+    indexed: usize,
+    dirty: bool,
+    pending: Vec<Completion>,
+    content_hashes: HashMap<String, u64>,
+    fingerprints: HashSet<u64>,
+    staged_hashes: HashMap<String, Option<u64>>,
+}
+
+impl CrawlWriter {
+    fn stage(
+        &mut self,
+        index: Option<&LocalIndex>,
+        crawl: &Crawl,
+        update: IndexUpdate,
+    ) -> Result<(), String> {
+        let mut completion = Completion {
+            url: update.url,
+            removals: Vec::new(),
+            check: None,
+        };
+        match update.fetch {
+            Fetch::Page(mut page) => {
+                crawl.mark_seen(&page.url);
+                page.aliases.retain(|url| url != &page.url);
+                completion.removals = page.aliases;
+                let already_stored = crawl.matching_meta_hash(&page.url) == Some(page.check.hash)
+                    && self
+                        .staged_hashes
+                        .get(&page.url)
+                        .is_none_or(|hash| *hash == Some(page.check.hash));
+                if already_stored {
+                    completion.check = Some((page.url, page.check));
+                } else {
+                    if let Some(hash) = self.content_hashes.remove(&page.url) {
+                        self.fingerprints.remove(&hash);
+                    }
+                    let fingerprint = crawl::content_fingerprint(&page.body);
+                    if self.fingerprints.insert(fingerprint) {
+                        self.content_hashes.insert(page.url.clone(), fingerprint);
+                        if let Some(index) = index.filter(|_| !crawl.dry_run) {
+                            index.add(&Page {
+                                url: &page.url,
+                                title: &page.title,
+                                body: &page.body,
+                                lang: &page.lang,
+                                snippet: "",
+                            })?;
+                            self.dirty = true;
+                        }
+                        self.staged_hashes
+                            .insert(page.url.clone(), Some(page.check.hash));
+                        completion.check = Some((page.url, page.check));
+                        self.indexed += 1;
+                    } else {
+                        completion.removals.push(page.url);
+                        crawl.counters.duplicates.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            Fetch::Unchanged(check) => {
+                if crawl.matching_meta_hash(&completion.url) == Some(check.hash)
+                    && !self.staged_hashes.contains_key(&completion.url)
+                {
+                    completion.check = Some((completion.url.clone(), check));
+                }
+            }
+            Fetch::Remove { urls, .. } => completion.removals = urls,
+            _ => {}
+        }
+        for url in &completion.removals {
+            crawl.mark_seen(url);
+            if let Some(hash) = self.content_hashes.remove(url) {
+                self.fingerprints.remove(&hash);
+            }
+            self.staged_hashes.insert(url.clone(), None);
+            if let Some(index) = index.filter(|_| !crawl.dry_run) {
+                index.remove(url)?;
+                self.dirty = true;
+            }
+        }
+        self.pending.push(completion);
+        Ok(())
+    }
+
+    fn commit(&mut self, index: Option<&LocalIndex>, crawl: &Crawl) -> Result<(), String> {
+        // A checkpoint must never acknowledge an uncommitted document.
+        if self.dirty {
+            index.ok_or("missing index writer")?.commit()?;
+            self.dirty = false;
+        }
+        let mut queue = crawl.queue.lock().map_err(|_| "crawl frontier poisoned")?;
+        let mut meta = crawl.meta.lock().map_err(|_| "url metadata poisoned")?;
+        let hints = crawl
+            .sitemap_hints
+            .lock()
+            .map_err(|_| "sitemap hints poisoned")?;
+        for completion in self.pending.drain(..) {
+            for url in completion.removals {
+                meta.remove(&url);
+            }
+            if let Some((url, check)) = completion.check {
+                crawl.counters.checked.fetch_add(1, Ordering::Relaxed);
+                if !crawl.dry_run {
+                    let outcome = meta.record_check(
+                        &url,
+                        schedule::unix_now(),
+                        check.hash,
+                        check.etag,
+                        check.last_modified,
+                        check.not_modified,
+                        hints.get(&url).copied(),
+                        &crawl.policy,
+                    );
+                    if matches!(outcome, ChangeOutcome::FirstSeen | ChangeOutcome::Changed) {
+                        crawl.counters.changed.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            queue.mark_visited(&completion.url);
+            crawl.submitted.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.staged_hashes.clear();
+        Ok(())
+    }
+}
+
+fn enforce_budget(
+    index: Option<&LocalIndex>,
+    crawl: &Crawl,
+    index_dir: &Path,
+    writer: &mut CrawlWriter,
+) -> Result<bool, String> {
+    let Some(index) = index
+        .filter(|_| crawl.budget.max_bytes.is_some() && !crawl.dry_run && !interrupt_requested())
+    else {
+        return Ok(true);
+    };
+    let measure = || {
+        std::fs::canonicalize(index_dir)
+            .and_then(|path| crawl::dir_size_bytes(&path))
+            .map_err(|error| format!("measure index directory: {error}"))
+    };
+    let mut size = measure()?;
+    if matches!(crawl.budget.check(size), StorageVerdict::Exceeded { .. }) && crawl.evict_on_budget
+    {
+        let evicted = evict_oldest(index, crawl, 8)?;
+        for url in &evicted {
+            if let Some(hash) = writer.content_hashes.remove(url) {
+                writer.fingerprints.remove(&hash);
+            }
+        }
+        save_checkpoints(crawl, index_dir, false)?;
+        size = measure()?;
+        println!(
+            "budget: evicted {} page(s), index is {size} bytes",
+            evicted.len()
+        );
+    }
+    match crawl.budget.check(size) {
+        StorageVerdict::Exceeded { over_by } => {
+            println!("budget: index is {size} bytes, {over_by} over the limit; stopping");
+            Ok(false)
+        }
+        StorageVerdict::NearLimit => {
+            println!("budget: index is {size} bytes, near the limit");
+            Ok(true)
+        }
+        StorageVerdict::Ok => Ok(true),
+    }
+}
+
+fn evict_oldest(index: &LocalIndex, crawl: &Crawl, count: usize) -> Result<Vec<String>, String> {
+    let mut meta = crawl.meta.lock().map_err(|_| "url metadata poisoned")?;
+    let candidates = crawl.budget.select_eviction_candidates(&meta, count);
+    if !candidates.is_empty() {
+        for url in &candidates {
+            index.remove(url)?;
+        }
+        index.commit()?;
+        index.compact()?;
+        for url in &candidates {
+            meta.remove(url);
+        }
+    }
+    Ok(candidates)
 }
 
 /// Run the sites of a plan, each as its own pass.
@@ -2229,9 +2386,9 @@ fn crawl_plan(options: &Options, client: reqwest::blocking::Client) -> Result<()
         chrono::DateTime::parse_from_rfc3339(text)
             .map_err(|error| format!("--since is not an RFC 3339 instant ({text}): {error}"))?;
         let sitemaps = |site: &PlannedSite| site.sitemaps.unwrap_or(options.use_sitemaps);
-        if !plan.sites().iter().all(sitemaps) {
+        if !options.auto_sitemaps && !plan.sites().iter().all(sitemaps) {
             return Err(
-                "--since needs --sitemaps for every planned site: only sitemap URLs are skipped, so link discovery keeps working"
+                "--since needs --sitemaps or --auto-sitemaps for every planned site: only sitemap URLs are skipped, so link discovery keeps working"
                     .into(),
             );
         }
@@ -2246,7 +2403,7 @@ fn crawl_plan(options: &Options, client: reqwest::blocking::Client) -> Result<()
         .iter()
         .filter(|site| !options.due || schedule.is_due(&site.name, now))
         .count();
-    if due > 0 {
+    if due > 0 && !options.dry_run && !interrupt_requested() {
         // Take the index's write lock once before any outcome is recorded. A
         // second crawler has to fail here instead of looking like a site
         // failure, which would push that site's next run out by an interval.
@@ -2260,6 +2417,9 @@ fn crawl_plan(options: &Options, client: reqwest::blocking::Client) -> Result<()
     );
     let mut failed: Vec<String> = Vec::new();
     for site in plan.sites() {
+        if interrupt_requested() {
+            break;
+        }
         if options.due && !schedule.is_due(&site.name, now) {
             let next_due = schedule
                 .get(&site.name)
@@ -2274,6 +2434,7 @@ fn crawl_plan(options: &Options, client: reqwest::blocking::Client) -> Result<()
         }
         let mut site_options = options.clone();
         site_options.plan = None;
+        site_options.site = Some(site.name.clone());
         site_options.due = false;
         site_options.seeds = None;
         site_options.use_sitemaps = site.sitemaps.unwrap_or(options.use_sitemaps);
@@ -2293,6 +2454,14 @@ fn crawl_plan(options: &Options, client: reqwest::blocking::Client) -> Result<()
         let started = schedule::unix_now();
         let outcome = crawl_seeds(&site_options, client.clone(), &site.seeds);
         let finished = schedule::unix_now();
+        if interrupt_requested()
+            || outcome
+                .as_ref()
+                .is_ok_and(|summary| summary.interrupted || summary.budget_exhausted)
+        {
+            outcome?;
+            break;
+        }
         let error = match outcome {
             Ok(summary) if !summary.is_site_failure() => {
                 if options.due {
@@ -2324,7 +2493,9 @@ fn crawl_plan(options: &Options, client: reqwest::blocking::Client) -> Result<()
         };
         // Save after every site: a crash or a kill mid-plan keeps the outcome
         // of the sites that already ran.
-        schedule.save(&options.index)?;
+        if !options.dry_run && !interrupt_requested() {
+            schedule.save(&options.index)?;
+        }
         match error {
             Some(error) => {
                 eprintln!("site {}: failed: {error}", site.name);
@@ -2343,7 +2514,9 @@ fn crawl_plan(options: &Options, client: reqwest::blocking::Client) -> Result<()
             }
         }
     }
-    schedule.save(&options.index)?;
+    if !options.dry_run && !interrupt_requested() {
+        schedule.save(&options.index)?;
+    }
     if failed.is_empty() {
         Ok(())
     } else {
@@ -2391,6 +2564,7 @@ fn prune_missing(
     options: &Options,
     seeds: &[String],
     seen: &HashSet<String>,
+    crawl: &Crawl,
 ) -> Result<(), String> {
     let mut missing: Vec<String> = index
         .urls()?
@@ -2410,12 +2584,27 @@ fn prune_missing(
         }
         return Ok(());
     }
-    println!("pruned {total} documents not seen in this run:");
+    if interrupt_requested() {
+        return Ok(());
+    }
     for url in &missing {
+        if interrupt_requested() {
+            return Ok(());
+        }
         index.remove(url)?;
-        println!("  {url}");
+    }
+    if interrupt_requested() {
+        return Ok(());
     }
     index.commit()?;
+    let mut meta = crawl.meta.lock().map_err(|_| "url metadata poisoned")?;
+    println!("pruned {total} documents not seen in this run:");
+    for url in &missing {
+        meta.remove(url);
+        println!("  {url}");
+    }
+    meta.save(&options.index)
+        .map_err(|error| format!("save url metadata: {error}"))?;
     Ok(())
 }
 
@@ -2477,13 +2666,25 @@ fn fetch(
         counters.failed.fetch_add(1, Ordering::Relaxed);
         return Fetch::Skipped;
     };
-    // Conditional GET: send the stored validators so an unchanged page is
-    // answered with 304 and the index write can be skipped.
-    let (if_none_match, if_modified_since) = {
-        let store = crawl.meta.lock().unwrap_or_else(|p| p.into_inner());
-        let (etag, last_modified) = store.conditional_headers(url);
-        (etag.map(str::to_string), last_modified.map(str::to_string))
-    };
+    let (validated_hash, if_none_match, if_modified_since) =
+        if !crawl.prune_missing && depth >= max_depth {
+            let store = crawl.meta.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(meta) = store
+                .get(url)
+                .filter(|meta| crawl.stored_hash_matches(url, meta.content_hash))
+            {
+                (
+                    Some(meta.content_hash),
+                    meta.etag.clone(),
+                    meta.last_modified.clone(),
+                )
+            } else {
+                (None, None, None)
+            }
+        } else {
+            (None, None, None)
+        };
+    let conditional = if_none_match.is_some() || if_modified_since.is_some();
     let response = match crawl.request_validated(
         client,
         parsed,
@@ -2498,10 +2699,8 @@ fn fetch(
             return Fetch::Skipped;
         }
         Err(FetchError::Backoff) => return Fetch::Backoff,
-        Err(FetchError::Failed) => {
-            counters.failed.fetch_add(1, Ordering::Relaxed);
-            return Fetch::Transient;
-        }
+        Err(FetchError::Failed) => return Fetch::Transient,
+        Err(FetchError::Interrupted) => return Fetch::Interrupted,
     };
     let base = response.url().clone();
     let mut aliases = vec![url.to_string()];
@@ -2519,64 +2718,23 @@ fn fetch(
     let etag = header(reqwest::header::ETAG);
     let last_modified = header(reqwest::header::LAST_MODIFIED);
     if response.status().as_u16() == 304 {
-        // Not modified: refresh the metadata, keep the stored document.
-        let now = schedule::unix_now();
-        let hash = crawl
-            .meta
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(url)
-            .map_or(0, |meta| meta.content_hash);
-        let hint = crawl
-            .sitemap_hints
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(url)
-            .copied();
-        let outcome = if crawl.dry_run {
-            ChangeOutcome::Unchanged304
-        } else {
-            crawl
-                .meta
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .record_check(
-                    url,
-                    now,
-                    hash,
-                    etag,
-                    last_modified,
-                    true,
-                    hint,
-                    &crawl.policy,
-                )
-        };
-        counters.checked.fetch_add(1, Ordering::Relaxed);
-        debug_assert!(matches!(
-            outcome,
-            ChangeOutcome::Unchanged304 | ChangeOutcome::FirstSeen
-        ));
-        return Fetch::Unchanged {
-            url: url.to_string(),
-            aliases,
-            links: Vec::new(),
+        return match validated_hash {
+            Some(hash) if conditional && aliases.len() == 1 => Fetch::Unchanged(PageCheck {
+                hash,
+                etag,
+                last_modified,
+                not_modified: true,
+            }),
+            _ => Fetch::Transient,
         };
     }
     if matches!(response.status().as_u16(), 404 | 410) {
-        if let Ok(mut store) = crawl.meta.lock() {
-            for alias in &aliases {
-                store.remove(alias);
-            }
-        }
         return Fetch::Remove {
             urls: aliases,
             links: Vec::new(),
         };
     }
     if !response.status().is_success() {
-        // 5xx and friends are transient: the frontier requeues them with
-        // backoff instead of dropping them.
-        counters.failed.fetch_add(1, Ordering::Relaxed);
         return Fetch::Transient;
     }
     let mut directives = response
@@ -2653,11 +2811,6 @@ fn fetch(
     };
     if directives.noindex {
         counters.noindex.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut store) = crawl.meta.lock() {
-            for alias in &aliases {
-                store.remove(alias);
-            }
-        }
         return Fetch::Remove {
             urls: aliases,
             links: found,
@@ -2671,72 +2824,22 @@ fn fetch(
     let canonical = crawl::canonical_url(&html, &base)
         .or_else(|| crawl::normalize_url(base.as_str()))
         .unwrap_or_else(|| base.to_string());
-    // Record the check before deciding: the stored hash tells us whether the
-    // page changed since the last crawl.
     let hash = rustxng::localindex::schema::content_hash(&title, &text);
-    let now = schedule::unix_now();
-    let hint = crawl
-        .sitemap_hints
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&canonical)
-        .copied();
-    // A dry run never records: its pages were not written, so the metadata must
-    // not claim they were checked.
-    let outcome = if crawl.dry_run {
-        ChangeOutcome::Changed
-    } else {
-        crawl
-            .meta
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .record_check(
-                &canonical,
-                now,
-                hash,
-                etag,
-                last_modified,
-                false,
-                hint,
-                &crawl.policy,
-            )
-    };
-    counters.checked.fetch_add(1, Ordering::Relaxed);
-    if matches!(outcome, ChangeOutcome::FirstSeen | ChangeOutcome::Changed) {
-        counters.changed.fetch_add(1, Ordering::Relaxed);
-        crawl
-            .politeness
-            .record_success(&host_key(&canonical), now_ms());
-    }
-    if outcome == ChangeOutcome::UnchangedHash {
-        // Same content as the stored document: skip the Tantivy rewrite, the
-        // metadata above already advanced the change history. When the index
-        // does not actually hold the page (an interrupted run recorded the
-        // check but never wrote the document), it is still written.
-        let stored = crawl
-            .index_handle
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .map(|handle| handle.has_url(&canonical))
-            .unwrap_or(true);
-        if stored {
-            return Fetch::Unchanged {
-                url: canonical,
-                aliases,
-                links: found,
-            };
-        }
-    }
     let lang = page_language(&html, &title, &text);
+    let same_document = crawl::normalize_url(base.as_str()).as_deref() == Some(&canonical);
     Fetch::Page(Fetched {
         url: canonical,
         aliases,
         title,
         body: text,
         lang,
+        check: PageCheck {
+            hash,
+            etag: etag.filter(|_| same_document),
+            last_modified: last_modified.filter(|_| same_document),
+            not_modified: false,
+        },
         links: found,
-        depth,
     })
 }
 
@@ -2782,6 +2885,12 @@ mod tests {
 
     impl TestServer {
         fn new(handler: impl Fn(&str, &str, &str) -> String + Send + 'static) -> Self {
+            Self::with_headers(move |host, path, origin, _| handler(host, path, origin))
+        }
+
+        fn with_headers(
+            handler: impl Fn(&str, &str, &str, &HashMap<String, String>) -> String + Send + 'static,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             let base = format!("http://example.test:{}", address.port());
@@ -2800,18 +2909,19 @@ mod tests {
                         break;
                     }
                     let path = request.split_whitespace().nth(1).unwrap();
-                    let mut host = String::new();
+                    let mut headers = HashMap::new();
                     for header in reader.lines() {
                         let header = header.unwrap();
                         if header.is_empty() {
                             break;
                         }
-                        if let Some(value) = header.to_ascii_lowercase().strip_prefix("host:") {
-                            host = value.trim().into();
+                        if let Some((name, value)) = header.split_once(':') {
+                            headers.insert(name.to_ascii_lowercase(), value.trim().to_string());
                         }
                     }
-                    log.lock().unwrap().push((host.clone(), path.into()));
-                    let _ = stream.write_all(handler(&host, path, &origin).as_bytes());
+                    let host = headers.get("host").map_or("", String::as_str);
+                    log.lock().unwrap().push((host.to_string(), path.into()));
+                    let _ = stream.write_all(handler(host, path, &origin, &headers).as_bytes());
                 }
             });
             Self {
@@ -3032,7 +3142,7 @@ mod tests {
                 "Sitemap: http://127.0.0.1/private\nSitemap: https://foreign.test/index.xml\n",
             )
         });
-        let mut options = Options::parse(&[]);
+        let mut options = Options::defaults();
         options.delay_ms = 0;
         let urls = sitemap_urls(&server.client(), &Crawl::new(), &server.url("/"), &options);
         assert!(urls.is_empty());
@@ -3054,7 +3164,7 @@ mod tests {
             xml.push_str("</sitemapindex>");
             reply(200, "", &xml)
         });
-        let mut options = Options::parse(&[]);
+        let mut options = Options::defaults();
         options.delay_ms = 0;
         options.max_sitemaps = 4;
         let mut state = Crawl::new();
@@ -3084,7 +3194,7 @@ mod tests {
             xml.push_str(&format!("<url><loc>{base}/docs/kept</loc></url></urlset>"));
             reply(200, "", &xml)
         });
-        let mut options = Options::parse(&[]);
+        let mut options = Options::defaults();
         options.delay_ms = 0;
         options.max_pages = 1;
         let mut state = Crawl::new();
@@ -3167,7 +3277,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let seeds = directory.path().join("seeds.txt");
         std::fs::write(&seeds, server.url("/").as_str()).unwrap();
-        let mut options = Options::parse(&[]);
+        let mut options = Options::defaults();
         options.seeds = Some(seeds);
         options.index = directory.path().join("index");
         options.delay_ms = 0;
@@ -3201,7 +3311,7 @@ mod tests {
     fn crawl_options(directory: &tempfile::TempDir, seed: &str) -> Options {
         let seeds = directory.path().join("seeds.txt");
         std::fs::write(&seeds, seed).unwrap();
-        let mut options = Options::parse(&[]);
+        let mut options = Options::defaults();
         options.seeds = Some(seeds);
         options.index = directory.path().join("index");
         options.delay_ms = 0;
@@ -3211,7 +3321,7 @@ mod tests {
 
     #[test]
     fn the_prune_scope_is_the_seed_host_and_scope_prefixes() {
-        let mut options = Options::parse(&[]);
+        let mut options = Options::defaults();
         let seeds = vec!["https://docs.example/3/".to_string()];
         assert!(prune_covers("https://docs.example/3/x", &options, &seeds));
         assert!(!prune_covers("https://other.example/3/x", &options, &seeds));
@@ -3296,7 +3406,20 @@ mod tests {
                 .unwrap();
             index.commit().unwrap();
         }
+        let mut meta = UrlMetaStore::default();
+        meta.record_check(
+            &gone,
+            1,
+            42,
+            Some("gone".into()),
+            None,
+            false,
+            None,
+            &AdaptivePolicy::default(),
+        );
+        meta.save(&options.index).unwrap();
         crawl_with_client(&options, server.client()).unwrap();
+        assert_eq!(UrlMetaStore::load(&options.index).unwrap(), meta);
         assert!(
             LocalIndex::open(&options.index).unwrap().has_url(&gone),
             "a dry run must not delete"
@@ -3306,6 +3429,12 @@ mod tests {
         crawl_with_client(&options, server.client()).unwrap();
         let index = LocalIndex::open(&options.index).unwrap();
         assert!(!index.has_url(&gone));
+        assert!(
+            UrlMetaStore::load(&options.index)
+                .unwrap()
+                .get(&gone)
+                .is_none()
+        );
         assert!(index.has_url(server.url("/").as_str()));
         assert!(index.has_url(server.url("/kept").as_str()));
     }
@@ -3478,7 +3607,7 @@ mod tests {
 
     /// Options for a plan run over a temporary index.
     fn plan_options(directory: &tempfile::TempDir, plan: &Path) -> Options {
-        let mut options = Options::parse(&[]);
+        let mut options = Options::defaults();
         options.plan = Some(plan.to_path_buf());
         options.index = directory.path().join("index");
         options.delay_ms = 0;
@@ -3738,7 +3867,7 @@ mod tests {
     fn plan_mode_rejects_ambiguous_flag_combinations() {
         let directory = tempfile::tempdir().unwrap();
         let client = mock_client("127.0.0.1:9".parse().unwrap(), "");
-        let mut options = Options::parse(&[]);
+        let mut options = Options::defaults();
         options.index = directory.path().join("index");
         options.due = true;
         let error = crawl_with_client(&options, client.clone()).unwrap_err();
@@ -3816,7 +3945,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let seeds = directory.path().join("seeds.txt");
         std::fs::write(&seeds, format!("http://{}/", server.address)).unwrap();
-        let mut options = Options::parse(&[]);
+        let mut options = Options::defaults();
         options.seeds = Some(seeds);
         options.index = directory.path().join("index");
         let error = crawl_with_client(&options, server.client()).unwrap_err();
@@ -3846,7 +3975,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let seeds = directory.path().join("seeds.txt");
         std::fs::write(&seeds, server.url("/old").as_str()).unwrap();
-        let mut options = Options::parse(&[]);
+        let mut options = Options::defaults();
         options.seeds = Some(seeds);
         options.index = directory.path().join("index");
         options.delay_ms = 0;
@@ -3873,7 +4002,7 @@ mod tests {
         std::fs::write(&seeds, &url).unwrap();
         let mut cases = Vec::new();
         for name in ["fresh", "resumed"] {
-            let mut options = Options::parse(&[]);
+            let mut options = Options::defaults();
             options.seeds = Some(seeds.clone());
             options.index = directory.path().join(name);
             options.workers = 1;
@@ -3945,7 +4074,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let seeds = directory.path().join("seeds.txt");
         std::fs::write(&seeds, format!("http://example.test:{}/", address.port())).unwrap();
-        let mut options = Options::parse(&[]);
+        let mut options = Options::defaults();
         options.seeds = Some(seeds);
         options.index = directory.path().join("index");
         options.workers = 1;
@@ -4084,21 +4213,18 @@ mod tests {
             None,
             now,
         );
-        let mut queue = state.queue.lock().unwrap();
-        assert_eq!(queue.len(), 6);
-        // A host whose politeness slot is taken is skipped for a ready one.
-        let quiet = queue
-            .pop_ready_matching(now, |host| host != "busy.example")
+        let busy = state
+            .politeness
+            .try_acquire("busy.example", now_ms())
             .unwrap();
+        let (quiet, _permit) = state.claim(10).unwrap();
         assert_eq!(quiet.url, "https://quiet.example/");
-        // Only the cooling host is left: it is still served, highest priority
-        // first (equal priorities keep their discovery order).
-        let first = queue.pop_ready_matching(now, |_| true).unwrap();
+        assert!(state.claim(10).is_none());
+        drop(busy);
+        let (first, _permit) = state.claim(10).unwrap();
         assert_eq!(first.url, "https://busy.example/0");
-        assert_eq!(queue.len(), 6, "dispatched entries stay scheduled");
-        queue.mark_visited(&quiet.url);
-        queue.mark_visited(&first.url);
-        assert_eq!(queue.len(), 4);
+        assert!(state.claim(10).is_none());
+        assert_eq!(state.queue.lock().unwrap().len(), 6);
     }
 
     #[test]
@@ -4178,119 +4304,115 @@ mod tests {
         );
         let checkpoint: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&checkpoint_path).unwrap()).unwrap();
-        let pending = checkpoint["ready"].as_array().map_or(0, Vec::len)
-            + checkpoint["delayed"].as_array().map_or(0, Vec::len);
-        assert!(
-            pending >= 1,
-            "the truncated run left work pending: {checkpoint}"
+        let mut pending: Vec<_> = checkpoint["ready"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(checkpoint["delayed"].as_array().unwrap())
+            .map(|entry| entry["url"].as_str().unwrap())
+            .collect();
+        pending.sort_unstable();
+        assert_eq!(
+            pending,
+            [
+                server.url("/a").as_str(),
+                server.url("/b").as_str(),
+                server.url("/c").as_str()
+            ]
         );
-        let indexed_after_first = LocalIndex::open(&options.index).unwrap().document_count();
-        // Resume continues the pending URLs instead of starting over.
+        assert_eq!(
+            LocalIndex::open(&options.index).unwrap().urls().unwrap(),
+            [server.url("/").as_str()]
+        );
+        assert_eq!(
+            UrlMetaStore::load(&options.index)
+                .unwrap()
+                .entries()
+                .count(),
+            1
+        );
         options.max_pages = 10;
         options.resume = true;
         crawl_with_client(&options, server.client()).unwrap();
-        let index = LocalIndex::open(&options.index).unwrap();
         assert_eq!(
-            index.document_count(),
-            indexed_after_first + pending as u64,
-            "the resumed run indexed exactly the pending URLs"
+            LocalIndex::open(&options.index).unwrap().urls().unwrap(),
+            ["/", "/a", "/b", "/c"].map(|path| server.url(path).to_string()),
         );
-        assert!(options.index.join("url-meta.json").is_file());
+        assert!(!checkpoint_path.exists());
     }
 
     #[test]
     fn a_304_keeps_the_document_and_updates_the_metadata() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let url = format!("http://example.test:{}/page", address.port());
-        let sent_validators: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sent_validators: Arc<Mutex<Vec<bool>>> = Arc::default();
         let log = Arc::clone(&sent_validators);
-        let server = std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut reader = BufReader::new(&stream);
-                let mut request = String::new();
-                if reader.read_line(&mut request).unwrap() == 0 {
-                    break;
-                }
-                let path = request.split_whitespace().nth(1).unwrap().to_string();
-                let mut if_none_match = String::new();
-                for header in reader.lines() {
-                    let header = header.unwrap();
-                    if header.is_empty() {
-                        break;
-                    }
-                    if let Some(value) = header.to_ascii_lowercase().strip_prefix("if-none-match:")
-                    {
-                        if_none_match = value.trim().to_string();
-                    }
-                }
-                if path == "/robots.txt" {
-                    write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    )
-                    .unwrap();
-                    continue;
-                }
-                log.lock().unwrap().push(if_none_match.clone());
-                let (status, extra, body) = if path == "/page" && !if_none_match.is_empty() {
-                    ("304 Not Modified", "ETag: \"v1\"\r\n", "")
-                } else {
-                    (
-                        "200 OK",
-                        "ETag: \"v1\"\r\nContent-Type: text/html\r\n",
-                        "<title>Stable</title><p>stablevalue</p>",
-                    )
-                };
-                write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
+        let server = TestServer::with_headers(move |_, path, _, headers| {
+            if path == "/robots.txt" {
+                return reply(200, "", "");
+            }
+            let conditional = headers.contains_key("if-none-match");
+            log.lock().unwrap().push(conditional);
+            if conditional {
+                reply(304, "ETag: \"v1\"\r\n", "")
+            } else {
+                html_with_etag("<title>Stable</title><p>stablevalue</p>")
             }
         });
         let directory = tempfile::tempdir().unwrap();
-        let seeds = directory.path().join("seeds.txt");
-        std::fs::write(&seeds, &url).unwrap();
-        let mut options = Options::parse(&[]);
-        options.seeds = Some(seeds);
-        options.index = directory.path().join("index");
-        options.delay_ms = 0;
-        options.workers = 1;
-        crawl_with_client(&options, mock_client(address, "")).unwrap();
+        let url = server.url("/page").to_string();
+        let mut options = crawl_options(&directory, &url);
+        options.max_depth = 0;
+        crawl_with_client(&options, server.client()).unwrap();
         let first_indexed_at = LocalIndex::open(&options.index)
             .unwrap()
             .indexed_at(&url)
             .unwrap();
-        crawl_with_client(&options, mock_client(address, "")).unwrap();
-        drop(TcpStream::connect(address).unwrap());
-        server.join().unwrap();
-
+        let summary = crawl_with_client(&options, server.client()).unwrap();
+        assert_eq!(*sent_validators.lock().unwrap(), [false, true]);
+        assert_eq!(summary.indexed, 0);
+        assert_eq!(summary.checked, 1);
         let index = LocalIndex::open(&options.index).unwrap();
-        assert!(
-            sent_validators
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|value| !value.is_empty()),
-            "the second crawl sent If-None-Match"
-        );
-        // The 304 skipped the rewrite: the stored document is untouched.
         assert_eq!(index.indexed_at(&url).unwrap(), first_indexed_at);
-        assert!(index.has_url(&url));
-        let meta: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(options.index.join("url-meta.json")).unwrap(),
-        )
-        .unwrap();
-        let entry = &meta["entries"][&url];
-        assert_eq!(entry["check_count"], 2);
-        assert_eq!(entry["unchanged_streak"], 1);
-        assert_eq!(entry["etag"], "\"v1\"");
+        let meta = UrlMetaStore::load(&options.index).unwrap();
+        let entry = meta.get(&url).unwrap();
+        assert_eq!(entry.check_count, 2);
+        assert_eq!(entry.unchanged_streak, 1);
+        assert_eq!(entry.etag.as_deref(), Some("\"v1\""));
+
+        for replacement in [None, Some("Outdated replacement")] {
+            let index = LocalIndex::open_for_write(&options.index).unwrap();
+            if let Some(title) = replacement {
+                index
+                    .upsert_page(&Page {
+                        url: &url,
+                        title,
+                        body: "outdatedvalue",
+                        lang: "en",
+                        snippet: "",
+                    })
+                    .unwrap();
+            } else {
+                index.delete_url(&url).unwrap();
+            }
+            drop(index);
+            let summary = crawl_with_client(&options, server.client()).unwrap();
+            assert_eq!(summary.indexed, 1);
+            let meta = UrlMetaStore::load(&options.index).unwrap();
+            assert_eq!(
+                LocalIndex::open(&options.index)
+                    .unwrap()
+                    .content_hash(&url)
+                    .unwrap(),
+                Some(meta.get(&url).unwrap().content_hash),
+            );
+        }
+        assert_eq!(
+            *sent_validators.lock().unwrap(),
+            [false, true, false, false]
+        );
+    }
+
+    fn html_with_etag(body: &str) -> String {
+        reply(200, "ETag: \"v1\"\r\nContent-Type: text/html\r\n", body)
     }
 
     #[test]
@@ -4319,15 +4441,611 @@ mod tests {
         // Any written index is larger than one byte.
         options.max_index_bytes = Some(1);
         let summary = crawl_with_client(&options, server.client()).unwrap();
-        assert_eq!(summary.indexed, 1, "the crawl stopped at the budget");
+        assert_eq!(
+            summary.indexed, 0,
+            "the existing index already exceeds the budget"
+        );
         assert!(options.index.join(FRONTIER_CHECKPOINT_FILE).is_file());
 
-        // With --evict-on-budget the run finishes by evicting instead of stopping.
         let mut options = crawl_options(&directory, server.url("/").as_str());
         options.index = directory.path().join("index-evict");
+        let seed = server.url("/a").to_string();
+        let index = LocalIndex::open_for_write(&options.index).unwrap();
+        index
+            .upsert_page(&Page {
+                url: &seed,
+                title: "A",
+                body: "avalue",
+                lang: "en",
+                snippet: "",
+            })
+            .unwrap();
+        drop(index);
+        let mut meta = UrlMetaStore::default();
+        meta.record_check(
+            &seed,
+            1,
+            42,
+            None,
+            None,
+            false,
+            None,
+            &AdaptivePolicy::default(),
+        );
+        meta.save(&options.index).unwrap();
+
         options.max_index_bytes = Some(1);
         options.evict_on_budget = true;
-        crawl_with_client(&options, server.client()).unwrap();
+        let summary = crawl_with_client(&options, server.client()).unwrap();
+        assert_eq!(summary.indexed, 0);
+        assert!(summary.budget_exhausted);
         assert!(options.index.join(FRONTIER_CHECKPOINT_FILE).is_file());
+        assert!(!LocalIndex::open(&options.index).unwrap().has_url(&seed));
+        assert!(
+            UrlMetaStore::load(&options.index)
+                .unwrap()
+                .get(&seed)
+                .is_none()
+        );
+        assert!(server.paths().is_empty());
+    }
+    #[test]
+    fn prune_recrawl_reads_links_from_a_root_with_validators() {
+        let validator_seen = Arc::new(AtomicBool::new(false));
+        let sent = Arc::clone(&validator_seen);
+        let server = TestServer::with_headers(move |_, path, _, headers| match path {
+            "/robots.txt" => reply(200, "", ""),
+            "/" if headers.contains_key("if-none-match") => {
+                sent.store(true, Ordering::SeqCst);
+                reply(304, "", "")
+            }
+            "/" => html_with_etag("<title>Root</title><a href='/child'>Child</a>"),
+            "/child" => html_with_etag("<title>Child</title><p>childvalue</p>"),
+            _ => panic!("unexpected request: {path}"),
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let mut options = crawl_options(&directory, server.url("/").as_str());
+        crawl_with_client(&options, server.client()).unwrap();
+        options.prune_missing = true;
+        let before = server.paths().len();
+        let summary = crawl_with_client(&options, server.client()).unwrap();
+        assert_eq!(summary.indexed, 0);
+        assert_eq!(summary.checked, 2);
+        assert_eq!(server.paths()[before..], ["/robots.txt", "/", "/child"]);
+        assert!(!validator_seen.load(Ordering::SeqCst));
+        assert_eq!(
+            LocalIndex::open(&options.index).unwrap().urls().unwrap(),
+            [server.url("/").as_str(), server.url("/child").as_str()]
+        );
+    }
+
+    #[test]
+    fn exhausted_backoffs_keep_unvisited_descendants() {
+        for code in [429, 503] {
+            let overloaded = Arc::new(AtomicBool::new(false));
+            let active = Arc::clone(&overloaded);
+            let server = TestServer::new(move |_, path, _| match path {
+                "/robots.txt" => reply(200, "", ""),
+                "/parent" if active.load(Ordering::SeqCst) => reply(code, "Retry-After: 0\r\n", ""),
+                "/parent" => html_with_etag("<title>Parent</title><a href='/child'>child</a>"),
+                "/child" => html_with_etag("<title>Child</title><p>childvalue</p>"),
+                _ => panic!("unexpected request: {path}"),
+            });
+            let directory = tempfile::tempdir().unwrap();
+            let mut options = crawl_options(&directory, server.url("/parent").as_str());
+            crawl_with_client(&options, server.client()).unwrap();
+            overloaded.store(true, Ordering::SeqCst);
+            options.prune_missing = true;
+            options.max_retries = 0;
+            let summary = crawl_with_client(&options, server.client()).unwrap();
+            assert_eq!(summary.failed, 1, "{code}");
+            assert_eq!(summary.backoffs, 1, "{code}");
+            assert_eq!(
+                LocalIndex::open(&options.index).unwrap().urls().unwrap(),
+                [
+                    server.url("/child").as_str(),
+                    server.url("/parent").as_str()
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn a_retry_reuses_its_host_quota_and_backs_off_once() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::clone(&attempts);
+        let server = TestServer::new(move |_, path, _| match path {
+            "/robots.txt" => reply(200, "", ""),
+            "/" if requests.fetch_add(1, Ordering::SeqCst) == 0 => {
+                reply(429, "Retry-After: 0\r\n", "")
+            }
+            "/" => html_with_etag("<title>Recovered</title><p>recoveredvalue</p>"),
+            _ => panic!("unexpected request: {path}"),
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let mut options = crawl_options(&directory, server.url("/").as_str());
+        options.max_per_host = 1;
+        options.max_retries = 1;
+        let summary = crawl_with_client(&options, server.client()).unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            (summary.indexed, summary.failed, summary.backoffs),
+            (1, 0, 1)
+        );
+
+        let state = Crawl::new();
+        let target = server.url("/");
+        let host = target.host_str().unwrap();
+        let requested = schedule::unix_now();
+        assert!(push_entry(
+            &state,
+            target.as_str(),
+            0,
+            CrawlSource::Seed,
+            None,
+            requested
+        ));
+        let (entry, permit) = state.claim(1).unwrap();
+        state.back_off(host, Duration::ZERO);
+        drop(permit);
+        retry_entry(&state, entry, true);
+        assert!(state.politeness.is_host_available(host, now_ms() + 1_500));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !state.politeness.is_host_available(host, now_ms()) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        state
+            .request(
+                &server.client(),
+                target.clone(),
+                Duration::ZERO,
+                Resource::Page,
+            )
+            .unwrap();
+        let after = now_ms();
+        state.back_off(host, Duration::ZERO);
+        assert!(state.politeness.is_host_available(host, after + 1_500));
+    }
+
+    #[test]
+    fn unchanged_canonical_content_removes_and_completes_only_the_alias() {
+        let server = TestServer::new(|_, path, _| match path {
+            "/robots.txt" => reply(200, "", ""),
+            "/alias" => html_with_etag(
+                "<link rel='canonical' href='/canonical'><title>Same</title><p>samevalue</p><a href='/canonical'></a>",
+            ),
+            "/canonical" => html_with_etag("<title>Same</title><p>samevalue</p>"),
+            _ => panic!("unexpected request: {path}"),
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let canonical = server.url("/canonical").to_string();
+        let alias = server.url("/alias").to_string();
+        let options = crawl_options(&directory, &canonical);
+        crawl_with_client(&options, server.client()).unwrap();
+        let index = LocalIndex::open_for_write(&options.index).unwrap();
+        index
+            .upsert_page(&Page {
+                url: &alias,
+                title: "Old alias",
+                body: "oldvalue",
+                lang: "en",
+                snippet: "",
+            })
+            .unwrap();
+        drop(index);
+
+        std::fs::write(options.seeds.as_ref().unwrap(), &alias).unwrap();
+        let before = server.paths().len();
+        let summary = crawl_with_client(&options, server.client()).unwrap();
+        assert_eq!(summary.indexed, 0);
+        assert_eq!(summary.checked, 2);
+        assert_eq!(
+            server.paths()[before..],
+            ["/robots.txt", "/alias", "/canonical"]
+        );
+        assert_eq!(
+            LocalIndex::open(&options.index).unwrap().urls().unwrap(),
+            [canonical]
+        );
+        assert!(!options.index.join(FRONTIER_CHECKPOINT_FILE).exists());
+    }
+
+    #[test]
+    fn writer_keeps_the_frontier_and_metadata_pending_until_commit() {
+        let server = TestServer::new(|_, path, _| match path {
+            "/robots.txt" => reply(200, "", ""),
+            "/" => html_with_etag("<title>Root</title><p>durablevalue</p>"),
+            _ => panic!("unexpected request: {path}"),
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let url = server.url("/").to_string();
+        let options = crawl_options(&directory, &url);
+        let index = LocalIndex::open_for_write(&options.index).unwrap();
+        let mut state = Crawl::new();
+        state
+            .configure(&options, std::slice::from_ref(&url))
+            .unwrap();
+        assert!(push_entry(
+            &state,
+            &url,
+            0,
+            CrawlSource::Seed,
+            None,
+            schedule::unix_now()
+        ));
+        let (_entry, _permit) = state.claim(1).unwrap();
+        state.submitted.store(1, Ordering::SeqCst);
+        let fetch = fetch(&server.client(), &url, 0, 0, &state, Duration::ZERO);
+        let mut writer = CrawlWriter::default();
+        writer
+            .stage(
+                Some(&index),
+                &state,
+                IndexUpdate {
+                    url: url.clone(),
+                    fetch,
+                },
+            )
+            .unwrap();
+        assert!(writer.commit(None, &state).is_err());
+        save_checkpoints(&state, &options.index, false).unwrap();
+        assert!(
+            !PriorityFrontier::load_checkpoint(state.checkpoint_path.as_ref().unwrap())
+                .unwrap()
+                .is_visited(&url)
+        );
+        assert!(
+            UrlMetaStore::load(&options.index)
+                .unwrap()
+                .get(&url)
+                .is_none()
+        );
+        assert!(!index.has_url(&url));
+
+        writer.commit(Some(&index), &state).unwrap();
+        save_checkpoints(&state, &options.index, false).unwrap();
+        assert!(
+            PriorityFrontier::load_checkpoint(state.checkpoint_path.as_ref().unwrap())
+                .unwrap()
+                .is_visited(&url)
+        );
+        assert_eq!(
+            index.content_hash(&url).unwrap(),
+            UrlMetaStore::load(&options.index)
+                .unwrap()
+                .get(&url)
+                .map(|meta| meta.content_hash)
+        );
+    }
+
+    #[test]
+    fn checkpoint_and_metadata_save_errors_fail_the_crawl() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = crawl_options(&directory, "https://example.test/");
+        drop(LocalIndex::open_for_write(&options.index).unwrap());
+        let checkpoint = options.index.join(FRONTIER_CHECKPOINT_FILE);
+        std::fs::create_dir(&checkpoint).unwrap();
+        let client = mock_client("127.0.0.1:9".parse().unwrap(), "");
+        let error = crawl_with_client(&options, client.clone()).unwrap_err();
+        assert!(error.contains("save checkpoint"), "{error}");
+        std::fs::remove_dir(&checkpoint).unwrap();
+
+        let server = TestServer::new(|_, path, _| match path {
+            "/robots.txt" => reply(200, "", ""),
+            "/" => reply(
+                200,
+                &format!("ETag: {}\r\nContent-Type: text/html\r\n", "x".repeat(8193)),
+                "<title>Root</title>",
+            ),
+            _ => panic!("unexpected request: {path}"),
+        });
+        std::fs::write(options.seeds.as_ref().unwrap(), server.url("/").as_str()).unwrap();
+        let error = crawl_with_client(&options, server.client()).unwrap_err();
+        assert!(error.contains("save url metadata"), "{error}");
+        assert!(
+            !PriorityFrontier::load_checkpoint(&checkpoint)
+                .unwrap()
+                .is_visited(server.url("/").as_str())
+        );
+    }
+
+    #[test]
+    fn plan_checkpoints_are_per_site_and_retired_after_resume() {
+        let server = TestServer::new(|_, path, _| match path {
+            "/robots.txt" => reply(200, "", ""),
+            "/one" => html_with_etag("<title>One</title><a href='/child'>Child</a>"),
+            "/two" => html_with_etag("<title>Two</title><p>twovalue</p>"),
+            "/child" => html_with_etag("<title>Child</title><p>childvalue</p>"),
+            _ => panic!("unexpected request: {path}"),
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let plan = write_plan(&directory, &two_site_plan(&server, "max_pages = 1\n"));
+        let mut options = plan_options(&directory, &plan);
+        crawl_plan(&options, server.client()).unwrap();
+        let files = plan_checkpoints(&options.index);
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            PriorityFrontier::load_checkpoint(&files[0]).unwrap().len(),
+            1
+        );
+        assert!(
+            !LocalIndex::open(&options.index)
+                .unwrap()
+                .has_url(server.url("/child").as_str())
+        );
+        write_plan(&directory, &two_site_plan(&server, "max_pages = 10\n"));
+        options.resume = true;
+        let before = server.paths().len();
+        crawl_plan(&options, server.client()).unwrap();
+        assert_eq!(
+            server.paths()[before..],
+            ["/robots.txt", "/child", "/robots.txt", "/two"]
+        );
+        assert!(plan_checkpoints(&options.index).is_empty());
+        assert_eq!(
+            LocalIndex::open(&options.index).unwrap().urls().unwrap(),
+            ["/child", "/one", "/two"].map(|path| server.url(path).to_string())
+        );
+    }
+
+    fn two_site_plan(server: &TestServer, first_options: &str) -> String {
+        format!(
+            r#"[[site]]
+name = "one"
+seeds = ["{}"]
+interval = "24h"
+{first_options}
+[[site]]
+name = "two"
+seeds = ["{}"]
+interval = "24h"
+"#,
+            server.url("/one"),
+            server.url("/two"),
+        )
+    }
+
+    fn plan_checkpoints(index: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(index)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("crawl-frontier-"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn plan_dry_run_leaves_no_index_or_schedule_and_skips_eviction() {
+        let server = TestServer::new(|_, path, _| match path {
+            "/robots.txt" => reply(200, "", ""),
+            "/one" | "/two" => html_with_etag(&format!("<title>{path}</title>")),
+            _ => panic!("unexpected request: {path}"),
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let plan = write_plan(&directory, &two_site_plan(&server, ""));
+        let mut options = plan_options(&directory, &plan);
+        options.prune_missing = true;
+        options.dry_run = true;
+        options.evict_on_budget = true;
+        options.max_index_bytes = Some(1);
+        crawl_plan(&options, server.client()).unwrap();
+        assert!(!options.index.exists());
+        options.dry_run = false;
+        options.max_index_bytes = None;
+        options.evict_on_budget = false;
+        options.prune_missing = false;
+        crawl_plan(&options, server.client()).unwrap();
+        let snapshot = || {
+            let files = std::fs::read_dir(&options.index).unwrap();
+            files
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    (
+                        path.file_name().unwrap().to_owned(),
+                        std::fs::read(path).unwrap(),
+                    )
+                })
+                .collect::<HashMap<_, _>>()
+        };
+        let before = snapshot();
+        let dry = Options {
+            prune_missing: true,
+            dry_run: true,
+            evict_on_budget: true,
+            max_index_bytes: Some(1),
+            ..options.clone()
+        };
+        crawl_plan(&dry, server.client()).unwrap();
+        assert_eq!(snapshot(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_plan_child() {
+        let Ok(address) = std::env::var("RUSTXNG_TEST_INTERRUPT_ADDRESS") else {
+            return;
+        };
+        install_interrupt_hook().unwrap();
+        let directory = PathBuf::from(std::env::var_os("RUSTXNG_TEST_INTERRUPT_ROOT").unwrap());
+        let options = Options {
+            plan: Some(directory.join("crawl-plan.toml")),
+            index: directory.join("index"),
+            delay_ms: 30_000,
+            workers: 2,
+            prune_missing: true,
+            ..Options::defaults()
+        };
+        crawl_plan(&options, mock_client(address.parse().unwrap(), "")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signals_preserve_index_and_checkpoint_without_advancing_the_plan() {
+        use std::process::{Command, Stdio};
+
+        for signal in ["-INT", "-TERM"] {
+            let server = TestServer::new(|_, path, _| match path {
+                "/robots.txt" => reply(200, "", ""),
+                "/one" | "/two" => html_with_etag(&format!("<title>{path}</title>")),
+                _ => panic!("unexpected request: {path}"),
+            });
+            let directory = tempfile::tempdir().unwrap();
+            let plan = write_plan(&directory, &two_site_plan(&server, ""));
+            let options = plan_options(&directory, &plan);
+            let old = server.url("/old").to_string();
+            let index = LocalIndex::open_for_write(&options.index).unwrap();
+            index
+                .upsert_page(&Page {
+                    url: &old,
+                    title: "Old",
+                    body: "oldvalue",
+                    lang: "en",
+                    snippet: "",
+                })
+                .unwrap();
+            drop(index);
+
+            let mut process = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::interrupted_plan_child", "--nocapture"])
+                .env("RUSTXNG_TEST_INTERRUPT_ADDRESS", server.address.to_string())
+                .env("RUSTXNG_TEST_INTERRUPT_ROOT", directory.path())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while server.paths().is_empty() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if server.paths().is_empty() {
+                let _ = process.kill();
+                let output = process.wait_with_output().unwrap();
+                panic!("crawler did not start: {output:?}");
+            }
+            assert!(
+                Command::new("kill")
+                    .args([signal, &process.id().to_string()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while process.try_wait().unwrap().is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if process.try_wait().unwrap().is_none() {
+                process.kill().unwrap();
+            }
+            let output = process.wait_with_output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .contains("interrupted: index committed, checkpoints saved")
+            );
+            assert_eq!(server.paths(), ["/robots.txt"]);
+            assert!(!options.index.join(schedule::SCHEDULE_FILE).exists());
+            assert_eq!(
+                LocalIndex::open(&options.index).unwrap().urls().unwrap(),
+                [old]
+            );
+            let files = plan_checkpoints(&options.index);
+            assert_eq!(files.len(), 1);
+            let mut frontier = PriorityFrontier::load_checkpoint(&files[0]).unwrap();
+            let entry = frontier.pop_ready(schedule::unix_now()).unwrap();
+            assert_eq!(entry.url, server.url("/one").as_str());
+            assert_eq!(entry.retries, 0);
+        }
+    }
+    #[test]
+    fn auto_sitemaps_keep_hints_and_work_with_since_and_sitemaps() {
+        let server = TestServer::new(|_, path, base| match path {
+            "/robots.txt" => reply(200, "", &format!("Sitemap: {base}/sitemap.xml\n")),
+            "/sitemap.xml" => reply(
+                200,
+                "",
+                &format!(
+                    "<urlset><url><loc>{base}/low</loc><priority>0.1</priority></url><url><loc>{base}/low</loc></url><url><loc>{base}/high</loc><priority>0.9</priority><changefreq>hourly</changefreq></url></urlset>",
+                ),
+            ),
+            "/" | "/low" | "/high" => {
+                html_with_etag(&format!("<title>{path}</title><p>content {path}</p>"))
+            }
+            _ => panic!("unexpected request: {path}"),
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let mut options = crawl_options(&directory, server.url("/").as_str());
+        options.auto_sitemaps = true;
+        options.use_sitemaps = true;
+        options.max_pages = 2;
+        options.since = Some("1970-01-01T00:00:00Z".into());
+        crawl_with_client(&options, server.client()).unwrap();
+        assert_eq!(
+            server
+                .paths()
+                .iter()
+                .filter(|path| *path == "/sitemap.xml")
+                .count(),
+            1
+        );
+        let index = LocalIndex::open(&options.index).unwrap();
+        assert_eq!(
+            index.urls().unwrap(),
+            [server.url("/").as_str(), server.url("/high").as_str()]
+        );
+        assert!(
+            UrlMetaStore::load(&options.index)
+                .unwrap()
+                .get(server.url("/high").as_str())
+                .is_some()
+        );
+        drop(index);
+
+        options.use_sitemaps = false;
+        let before = server.paths().len();
+        crawl_with_client(&options, server.client()).unwrap();
+        assert!(!server.paths()[before..].contains(&"/high".to_string()));
+        assert!(
+            LocalIndex::open(&options.index)
+                .unwrap()
+                .has_url(server.url("/low").as_str())
+        );
+    }
+
+    #[test]
+    fn plan_treats_unchanged_checks_as_site_success() {
+        let server = TestServer::with_headers(|_, path, _, headers| match path {
+            "/robots.txt" => reply(200, "", ""),
+            "/stable" if headers.contains_key("if-none-match") => reply(304, "", ""),
+            "/stable" => html_with_etag("<title>Stable</title><p>stablevalue</p>"),
+            "/busy" => reply(503, "Retry-After: 0\r\n", ""),
+            _ => panic!("unexpected request: {path}"),
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let plan = write_plan(
+            &directory,
+            &format!(
+                "[[site]]\nname = \"example\"\nseeds = [\"{}\", \"{}\"]\ninterval = \"24h\"\n",
+                server.url("/stable"),
+                server.url("/busy"),
+            ),
+        );
+        let mut options = plan_options(&directory, &plan);
+        options.max_depth = 0;
+        options.max_retries = 0;
+        crawl_plan(&options, server.client()).unwrap();
+        crawl_plan(&options, server.client()).unwrap();
+        let schedule = Schedule::load(&options.index).unwrap();
+        assert_eq!(schedule.get("example").unwrap().consecutive_failures, 0);
+        let meta = UrlMetaStore::load(&options.index).unwrap();
+        assert_eq!(
+            meta.get(server.url("/stable").as_str())
+                .unwrap()
+                .unchanged_streak,
+            1
+        );
     }
 }
