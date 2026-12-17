@@ -597,7 +597,6 @@ async fn local_only_readiness_changes_when_the_last_index_is_removed() {
     let external = External::start(&[]).await;
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("wiki");
-    build_index(&path, &["https://en.wikipedia.org/wiki/Needle"]);
     let mut configured = settings(&external, &directory.path().join("missing"));
     configured.search.mode = Some(SearchMode::LocalOnly);
     configured.search.wikipedia_index_path = path.display().to_string();
@@ -606,19 +605,32 @@ async fn local_only_readiness_changes_when_the_last_index_is_removed() {
     let app = router(state);
 
     let (status, body) = get_json(&app, "/readyz").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["ready"], true);
-    assert_eq!(body["local_index"], true);
-    assert!(body["engines"].as_u64().unwrap() > 0);
-
-    std::fs::rename(&path, directory.path().join("removed-wiki")).unwrap();
-    searcher.reload_local_indexes();
-    let (status, body) = get_json(&app, "/readyz").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["ready"], false);
     assert_eq!(body["local_index"], false);
     assert!(body["engines"].as_u64().unwrap() > 0);
     assert_eq!(body["reasons"], json!(["no local index is available"]));
+
+    build_index(&path, &["https://en.wikipedia.org/wiki/Needle"]);
+    searcher.reload_local_indexes();
+    let (status, body) = get_json(&app, "/readyz").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ready"], true);
+    assert_eq!(body["local_index"], true);
+    assert!(body["engines"].as_u64().unwrap() > 0);
+
+    // Windows prevents renaming directories while Tantivy holds mmap handles open.
+    #[cfg(unix)]
+    {
+        std::fs::rename(&path, directory.path().join("removed-wiki")).unwrap();
+        searcher.reload_local_indexes();
+        let (status, body) = get_json(&app, "/readyz").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["ready"], false);
+        assert_eq!(body["local_index"], false);
+        assert!(body["engines"].as_u64().unwrap() > 0);
+        assert_eq!(body["reasons"], json!(["no local index is available"]));
+    }
 }
 
 #[tokio::test]
@@ -636,21 +648,29 @@ async fn a_reload_picks_up_new_replaced_and_removed_indexes() {
     searcher.reload_local_indexes();
     assert_eq!(search(&searcher, "needle", local).await.results.len(), 1);
 
-    std::fs::rename(&path, directory.path().join("old")).unwrap();
+    // In-place commits refresh without renaming open mmap files on Windows.
     build_index(&path, &STRONG[..3]);
     searcher.reload_local_indexes();
     assert_eq!(search(&searcher, "needle", local).await.results.len(), 3);
 
-    // A broken rebuild must not take the working index out of service.
-    std::fs::rename(&path, directory.path().join("older")).unwrap();
-    std::fs::create_dir(&path).unwrap();
-    std::fs::write(path.join("meta.json"), "not an index").unwrap();
-    searcher.reload_local_indexes();
-    assert_eq!(search(&searcher, "needle", local).await.results.len(), 3);
+    #[cfg(unix)]
+    {
+        std::fs::rename(&path, directory.path().join("old")).unwrap();
+        build_index(&path, &STRONG[..3]);
+        searcher.reload_local_indexes();
+        assert_eq!(search(&searcher, "needle", local).await.results.len(), 3);
 
-    std::fs::remove_dir_all(&path).unwrap();
-    searcher.reload_local_indexes();
-    assert!(!searcher.local_index.is_some());
+        // A broken rebuild must not take the working index out of service.
+        std::fs::rename(&path, directory.path().join("older")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("meta.json"), "not an index").unwrap();
+        searcher.reload_local_indexes();
+        assert_eq!(search(&searcher, "needle", local).await.results.len(), 3);
+
+        std::fs::remove_dir_all(&path).unwrap();
+        searcher.reload_local_indexes();
+        assert!(!searcher.local_index.is_some());
+    }
 }
 
 async fn connect(searcher: Searcher) -> RunningService<RoleClient, ()> {
