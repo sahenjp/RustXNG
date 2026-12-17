@@ -989,3 +989,61 @@ async fn renewed_304_metadata_is_returned_and_controls_freshness() {
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     server.abort();
 }
+
+/// `/jump` (fresh for `redirect_age`) leads to `/target` after `delay`.
+fn redirecting_app(calls: Arc<AtomicUsize>, redirect_age: u32, delay: Duration) -> Router {
+    Router::new().fallback(get(move |uri: Uri| {
+        let calls = calls.clone();
+        async move {
+            match uri.path() {
+                "/robots.txt" => Response::builder().status(404).body(Body::empty()).unwrap(),
+                "/jump" => Response::builder()
+                    .status(302)
+                    .header(header::LOCATION, "/target")
+                    .header(header::CACHE_CONTROL, format!("max-age={redirect_age}"))
+                    .body(Body::empty())
+                    .unwrap(),
+                _ => {
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(delay).await;
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "text/plain")
+                        .header(header::CACHE_CONTROL, "max-age=60")
+                        .body(Body::from(format!("version {call}")))
+                        .unwrap()
+                }
+            }
+        }
+    }))
+}
+
+#[tokio::test]
+async fn a_redirect_expires_from_its_own_receipt_not_from_extraction() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = redirecting_app(calls.clone(), 1, Duration::from_millis(1_200));
+    let (reader, address, server) = test_reader(app).await;
+    let url = format!("http://example.test:{}/jump", address.port());
+    assert_eq!(&*reader.read(&url, 100).await.unwrap().text, "version 0");
+    // The redirect went stale while its target was still loading.
+    assert_eq!(&*reader.read(&url, 100).await.unwrap().text, "version 1");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn reused_pages_keep_the_time_they_were_fetched() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = redirecting_app(calls.clone(), 60, Duration::ZERO);
+    let (reader, address, server) = test_reader(app).await;
+    for path in ["jump", "target"] {
+        let before = calls.load(Ordering::SeqCst);
+        let url = format!("http://example.test:{}/{path}", address.port());
+        let first = reader.read(&url, 100).await.unwrap();
+        assert!(first.fetched_at.is_some());
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let again = reader.read(&url, 100).await.unwrap();
+        assert_eq!(again.fetched_at, first.fetched_at, "{path}");
+        assert_eq!(calls.load(Ordering::SeqCst), before + 1, "{path}");
+    }
+    server.abort();
+}

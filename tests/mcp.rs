@@ -207,7 +207,7 @@ async fn tools_are_listed_read_only_with_schemas() {
         assert!(tool.output_schema.is_some(), "{}", tool.name);
         let input = serde_json::to_value(&*tool.input_schema).unwrap();
         assert_eq!(input["additionalProperties"], json!(false), "{}", tool.name);
-        if tool.name == "search" {
+        if ["search", "read_page"].contains(&tool.name.as_ref()) {
             assert_eq!(input["properties"]["query"]["maxLength"], 2048);
         }
         // No nullable types: strict tool-calling clients reject them.

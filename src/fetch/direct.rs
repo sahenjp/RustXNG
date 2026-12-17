@@ -550,8 +550,7 @@ fn accepts_text_media_type(media_type: &str, markup: bool) -> bool {
         || (markup && media_type == "application/octet-stream")
 }
 
-fn served_page_from_body(body: &PageBody) -> Option<ServedPage> {
-    let fetched_at = chrono::Utc::now().to_rfc3339();
+fn served_page_from_body(body: &PageBody, fetched_at: String) -> Option<ServedPage> {
     match body {
         PageBody::Text {
             url,
@@ -631,10 +630,42 @@ struct ExtractedPage {
     key: String,
     max_chars: usize,
     content: PageContent,
+    validity: Validity,
+}
+
+/// What a session-cached extraction depends on.
+enum Validity {
+    /// Lives as long as the page-cache entry it was extracted from.
+    Generation(Arc<()>),
+    /// Not in the page cache, as after a redirect: every requested URL must
+    /// still be permitted whenever the text is reused.
+    Redirected {
+        chain: Vec<reqwest::Url>,
+        expires_at: Instant,
+    },
+    External {
+        expires_at: Instant,
+    },
+}
+
+/// One answered page request, straight from its origin or the page cache.
+struct Fetched {
+    body: PageBody,
+    hops: u16,
+    /// Every requested URL in order; empty when the page cache has the body.
+    chain: Vec<reqwest::Url>,
+    /// Earliest end of freshness over all hops, from each response's receipt.
+    expires_at: Instant,
+    /// When the body left its origin or was last revalidated.
+    fetched_at: String,
+    /// Set when the page cache holds this body for reuse.
     generation: Option<Arc<()>>,
-    redirect_chain: Vec<reqwest::Url>,
-    max_age: Option<Duration>,
-    saved: Instant,
+}
+
+/// A page read before extraction, or the session's earlier extraction of it.
+enum ReadOutcome {
+    Extracted(PageContent),
+    Fetched(Box<Fetched>),
 }
 
 type ExtractedCache = Arc<Mutex<VecDeque<ExtractedPage>>>;
@@ -801,43 +832,50 @@ impl PageReader {
             if let Some(page) = self.extracted_page(&key, max_chars, None) {
                 return Ok(page);
             }
-            let page = source.fetch(&parsed, max_chars).await?;
-            self.store_extracted(key, max_chars, &page, None, Vec::new(), None);
+            let mut page = source.fetch(&parsed, max_chars).await?;
+            page.fetched_at
+                .get_or_insert_with(crate::evidence::now_rfc3339);
+            let expires_at = self.expiry(Instant::now(), None);
+            self.store_extracted(key, max_chars, &page, Validity::External { expires_at });
             return Ok(page);
         }
-        // Check session-cached extracted text for redirected pages while re-validating
-        // every hop against public-address and robots.txt rules.
-        if let Some((page, chain)) = self.extracted_redirected_page(&key, max_chars) {
-            let mut allowed = true;
-            for hop in &chain {
-                if !is_fetchable(hop) || !self.robots_allow(hop).await {
-                    allowed = false;
-                    break;
-                }
+        // Revalidating a cached redirect may fetch robots.txt for every hop, so
+        // it shares one deadline with the fetch it can fall back to.
+        let outcome = tokio::time::timeout(FETCH_TIMEOUT, async {
+            if let Some(page) = self.permitted_redirected_page(&key, max_chars).await {
+                return Ok(ReadOutcome::Extracted(page));
             }
-            if allowed {
-                return Ok(page);
-            }
-            self.remove_extracted(&key);
-        }
-        // The direct fetch checks robots.txt on the initial URL and every
-        // redirect before sending a page request.
-        let (body, _, generation, redirect_chain) = tokio::time::timeout(
-            FETCH_TIMEOUT,
-            self.fetch_cached(parsed, language, false, None, &ConditionalHeaders::NONE),
-        )
+            // The direct fetch checks robots.txt on the initial URL and every
+            // redirect before sending a page request.
+            self.fetch_cached(parsed, language, false, None, &ConditionalHeaders::NONE)
+                .await
+                .map(|fetched| ReadOutcome::Fetched(Box::new(fetched)))
+        })
         .await
         .map_err(|_| "the page took too long to load".to_string())??;
+        let Fetched {
+            body,
+            chain,
+            expires_at,
+            fetched_at,
+            generation,
+            ..
+        } = match outcome {
+            ReadOutcome::Extracted(page) => return Ok(page),
+            ReadOutcome::Fetched(fetched) => *fetched,
+        };
+        let fetched_at = Some(crate::evidence::normalize_timestamp(&fetched_at));
         if let Some(generation) = &generation
             && let Some(page) = self.extracted_page(&key, max_chars, Some(generation))
         {
-            return Ok(page);
+            // A 304 renews the page while its extracted text stays valid.
+            return Ok(PageContent { fetched_at, ..page });
         }
-        let body_policy = match &body {
+        let prohibited = match &body {
             PageBody::Text { cache_policy, .. } | PageBody::Pdf { cache_policy, .. } => {
-                *cache_policy
+                cache_policy.prohibited
             }
-            PageBody::NotModified { cache_policy, .. } => cache_policy.unwrap_or_default(),
+            PageBody::NotModified { .. } => true,
         };
         let mut degraded: Option<(Option<String>, Option<String>)> = None;
         let (text, source_truncated) = match body {
@@ -912,46 +950,64 @@ impl PageReader {
             text,
             status: degraded.as_ref().and_then(|(status, _)| status.clone()),
             error: degraded.as_ref().and_then(|(_, error)| error.clone()),
+            fetched_at,
         };
         if let Some(generation) = generation {
-            self.store_extracted(key, max_chars, &content, Some(generation), Vec::new(), None);
-        } else if !redirect_chain.is_empty()
-            && !body_policy.prohibited
-            && body_policy.max_age != Some(Duration::ZERO)
-        {
-            self.store_extracted(
-                key,
-                max_chars,
-                &content,
-                None,
-                redirect_chain,
-                body_policy.max_age,
-            );
+            let validity = Validity::Generation(generation);
+            self.store_extracted(key, max_chars, &content, validity);
+        } else if !chain.is_empty() && !prohibited {
+            let validity = Validity::Redirected { chain, expires_at };
+            self.store_extracted(key, max_chars, &content, validity);
         }
         Ok(content)
+    }
+
+    /// When a response received at `received` stops being fresh.
+    fn expiry(&self, received: Instant, max_age: Option<Duration>) -> Instant {
+        let ttl = self.page_cache.ttl();
+        let lifetime = max_age.map_or(ttl, |age| age.min(ttl));
+        received.checked_add(lifetime).unwrap_or(received)
+    }
+
+    /// The session's text of a redirected page, while it is fresh and every
+    /// hop is still a public address that robots.txt lets us read.
+    async fn permitted_redirected_page(&self, key: &str, max_chars: usize) -> Option<PageContent> {
+        let (page, chain, expires_at) = self.extracted_redirected_page(key, max_chars)?;
+        for hop in &chain {
+            if !is_fetchable(hop) || !self.robots_allow(hop).await {
+                self.remove_extracted(key);
+                return None;
+            }
+        }
+        // Waiting for robots.txt may have outlived the entry.
+        (Instant::now() < expires_at).then_some(page)
     }
 
     fn extracted_redirected_page(
         &self,
         key: &str,
         max_chars: usize,
-    ) -> Option<(PageContent, Vec<reqwest::Url>)> {
-        let base_ttl = self.page_cache.ttl();
-        if base_ttl.is_zero() {
+    ) -> Option<(PageContent, Vec<reqwest::Url>, Instant)> {
+        if self.page_cache.ttl().is_zero() {
             return None;
         }
+        let now = Instant::now();
         let mut cache = self.extracted.lock().unwrap_or_else(|p| p.into_inner());
         let position = cache.iter().position(|entry| {
             entry.key == key
                 && entry.max_chars == max_chars
-                && entry.generation.is_none()
-                && !entry.redirect_chain.is_empty()
-                && entry.saved.elapsed() < entry.max_age.map_or(base_ttl, |age| age.min(base_ttl))
+                && matches!(&entry.validity,
+                    Validity::Redirected { expires_at, .. } if now < *expires_at)
         })?;
         let entry = cache.remove(position)?;
-        let result = (entry.content.clone(), entry.redirect_chain.clone());
+        let result = match &entry.validity {
+            Validity::Redirected { chain, expires_at } => {
+                Some((entry.content.clone(), chain.clone(), *expires_at))
+            }
+            _ => None,
+        };
         cache.push_back(entry);
-        Some(result)
+        result
     }
 
     fn extracted_page(
@@ -964,12 +1020,9 @@ impl PageReader {
         let position = cache.iter().position(|entry| {
             entry.key == key
                 && entry.max_chars == max_chars
-                && match (&entry.generation, generation) {
-                    (Some(saved), Some(current)) => Arc::ptr_eq(saved, current),
-                    (None, None) => {
-                        entry.redirect_chain.is_empty()
-                            && entry.saved.elapsed() < self.page_cache.ttl()
-                    }
+                && match (&entry.validity, generation) {
+                    (Validity::Generation(saved), Some(current)) => Arc::ptr_eq(saved, current),
+                    (Validity::External { expires_at }, None) => Instant::now() < *expires_at,
                     _ => false,
                 }
         })?;
@@ -984,9 +1037,7 @@ impl PageReader {
         key: String,
         max_chars: usize,
         content: &PageContent,
-        generation: Option<Arc<()>>,
-        redirect_chain: Vec<reqwest::Url>,
-        max_age: Option<Duration>,
+        validity: Validity,
     ) {
         if key.len() + content.text.len() > MAX_EXTRACTED_ENTRY_BYTES
             || self.page_cache.ttl().is_zero()
@@ -996,12 +1047,16 @@ impl PageReader {
             return;
         }
         let mut cache = self.extracted.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(generation) = &generation
-            && !self
+        let reusable = match &validity {
+            Validity::Generation(generation) => self
                 .page_cache
                 .lookup(&key, true)
-                .is_some_and(|(_, metadata)| Arc::ptr_eq(generation, &metadata.generation))
-        {
+                .is_some_and(|(_, metadata)| Arc::ptr_eq(generation, &metadata.generation)),
+            Validity::Redirected { expires_at, .. } | Validity::External { expires_at } => {
+                Instant::now() < *expires_at
+            }
+        };
+        if !reusable {
             return;
         }
         cache.retain(|entry| entry.key != key || entry.max_chars != max_chars);
@@ -1012,10 +1067,7 @@ impl PageReader {
             key,
             max_chars,
             content: content.clone(),
-            generation,
-            redirect_chain,
-            max_age,
-            saved: Instant::now(),
+            validity,
         });
     }
 
@@ -1197,7 +1249,7 @@ impl PageReader {
             .acquire()
             .await
             .map_err(|error| error.to_string())?;
-        let (mut body, hops, _, _) = tokio::time::timeout(
+        let Fetched { mut body, hops, .. } = tokio::time::timeout(
             FETCH_TIMEOUT,
             self.fetch_cached(parsed, language, true, origin, conditional),
         )
@@ -1331,14 +1383,13 @@ impl PageReader {
         markup: bool,
         origin: Option<&reqwest::Url>,
         conditional: &ConditionalHeaders,
-    ) -> Result<(PageBody, u16, Option<Arc<()>>, Vec<reqwest::Url>), String> {
+    ) -> Result<Fetched, String> {
         let key = PageCache::key(&url, language.as_str());
         let _guard = self.page_cache.inflight(&key).await;
         if origin.is_some() || !conditional.is_unconditional() {
-            let (body, hops, chain) = self
+            return self
                 .fetch(url, language, markup, origin, conditional, None)
-                .await?;
-            return Ok((body, hops, None, chain));
+                .await;
         }
         let matches_request = |page: &ServedPage| {
             page.redirect_hops == 0
@@ -1355,12 +1406,14 @@ impl PageReader {
                 );
             }
             self.check_cached_body(&page, &metadata, markup)?;
-            return Ok((
-                page_body_from_served(&page, &metadata),
-                0,
-                Some(metadata.generation),
-                Vec::new(),
-            ));
+            return Ok(Fetched {
+                body: page_body_from_served(&page, &metadata),
+                hops: 0,
+                chain: Vec::new(),
+                expires_at: self.expiry(Instant::now(), metadata.policy.max_age),
+                fetched_at: page.fetched_at.clone(),
+                generation: Some(metadata.generation),
+            });
         }
 
         let stale = self
@@ -1377,7 +1430,7 @@ impl PageReader {
                     if_none_match: page.etag.clone(),
                 }
             });
-        let (body, hops, chain) = self
+        let mut fetched = self
             .fetch(url, language, markup, None, &conditional, Some(&key))
             .await?;
         if let PageBody::NotModified {
@@ -1385,23 +1438,28 @@ impl PageReader {
             etag,
             cache_policy,
             ..
-        } = body
+        } = fetched.body
         {
             let (page, mut metadata) =
                 stale.ok_or("the page answered not-modified without being asked for it")?;
             let mut page = (*page).clone();
             page.last_modified = last_modified.or(page.last_modified);
             page.etag = etag.or(page.etag);
-            page.fetched_at = chrono::Utc::now().to_rfc3339();
+            page.fetched_at = fetched.fetched_at.clone();
             if let Some(policy) = cache_policy {
                 metadata.policy = policy;
             }
             let body = page_body_from_served(&page, &metadata);
             let generation = self.store_page(&key, page, metadata);
-            return Ok((body, hops, generation, Vec::new()));
+            return Ok(Fetched {
+                body,
+                generation,
+                chain: Vec::new(),
+                ..fetched
+            });
         }
-        let generation = if hops == 0 {
-            let (policy, body_bytes) = match &body {
+        if fetched.hops == 0 {
+            let (policy, body_bytes) = match &fetched.body {
                 PageBody::Text {
                     cache_policy,
                     body_bytes,
@@ -1414,11 +1472,10 @@ impl PageReader {
                 } => (*cache_policy, *body_bytes),
                 PageBody::NotModified { .. } => unreachable!(),
             };
-            if policy.prohibited {
-                None
-            } else {
-                let page = served_page_from_body(&body).expect("body is cacheable");
-                self.store_page(
+            if !policy.prohibited {
+                let page = served_page_from_body(&fetched.body, fetched.fetched_at.clone())
+                    .expect("body is cacheable");
+                fetched.generation = self.store_page(
                     &key,
                     page,
                     CacheMetadata {
@@ -1426,12 +1483,10 @@ impl PageReader {
                         body_bytes,
                         generation: Arc::new(()),
                     },
-                )
+                );
             }
-        } else {
-            None
-        };
-        Ok((body, hops, generation, chain))
+        }
+        Ok(fetched)
     }
 
     fn store_page(&self, key: &str, page: ServedPage, metadata: CacheMetadata) -> Option<Arc<()>> {
@@ -1484,10 +1539,11 @@ impl PageReader {
         origin: Option<&reqwest::Url>,
         conditional: &ConditionalHeaders,
         cache_key: Option<&str>,
-    ) -> Result<(PageBody, u16, Vec<reqwest::Url>), String> {
+    ) -> Result<Fetched, String> {
         let mut redirects: u16 = 0;
         let mut chain: Vec<reqwest::Url> = Vec::new();
         let mut combined_policy = CachePolicy::default();
+        let mut earliest_expiry: Option<Instant> = None;
         // One politeness retry when a site asks for it: a 429/503 carrying a
         // Retry-After gets one bounded wait, never an open-ended loop.
         let mut rate_retried = false;
@@ -1498,7 +1554,7 @@ impl PageReader {
             return Err("the page could not be fetched: redirect to a non-public address".into());
         }
         let first_origin = url.origin();
-        let (mut response, policy) = loop {
+        let (mut response, policy, expires_at) = loop {
             if !is_fetchable(&url) {
                 return Err(
                     "the page could not be fetched: redirect to a non-public address".into(),
@@ -1531,8 +1587,12 @@ impl PageReader {
                 .send()
                 .await
                 .map_err(|error| format!("the page could not be fetched: {error}"))?;
+            let received_at = Instant::now();
             let status = received.status();
             let policy = cache_policy(received.headers());
+            let hop_expiry = self.expiry(received_at, policy.and_then(|policy| policy.max_age));
+            let expires_at = earliest_expiry.map_or(hop_expiry, |at| at.min(hop_expiry));
+            earliest_expiry = Some(expires_at);
             if let Some(hop_policy) = policy {
                 combined_policy.prohibited |= hop_policy.prohibited;
                 if let Some(age) = hop_policy.max_age {
@@ -1587,7 +1647,16 @@ impl PageReader {
                 tokio::time::sleep(Duration::from_secs(seconds).min(MAX_RETRY_AFTER)).await;
                 continue;
             }
-            break (received, policy);
+            break (received, policy, expires_at);
+        };
+        let fetched_at = chrono::Utc::now().to_rfc3339();
+        let fetched = |body| Fetched {
+            body,
+            hops: redirects,
+            chain,
+            expires_at,
+            fetched_at,
+            generation: None,
         };
         if response.status() == reqwest::StatusCode::NOT_MODIFIED {
             // A 304 is only a valid answer to the conditional request this
@@ -1606,16 +1675,12 @@ impl PageReader {
                     .get(name)
                     .and_then(|value| value.to_str().ok().map(str::to_string))
             };
-            return Ok((
-                PageBody::NotModified {
-                    url: response.url().clone(),
-                    last_modified: take(reqwest::header::LAST_MODIFIED),
-                    etag: take(reqwest::header::ETAG),
-                    cache_policy: policy,
-                },
-                redirects,
-                chain,
-            ));
+            return Ok(fetched(PageBody::NotModified {
+                url: response.url().clone(),
+                last_modified: take(reqwest::header::LAST_MODIFIED),
+                etag: take(reqwest::header::ETAG),
+                cache_policy: policy,
+            }));
         }
         if !response.status().is_success() {
             // Surface a Retry-After hint with the failure so an agent can
@@ -1700,37 +1765,29 @@ impl PageReader {
         }
         let body_bytes = body.len();
         if body.starts_with(b"%PDF-") {
-            Ok((
-                PageBody::Pdf {
-                    bytes: body,
-                    url: response.url().clone(),
-                    last_modified,
-                    etag,
-                    cache_policy,
-                    body_bytes,
-                },
-                redirects,
-                chain,
-            ))
+            Ok(fetched(PageBody::Pdf {
+                bytes: body,
+                url: response.url().clone(),
+                last_modified,
+                etag,
+                cache_policy,
+                body_bytes,
+            }))
         } else if is_pdf {
             Err("the response is not a PDF document".into())
         } else if is_text {
-            Ok((
-                PageBody::Text {
-                    url: response.url().clone(),
-                    content: decode_text(&body, &content_type),
-                    html_media_type,
-                    media_type: media_type.to_string(),
-                    x_robots_tag,
-                    last_modified,
-                    etag,
-                    link_header,
-                    cache_policy,
-                    body_bytes,
-                },
-                redirects,
-                chain,
-            ))
+            Ok(fetched(PageBody::Text {
+                url: response.url().clone(),
+                content: decode_text(&body, &content_type),
+                html_media_type,
+                media_type: media_type.to_string(),
+                x_robots_tag,
+                last_modified,
+                etag,
+                link_header,
+                cache_policy,
+                body_bytes,
+            }))
         } else {
             let shown: String = content_type.trim().chars().take(80).collect();
             Err(format!("not a text page ({shown})"))
@@ -1850,6 +1907,89 @@ mod tests {
         assert!(Arc::ptr_eq(&first.text, &next.text));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         server.abort();
+    }
+
+    /// A redirect across two hosts whose robots.txt answers slowly once
+    /// `slow` is set; the pages are fresh for `max_age` seconds.
+    async fn slow_robots_reader(
+        max_age: u32,
+        slow: Arc<std::sync::atomic::AtomicBool>,
+        delay: Duration,
+    ) -> (PageReader, String, Arc<std::sync::atomic::AtomicUsize>) {
+        use axum::http::{StatusCode, Uri, header};
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&reads);
+        let target = format!("http://final.test:{}/target", address.port());
+        let app = axum::Router::new().fallback(axum::routing::get(move |uri: Uri| {
+            let (slow, count, target) = (slow.clone(), count.clone(), target.clone());
+            async move {
+                let fresh = (header::CACHE_CONTROL, format!("max-age={max_age}"));
+                match uri.path() {
+                    "/robots.txt" => {
+                        if slow.load(Ordering::SeqCst) {
+                            tokio::time::sleep(delay).await;
+                        }
+                        StatusCode::NOT_FOUND.into_response()
+                    }
+                    "/jump" => {
+                        let location = (header::LOCATION, target);
+                        (StatusCode::FOUND, [fresh, location]).into_response()
+                    }
+                    _ => {
+                        let read = count.fetch_add(1, Ordering::SeqCst);
+                        ([fresh], format!("version {read}")).into_response()
+                    }
+                }
+            }
+        }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let reader = PageReader::new(
+            &crate::settings::Outgoing::default(),
+            &[
+                ("example.test".into(), address),
+                ("final.test".into(), address),
+            ],
+        )
+        .unwrap();
+        let url = format!("http://example.test:{}/jump", address.port());
+        (reader, url, reads)
+    }
+
+    #[tokio::test]
+    async fn a_cached_redirect_that_expires_during_robots_checks_is_fetched_again() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let slow = Arc::new(AtomicBool::new(false));
+        let delay = Duration::from_millis(1_200);
+        let (reader, url, reads) = slow_robots_reader(2, slow.clone(), delay).await;
+        assert_eq!(&*reader.read(&url, 100).await.unwrap().text, "version 0");
+        assert_eq!(&*reader.read(&url, 100).await.unwrap().text, "version 0");
+        reader.robots.lock().unwrap().clear();
+        slow.store(true, Ordering::SeqCst);
+        assert_eq!(&*reader.read(&url, 100).await.unwrap().text, "version 1");
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn revalidating_a_cached_redirect_obeys_the_fetch_timeout() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let slow = Arc::new(AtomicBool::new(false));
+        let delay = Duration::from_millis(4_700);
+        let (reader, url, reads) = slow_robots_reader(60, slow.clone(), delay).await;
+        reader.read(&url, 100).await.unwrap();
+        reader.robots.lock().unwrap().clear();
+        slow.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        let error = reader.read(&url, 100).await.unwrap_err();
+        assert!(error.contains("took too long"), "{error}");
+        assert!(started.elapsed() < FETCH_TIMEOUT + Duration::from_secs(1));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 
     #[test]

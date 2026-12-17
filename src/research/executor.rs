@@ -14,6 +14,7 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use url::Url;
 
+use super::budget::{WireJson, report_json};
 use super::planner::{self, LLMClient};
 use super::{
     CancelToken, EventSink, ResearchBudget, ResearchEvent, ResearchOptions, ResearchReport,
@@ -65,18 +66,21 @@ pub async fn execute(
     cancel: CancelToken,
     events: EventSink,
 ) -> ResearchReport {
-    execute_with_progress(searcher, options, cancel, events)
+    execute_with_progress(searcher, options, cancel, events, report_json)
         .await
         .0
 }
 
+/// Like [`execute`], fitting the token budget to the JSON `wire` renders, and
+/// also telling whether the run gathered anything before trimming.
 pub(crate) async fn execute_with_progress(
     searcher: &Searcher,
     options: &ResearchOptions,
     cancel: CancelToken,
     events: EventSink,
+    wire: WireJson,
 ) -> (ResearchReport, bool) {
-    let budget = Arc::new(ResearchBudget::new(options, cancel));
+    let budget = Arc::new(ResearchBudget::new(options, cancel).with_wire(wire));
     let local_only = searcher.settings.search.default_mode() == SearchMode::LocalOnly;
     let settings = &searcher.settings.research;
     let llm = (!local_only && settings.enabled && !settings.api_key.is_empty())

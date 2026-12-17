@@ -325,6 +325,8 @@ pub struct Searcher {
     /// The Wikipedia index built from the dump, when configured.
     pub wiki_index: IndexHandle,
     index_reload: std::sync::Mutex<()>,
+    /// Permits of `research.max_concurrency`, shared by HTTP and every MCP session.
+    pub research_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// Extra weight for a source the query names ("... arxiv", "... npm").
@@ -556,6 +558,11 @@ fn open_index_at(path: &str) -> Result<Option<Arc<LocalIndex>>, String> {
     }
 }
 
+fn research_slots(settings: &Settings) -> Arc<tokio::sync::Semaphore> {
+    let permits = settings.research.max_concurrency.max(1);
+    Arc::new(tokio::sync::Semaphore::new(permits))
+}
+
 impl Searcher {
     pub fn new(mut settings: Settings) -> Result<Self, String> {
         settings.ensure_secret_key()?;
@@ -595,6 +602,7 @@ impl Searcher {
             local_index,
             wiki_index,
             index_reload: std::sync::Mutex::new(()),
+            research_slots: research_slots(&settings),
             plugins: Arc::new(PluginManager::from_settings(&settings)),
             settings: Arc::new(settings),
             registry: Arc::new(registry),
@@ -2477,6 +2485,7 @@ mod orchestration_tests {
             local_index,
             wiki_index,
             index_reload: std::sync::Mutex::new(()),
+            research_slots: research_slots(&settings),
             plugins: Arc::new(PluginManager::new()),
             settings: Arc::new(settings),
             registry: Arc::new(registry),

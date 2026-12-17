@@ -51,6 +51,18 @@ fn article(site: usize) -> String {
     )
 }
 
+/// Prose around a fenced block long enough that a tight budget cuts inside it.
+fn manual() -> String {
+    let code: String = (0..120)
+        .map(|line| format!("let value_{line} = compute({line}); // 所有権 {line}\n"))
+        .collect();
+    format!(
+        "<html><head><title>Manual</title></head><body><main><h1>Manual</h1>\
+         <p>{PARAGRAPH}</p><pre><code class=\"language-rust\">{code}</code></pre>\
+         <h2>After</h2><p>{PARAGRAPH}</p></main></body></html>"
+    )
+}
+
 struct Fixture {
     address: SocketAddr,
     slow_reads: Arc<AtomicUsize>,
@@ -77,14 +89,32 @@ impl Fixture {
             "title": [{"value": "Slow"}],
             "extract": [{"value": "Slow ownership page."}],
         })];
+        let named = |path: &str| {
+            vec![json!({
+                "url": format!("http://site0.example:{port}/{path}"),
+                "title": [{"value": path}],
+                "extract": [{"value": format!("The {path} page.")}],
+            })]
+        };
+        let (moved, manual_hit) = (named("moved"), named("manual"));
         let html = |body: String| ([(header::CONTENT_TYPE, "text/html")], body).into_response();
         let app = Router::new()
             .route(
                 "/api/v1/search/",
                 get(move |uri: axum::http::Uri| {
-                    let slow_query = uri.query().unwrap_or_default().contains("slow");
-                    let hits = if slow_query { slow } else { hits };
-                    async move { axum::Json(hits) }
+                    let query = uri.query().unwrap_or_default().to_string();
+                    let hits = match query.as_str() {
+                        query if query.contains("slow") => slow,
+                        query if query.contains("moved") => moved,
+                        query if query.contains("manual") => manual_hit,
+                        _ => hits,
+                    };
+                    async move {
+                        if query.contains("stalled") {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                        }
+                        axum::Json(hits)
+                    }
                 }),
             )
             .route("/robots.txt", get(|| async { "User-agent: *\nAllow: /\n" }))
@@ -95,6 +125,11 @@ impl Fixture {
                     let site = host.as_bytes()[4] - b'0';
                     async move { html(article(site.into())) }
                 }),
+            )
+            .route("/manual", get(move || async move { html(manual()) }))
+            .route(
+                "/moved",
+                get(|| async { axum::response::Redirect::temporary("/article") }),
             )
             .route(
                 "/no-store",
@@ -242,6 +277,66 @@ fn chars(text: &str, start: &Value, end: &Value) -> String {
 fn assert_timestamp(value: &Value) {
     let text = value.as_str().unwrap_or_else(|| panic!("no timestamp"));
     chrono::DateTime::parse_from_rfc3339(text).unwrap();
+}
+
+/// Every chunk is an exact, exactly counted slice of the returned Markdown.
+fn assert_chunks_slice_markdown(page: &Value, encoding: &str) {
+    let markdown = page["markdown"].as_str().unwrap();
+    let chunks = array(page, "chunks");
+    assert!(!chunks.is_empty(), "{page}");
+    for chunk in chunks {
+        let text = chunk["text"].as_str().unwrap();
+        assert_eq!(
+            text,
+            chars(markdown, &chunk["char_start"], &chunk["char_end"]),
+            "{page}"
+        );
+        assert_eq!(chunk["token_count"], tokens(encoding, text));
+    }
+}
+
+#[tokio::test]
+async fn budget_cuts_keep_chunk_offsets_inside_the_returned_markdown() {
+    let fixture = Fixture::start().await;
+    let app = fixture.app();
+    let client = fixture.mcp(fixture.settings()).await;
+    call(&client, "search", json!({"query": "manual"})).await;
+    for path in ["/manual", "/article"] {
+        let url = fixture.url(0, path);
+        for encoding in ENCODINGS {
+            for max_tokens in [512, 700, 1_000, 1_500] {
+                let max = max_tokens.to_string();
+                let budget = [("max_tokens", max.as_str()), ("tokenizer", encoding)];
+                let scrape = [("url", url.as_str()), ("formats", "markdown,chunks")];
+                let crawl = [("url", url.as_str()), ("include_chunks", "1")];
+                for (uri, crawled) in [
+                    (uri("/scrape", &[scrape, budget].concat()), false),
+                    (uri("/crawl", &[crawl, budget].concat()), true),
+                ] {
+                    let (status, body) = get_text(&app, &uri).await;
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                    assert!(tokens(encoding, &body) <= max_tokens, "{body}");
+                    let answer: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(answer["truncated_by_budget"], true, "{uri}");
+                    let page = if crawled {
+                        &answer["pages"][0]
+                    } else {
+                        &answer
+                    };
+                    assert_chunks_slice_markdown(page, encoding);
+                }
+            }
+        }
+    }
+    let args = json!({
+        "url": fixture.url(0, "/manual"), "formats": "markdown,chunks",
+        "max_tokens": 512, "tokenizer": "cl100k_base",
+    });
+    let page = call(&client, "scrape_page", args).await;
+    let page = structured(&page);
+    assert!(tokens("cl100k_base", &page.to_string()) <= 512);
+    assert!(page["markdown"].as_str().unwrap().contains("```"), "{page}");
+    assert_chunks_slice_markdown(page, "cl100k_base");
 }
 
 #[tokio::test]
@@ -508,6 +603,39 @@ async fn search_evidence_is_opt_in_and_verifiable() {
 }
 
 #[tokio::test]
+async fn search_rejects_an_unknown_include_evidence_spelling() {
+    let fixture = Fixture::start().await;
+    let app = fixture.app();
+    let search = |value: &str| {
+        let pairs = [
+            ("q", "rust"),
+            ("format", "json"),
+            ("include_evidence", value),
+        ];
+        uri("/search", &pairs)
+    };
+    for value in ["tru", "2", "y", "enabled"] {
+        let (status, body) = get_text(&app, &search(value)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}: {body}");
+        assert!(body.contains("include_evidence"), "{body}");
+    }
+    for (value, included) in [
+        ("1", true),
+        ("true", true),
+        ("yes", true),
+        ("on", true),
+        ("0", false),
+        ("false", false),
+        ("no", false),
+        ("off", false),
+        ("", false),
+    ] {
+        let answer = get_json(&app, &search(value)).await;
+        assert_eq!(answer.get("evidence").is_some(), included, "{value:?}");
+    }
+}
+
+#[tokio::test]
 async fn search_json_obeys_exact_token_budgets() {
     let fixture = Fixture::start().await;
     let app = fixture.app();
@@ -709,6 +837,20 @@ async fn mcp_research_reports_fit_their_exact_budget() {
             let used = tokens(encoding, &report.to_string());
             assert!(used <= max_tokens, "{used} > {max_tokens}");
             assert_eq!(report["budget_usage"]["tokens_used"], used, "{report}");
+            let Some(evidence) = report.get("evidence") else {
+                continue;
+            };
+            let sources = array(report, "sources");
+            assert_eq!(array(evidence, "sources").len(), sources.len());
+            for quote in array(evidence, "quotes") {
+                let source = sources
+                    .iter()
+                    .find(|source| source["source_id"] == quote["source_id"])
+                    .expect("a quoted source is kept");
+                let content = source["content"].as_str().unwrap();
+                let span = chars(content, &quote["char_start"], &quote["char_end"]);
+                assert_eq!(quote["quote"], span);
+            }
         }
     }
     for args in [
@@ -761,4 +903,115 @@ async fn mcp_research_slots_are_shared_between_sessions() {
     assert_eq!(structured(&finished)["stop_reason"], "timeout");
     let freed = call(&second, "research", json!({"query": "rust"})).await;
     assert_eq!(structured(&freed)["stop_reason"], Value::Null);
+}
+
+#[tokio::test]
+async fn research_slots_are_shared_between_http_and_mcp() {
+    let fixture = Fixture::start().await;
+    let mut settings = fixture.settings();
+    settings.research.max_concurrency = 1;
+    settings.research.deadline = 2;
+    let state = AppState::new(fixture.searcher(settings));
+    let client = fixture.mcp_session(&state.searcher).await;
+    let app = router(state);
+    let reads_reach = async |count: usize| {
+        while fixture.slow_reads.load(Ordering::SeqCst) < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let slow_uri = uri(
+        "/research",
+        &[("q", "slow ownership"), ("max_queries", "1")],
+    );
+    let fast_uri = uri("/research", &[("q", "rust"), ("max_queries", "1")]);
+
+    let (held, refused) = tokio::join!(get_text(&app, &slow_uri), async {
+        reads_reach(1).await;
+        call(&client, "research", json!({"query": "rust"})).await
+    });
+    assert_eq!(held.0, StatusCode::OK, "{}", held.1);
+    assert_eq!(refused.is_error, Some(true));
+    let reason = serde_json::to_string(&refused.content).unwrap();
+    assert!(reason.contains("too many concurrent"), "{reason}");
+
+    let slow = json!({"query": "slow ownership", "max_queries": 1});
+    let (held, refused) = tokio::join!(call(&client, "research", slow), async {
+        reads_reach(2).await;
+        get_text(&app, &fast_uri).await
+    });
+    structured(&held);
+    assert_eq!(refused.0, StatusCode::TOO_MANY_REQUESTS, "{}", refused.1);
+
+    // Both transports give their permit back.
+    assert_eq!(get_text(&app, &fast_uri).await.0, StatusCode::OK);
+    structured(&call(&client, "research", json!({"query": "rust"})).await);
+}
+
+#[tokio::test]
+async fn http_and_mcp_research_agree_on_what_an_empty_timeout_is() {
+    let fixture = Fixture::start().await;
+    let mut settings = fixture.settings();
+    settings.research.deadline = 1;
+    settings.outgoing.request_timeout = 10.0;
+    let state = AppState::new(fixture.searcher(settings));
+    let client = fixture.mcp_session(&state.searcher).await;
+    let app = router(state);
+
+    let query = "stalled ownership";
+    let pairs = [("q", query), ("max_queries", "1")];
+    let (status, body) = get_text(&app, &uri("/research", &pairs)).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
+    let args = json!({"query": query, "max_queries": 1});
+    let empty = call(&client, "research", args).await;
+    assert_eq!(empty.is_error, Some(true), "{empty:?}");
+
+    // The budget trims every source away, but the run did find some.
+    let query = format!("slow {}", "ownership ".repeat(150));
+    let pairs = [
+        ("q", query.as_str()),
+        ("max_queries", "1"),
+        ("max_tokens", "256"),
+    ];
+    let partial = get_json(&app, &uri("/research", &pairs)).await;
+    let args = json!({"query": query, "max_queries": 1, "max_tokens": 256});
+    let trimmed = call(&client, "research", args).await;
+    for report in [&partial, structured(&trimmed)] {
+        assert_eq!(report["stop_reason"], "timeout", "{report}");
+        assert_eq!(report["stages_completed"], 0, "{report}");
+        assert_eq!(report["sources"], json!([]), "{report}");
+    }
+}
+
+#[tokio::test]
+async fn mcp_read_page_refuses_an_oversized_query() {
+    let fixture = Fixture::start().await;
+    let client = fixture.mcp(fixture.settings()).await;
+    call(&client, "search", json!({"query": "rust ownership"})).await;
+    let url = fixture.url(0, "/article");
+    let read = async |length: usize| {
+        let args = json!({"url": url, "query": "語".repeat(length)});
+        call(&client, "read_page", args).await
+    };
+    let refused = read(2_049).await;
+    assert_eq!(refused.is_error, Some(true));
+    let reason = serde_json::to_string(&refused.content).unwrap();
+    assert!(reason.contains("query is too long"), "{reason}");
+    structured(&read(2_048).await);
+}
+
+#[tokio::test]
+async fn mcp_read_page_reports_when_a_cached_redirect_was_fetched() {
+    let fixture = Fixture::start().await;
+    let client = fixture.mcp(fixture.settings()).await;
+    call(&client, "search", json!({"query": "moved"})).await;
+    let args = json!({"url": fixture.url(0, "/moved"), "query": "pinning story"});
+    let read = async || {
+        let page = call(&client, "read_page", args.clone()).await;
+        let passage = array(structured(&page), "grounded_passages")[0].clone();
+        passage["timestamps"]["fetched_at"].clone()
+    };
+    let first = read().await;
+    assert_timestamp(&first);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert_eq!(read().await, first);
 }

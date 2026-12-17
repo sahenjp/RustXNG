@@ -200,6 +200,16 @@ async fn run_search(
             }
         };
 
+    let include_evidence = match super::extract_api::strict_flag(
+        "include_evidence",
+        params.include_evidence.as_deref(),
+    ) {
+        Ok(include) => include,
+        Err(message) => {
+            return format_error(&state, &format, StatusCode::BAD_REQUEST, &message);
+        }
+    };
+
     let mode = match params
         .mode
         .as_deref()
@@ -375,10 +385,6 @@ async fn run_search(
                 .as_deref()
                 .map(|value| matches!(value, "1" | "true" | "on" | "yes"))
                 .unwrap_or(false);
-            let include_evidence = params
-                .include_evidence
-                .as_deref()
-                .is_some_and(|value| matches!(value, "1" | "true" | "on" | "yes"));
             if include_evidence || budget.info().is_some() {
                 let options = super::feeds::JsonOptions {
                     full,

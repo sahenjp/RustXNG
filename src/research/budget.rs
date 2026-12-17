@@ -21,6 +21,14 @@ const CONTENT_FLOOR: usize = 200;
 const SOURCES_FLOOR: usize = 3;
 const QUOTES_FLOOR: usize = 3;
 
+/// Renders a report as the JSON its transport sends, for token counting.
+pub(crate) type WireJson = fn(&ResearchReport) -> String;
+
+/// The compact JSON of HTTP answers and streamed events.
+pub(crate) fn report_json(report: &ResearchReport) -> String {
+    serde_json::to_string(report).expect("serializable research report")
+}
+
 /// Why a run stopped early. Later variants win when several apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -88,6 +96,7 @@ pub struct ResearchBudget {
     requests_used: AtomicUsize,
     max_requests: usize,
     tokenizer: PayloadTokenizer,
+    wire: WireJson,
     max_tokens: Option<usize>,
     cancel: CancelToken,
     /// Highest-priority limit that refused work; 0 while none has.
@@ -109,10 +118,17 @@ impl ResearchBudget {
             requests_used: AtomicUsize::new(0),
             max_requests: options.max_requests,
             tokenizer: options.tokenizer,
+            wire: report_json,
             max_tokens: options.max_tokens.map(|max| max.max(super::MIN_TOKENS)),
             cancel,
             stopped: AtomicU8::new(0),
         }
+    }
+
+    /// Counts tokens in the JSON `wire` renders instead of [`report_json`].
+    pub(crate) fn with_wire(mut self, wire: WireJson) -> Self {
+        self.wire = wire;
+        self
     }
 
     pub fn elapsed(&self) -> Duration {
@@ -296,7 +312,12 @@ impl ResearchBudget {
         interrupted: impl Fn() -> bool,
     ) -> Option<ResearchReport> {
         loop {
-            report = fit_tokens(report, self.tokenizer, &evidence_for, &interrupted)?;
+            report = fit_report_with_measure(
+                report,
+                |report| measure(report, self.tokenizer, self.wire),
+                &evidence_for,
+                &interrupted,
+            )?;
             self.update_elapsed(&mut report);
             if interrupted() {
                 return None;
@@ -400,17 +421,19 @@ impl Keep {
     }
 }
 
-/// Trims the report to its token budget and records the exact token count.
-fn fit_tokens(
+/// Trims the report to its token budget, keeping quotes and citations valid.
+///
+/// `measure` records and returns the exact token count of the sent report.
+fn fit_report_with_measure(
     mut full: ResearchReport,
-    tokenizer: PayloadTokenizer,
+    measure: impl Fn(&mut ResearchReport) -> usize,
     evidence_for: impl Fn(usize) -> Option<EvidenceBundle>,
     interrupted: &impl Fn() -> bool,
 ) -> Option<ResearchReport> {
     if interrupted() {
         return None;
     }
-    let tokens = measure(&mut full, tokenizer);
+    let tokens = measure(&mut full);
     let Some(max_tokens) = full.budget_usage.max_tokens else {
         return Some(full);
     };
@@ -441,7 +464,7 @@ fn fit_tokens(
             return None;
         }
         let mut trimmed = trim(&full, keep, evidence);
-        (measure(&mut trimmed, tokenizer) <= max_tokens).then_some(trimmed)
+        (measure(&mut trimmed) <= max_tokens).then_some(trimmed)
     };
 
     let mut keep = Keep::all(&full);
@@ -494,7 +517,7 @@ fn fit_tokens(
         return None;
     }
     let mut minimal = trim(&full, &keep, None);
-    if measure(&mut minimal, tokenizer) > max_tokens {
+    if measure(&mut minimal) > max_tokens {
         minimal.sources.clear();
         minimal.queries.clear();
         minimal.extracted_records.clear();
@@ -502,7 +525,7 @@ fn fit_tokens(
         minimal.report = None;
         minimal.citation_checks.clear();
         minimal.question.clear();
-        measure(&mut minimal, tokenizer);
+        measure(&mut minimal);
     }
     Some(minimal)
 }
@@ -606,8 +629,8 @@ fn trim(full: &ResearchReport, keep: &Keep, evidence: Option<EvidenceBundle>) ->
 }
 
 /// Counts the report's own JSON, including the count it is about to store.
-fn measure(report: &mut ResearchReport, tokenizer: PayloadTokenizer) -> usize {
-    let json = serde_json::to_string(report).expect("serializable research report");
+fn measure(report: &mut ResearchReport, tokenizer: PayloadTokenizer, wire: WireJson) -> usize {
+    let json = wire(report);
     let digits = tokenizer.count(&report.budget_usage.tokens_used.to_string());
     let count = with_count(tokenizer.count(&json) - digits, tokenizer);
     report.budget_usage.tokens_used = count;
@@ -628,7 +651,9 @@ fn with_count(base: usize, tokenizer: PayloadTokenizer) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::evidence::{SourceDocument, SourceTimestamps, build_evidence_bundle};
+    use crate::evidence::{
+        SourceDocument, SourceTimestamps, build_evidence_bundle, verify_inline_citations,
+    };
     use crate::research::{MIN_TOKENS, ResearchRequest, ResearchSource};
     use crate::settings::ResearchSettings;
 
@@ -721,7 +746,17 @@ mod tests {
         tokenizer: PayloadTokenizer,
         evidence_for: impl Fn(usize) -> Option<EvidenceBundle>,
     ) -> ResearchReport {
-        super::fit_tokens(report, tokenizer, evidence_for, &|| false).unwrap()
+        fit_wire(report, tokenizer, report_json, evidence_for)
+    }
+
+    fn fit_wire(
+        report: ResearchReport,
+        tokenizer: PayloadTokenizer,
+        wire: WireJson,
+        evidence_for: impl Fn(usize) -> Option<EvidenceBundle>,
+    ) -> ResearchReport {
+        let measure = |report: &mut ResearchReport| measure(report, tokenizer, wire);
+        fit_report_with_measure(report, measure, evidence_for, &|| false).unwrap()
     }
 
     fn documents(count: usize) -> Vec<SourceDocument> {
@@ -787,6 +822,44 @@ mod tests {
     }
 
     #[test]
+    fn another_wire_form_keeps_evidence_and_citations_valid() {
+        let wire: WireJson = |report| serde_json::to_value(report).unwrap().to_string();
+        let documents = documents(8);
+        let text = "Rust release 1 shipped [1]. Rust release 2 shipped [2]. ".repeat(20);
+        for tokenizer in [PayloadTokenizer::Cl100kBase, PayloadTokenizer::O200kBase] {
+            for max_tokens in [MIN_TOKENS, 900, 2_000, 4_000, 6_000] {
+                let mut report = sample_report(&documents);
+                report.citation_checks = verify_inline_citations(&text, &documents);
+                report.report = Some(text.clone());
+                report.budget_usage.max_tokens = Some(max_tokens);
+                let fitted = fit_wire(report, tokenizer, wire, |n| {
+                    Some(build_evidence_bundle("rust release", &documents[..n], 8))
+                });
+                let tokens = tokenizer.count(&wire(&fitted));
+                assert!(tokens <= max_tokens, "{tokens} > {max_tokens}");
+                assert_eq!(fitted.budget_usage.tokens_used, tokens);
+                for check in &fitted.citation_checks {
+                    assert!((1..=fitted.sources.len()).contains(&check.source_index));
+                }
+                let Some(evidence) = &fitted.evidence else {
+                    continue;
+                };
+                assert_eq!(evidence.sources.len(), fitted.sources.len());
+                for quote in &evidence.quotes {
+                    let source = fitted
+                        .sources
+                        .iter()
+                        .find(|source| source.source_id == quote.source_id)
+                        .expect("a quoted source is kept");
+                    let length = quote.char_end - quote.char_start;
+                    let span = source.content.chars().skip(quote.char_start).take(length);
+                    assert_eq!(span.collect::<String>(), quote.quote);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn trimming_prunes_quotes_beyond_the_retained_text() {
         let mut documents = documents(1);
         let first = "Rust release notes discuss 所有権.";
@@ -825,7 +898,7 @@ mod tests {
         let mut report = sample_report(&documents(1));
         report.elapsed_ms = 1001;
         report.budget_usage.elapsed_ms = report.elapsed_ms;
-        measure(&mut report, budget.tokenizer);
+        measure(&mut report, budget.tokenizer, budget.wire);
         budget.update_elapsed(&mut report);
         assert_eq!(
             report.budget_usage.tokens_used,

@@ -18,8 +18,8 @@ use super::AppState;
 use super::extract_api::error;
 use super::limiter::ClientAddr;
 use crate::research::{
-    CancelToken, EventSink, ResearchEvent, ResearchReport, ResearchRequest, ResearchStream,
-    StopReason, StreamFormat, execute_with_progress,
+    CancelToken, EventSink, ResearchEvent, ResearchRequest, ResearchStream, StreamFormat,
+    execute_with_progress, report_json, timed_out_empty,
 };
 
 const NDJSON: &str = "application/x-ndjson";
@@ -64,7 +64,7 @@ pub(super) async fn respond(
     }
     // One run fans out into many outbound requests, so concurrent runs are
     // bounded and excess callers are refused instead of queued.
-    let Ok(slot) = state.research_slots.clone().try_acquire_owned() else {
+    let Ok(slot) = state.searcher.research_slots.clone().try_acquire_owned() else {
         return message(
             StatusCode::TOO_MANY_REQUESTS,
             "too many concurrent research requests; retry later",
@@ -81,6 +81,7 @@ pub(super) async fn respond(
         &options,
         CancelToken::never(),
         EventSink::none(),
+        report_json,
     )
     .await;
     if timed_out_empty(&report, has_progress) {
@@ -93,10 +94,6 @@ pub(super) async fn respond(
         );
     }
     Json(report).into_response()
-}
-
-fn timed_out_empty(report: &ResearchReport, has_progress: bool) -> bool {
-    !has_progress && report.stop_reason.as_deref() == Some(StopReason::Timeout.as_str())
 }
 
 fn message(status: StatusCode, message: &str) -> Response {
@@ -238,16 +235,5 @@ mod tests {
             stream_format(&request, &headers),
             Some(StreamFormat::Ndjson)
         );
-    }
-
-    #[test]
-    fn a_timeout_uses_progress_before_trimming() {
-        let report = ResearchReport {
-            stop_reason: Some("timeout".into()),
-            stages_completed: 2,
-            ..ResearchReport::default()
-        };
-        assert!(timed_out_empty(&report, false));
-        assert!(!timed_out_empty(&report, true));
     }
 }

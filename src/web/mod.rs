@@ -39,22 +39,16 @@ pub struct AppState {
     pub base_url: Option<String>,
     /// Bot detection / rate limiter (\`server.limiter\`).
     pub limiter: Arc<limiter::Limiter>,
-    /// Concurrent `/research` requests (`research.max_concurrency`).
-    pub research_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
     pub fn new(searcher: Searcher) -> Self {
         let settings = searcher.settings.clone();
         let limiter = Arc::new(limiter::Limiter::from_settings(&settings));
-        let research_slots = Arc::new(tokio::sync::Semaphore::new(
-            settings.research.max_concurrency.max(1),
-        ));
         Self {
             searcher: Arc::new(searcher),
             base_url: None,
             limiter,
-            research_slots,
         }
     }
 

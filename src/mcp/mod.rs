@@ -13,7 +13,7 @@
 //! connects to public addresses and bounds what it downloads.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use rmcp::handler::server::common::schema_for_output;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -23,18 +23,18 @@ use rmcp::model::{CallToolResponse, Implementation, ServerCapabilities, ServerCo
 use rmcp::schemars::{self, JsonSchema};
 use rmcp::{ErrorData, Json, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
 
 use crate::aggregator::{SearchRequest, Searcher};
 use crate::evidence::{EvidenceParagraph, LocatedQuote, SourceTimestamps, locate_quotes};
 use crate::query::{MAX_QUERY_CHARS, Query, QueryUnderstanding, TimeRange};
 use crate::research::{
-    CancelToken, EventSink, MAX_DEPTH, MAX_QUERIES, ResearchReport, ResearchRequest, StopReason,
+    CancelToken, EventSink, MAX_DEPTH, MAX_QUERIES, ResearchReport, ResearchRequest,
+    check_query_length, execute_with_progress, timed_out_empty,
 };
 use crate::results::ScoreBreakdown;
 use crate::settings::SearchMode;
 use crate::version::VERSION;
-use crate::web::scrape_api::{Chunking, ScrapeOptions, fetched_at, fit_pages, single_result};
+use crate::web::scrape_api::{Chunking, ScrapeOptions, fit_pages, single_result};
 
 #[cfg(test)]
 mod benchmark;
@@ -255,6 +255,7 @@ pub struct ReadPageArgs {
     pub max_payload_tokens: usize,
     /// Optional query used to select relevant passages from the page (empty: none).
     #[serde(default)]
+    #[schemars(length(max = MAX_QUERY_CHARS))]
     pub query: String,
 }
 
@@ -373,7 +374,6 @@ pub struct McpServer {
     /// URLs returned by recent searches, oldest first.
     seen: Arc<Mutex<VecDeque<String>>>,
     pages: crate::fetch::PageReader,
-    research_slots: Arc<Semaphore>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -400,7 +400,6 @@ impl McpServer {
             searcher.settings.search.page_renderer_fallback,
         );
         Ok(Self {
-            research_slots: research_slots(&searcher),
             searcher,
             seen: Arc::new(Mutex::new(VecDeque::new())),
             pages,
@@ -423,12 +422,8 @@ impl McpServer {
         &self,
         Parameters(args): Parameters<SearchArgs>,
     ) -> Result<CallToolResponse, ErrorData> {
-        if args.query.chars().nth(MAX_QUERY_CHARS).is_some() {
-            return Err(ErrorData::invalid_params(
-                format!("query is too long: the limit is {MAX_QUERY_CHARS} characters"),
-                None,
-            ));
-        }
+        check_query_length(&args.query)
+            .map_err(|message| ErrorData::invalid_params(message, None))?;
         let mode = (!args.mode.is_empty())
             .then(|| args.mode.parse::<SearchMode>())
             .transpose()
@@ -461,6 +456,7 @@ impl McpServer {
                  (the last {REMEMBERED_URLS}); search again to read this one"
             ));
         }
+        check_query_length(&args.query)?;
         let offset = args.offset;
         let max_chars = args.max_chars;
         if !(1..=MAX_READ_CHARS).contains(&max_chars) {
@@ -488,38 +484,10 @@ impl McpServer {
             .pages
             .read_with_language(&args.url, MAX_PAGE_CHARS, &language)
             .await?;
-        let source_truncated = page.source_truncated;
-        let text = page.text;
-        // Find relevant evidence across the extracted page, not only within
-        // the text slice returned for this offset. The page is already cached.
-        let passages =
-            (!args.query.trim().is_empty()).then(|| relevant_passages(&text, &args.query));
-        let grounded_passages = if passages.is_some() {
-            let fetched_at = fetched_at(&self.pages, &args.url, &language, true);
-            grounded_passages(&text, &args.query, &args.url, fetched_at)
-        } else {
-            Vec::new()
-        };
-        let (text, next_offset) = slice_page_text(&text, offset, end)?;
-        let mut output = ReadPageOutput {
-            url: args.url,
-            offset,
-            text,
-            truncated: next_offset.is_some(),
-            source_truncated,
-            next_offset,
-            passages,
-            grounded_passages,
-            note: UNTRUSTED.into(),
-            token_budget: token_budget.info(),
-        };
-        fit_read_page_payload(
-            &mut output,
-            args.max_payload_chars,
-            args.max_payload_bytes,
-            token_budget,
-        )?;
-        Ok(Json(output))
+        // Grounding scans the whole page and every fit counts tokens again.
+        off_thread(move || read_page_output(args, &page, end, token_budget))
+            .await
+            .map(Json)
     }
 
     /// Scrape a page `search` returned: Markdown, metadata, links and more.
@@ -554,6 +522,7 @@ impl McpServer {
         }
         let formats = crate::web::scrape_api::formats(args.formats.split(','))?;
         let (tokenizer, budget) = token_budget(&args.tokenizer, args.max_tokens)?;
+        let chunking = Chunking::new(None, None, tokenizer);
         let language = crate::fetch::AcceptLanguage::parse(&args.accept_language)?;
         let conditional = crate::fetch::ConditionalHeaders::parse(
             (!args.if_modified_since.is_empty()).then_some(args.if_modified_since.as_str()),
@@ -566,7 +535,7 @@ impl McpServer {
                 formats,
                 max_chars: args.max_chars,
                 include_fingerprint: args.include_fingerprint,
-                chunking: Chunking::new(None, None, tokenizer),
+                chunking,
             },
             &language,
             &conditional,
@@ -599,10 +568,12 @@ impl McpServer {
             result.truncated = true;
         }
         off_thread(move || {
-            fit_pages(vec![result], 1, budget, |pages, cut| ScrapePageOutput {
-                result: single_result(pages, cut),
-                note: UNTRUSTED.into(),
-                token_budget: budget.info(),
+            fit_pages(vec![result], 1, budget, chunking, |pages, cut| {
+                ScrapePageOutput {
+                    result: single_result(pages, cut),
+                    note: UNTRUSTED.into(),
+                    token_budget: budget.info(),
+                }
             })
         })
         .await
@@ -644,7 +615,6 @@ impl McpServer {
             0 => DEFAULT_RESEARCH_TOKENS as u32,
             max_tokens => max_tokens,
         };
-        let (_, budget) = token_budget(&args.tokenizer, max_tokens)?;
         let request = ResearchRequest {
             question: args.query,
             max_queries: Some(args.max_queries),
@@ -657,28 +627,25 @@ impl McpServer {
         let options = request.resolve(&self.searcher.settings.research)?;
         // Excess runs are refused, not queued, like `/research`.
         let _slot = self
+            .searcher
             .research_slots
             .try_acquire()
             .map_err(|_| "too many concurrent research requests; retry later")?;
-        let report = crate::research::execute(
+        let (report, has_progress) = execute_with_progress(
             &self.searcher,
             &options,
             CancelToken::never(),
             EventSink::none(),
+            structured_json,
         )
         .await;
-        if report.sources.is_empty()
-            && report.stages_completed == 0
-            && report.stop_reason.as_deref() == Some(StopReason::Timeout.as_str())
-        {
+        if timed_out_empty(&report, has_progress) {
             return Err(format!(
                 "research did not finish within {}s; reduce max_queries or max_sources",
                 options.timeout.as_secs()
             ));
         }
-        off_thread(move || fit_research(report, budget))
-            .await
-            .map(Json)
+        Ok(Json(report))
     }
 }
 
@@ -779,8 +746,12 @@ impl McpServer {
                 "the query is a redirect (external bang) to {url}; remove the bang to search"
             ));
         }
-        let mut output = compact_search(&response, offset, limit, token_budget);
-        fit_search_payload(&mut output, payload_chars, payload_bytes, token_budget)?;
+        let output = off_thread(move || {
+            let mut output = compact_search(&response, offset, limit, token_budget);
+            fit_search_payload(&mut output, payload_chars, payload_bytes, token_budget)?;
+            Ok(output)
+        })
+        .await?;
         self.remember(output.results.iter().map(|result| result.url.clone()));
         Ok(output)
     }
@@ -841,23 +812,51 @@ async fn off_thread<T: Send + 'static>(
         .unwrap_or_else(|_| Err("the answer could not be prepared".into()))
 }
 
-/// The research permits shared by every session over one `Searcher`.
-///
-/// Streamable HTTP builds a server per session, so permits owned by the
-/// server would multiply `research.max_concurrency` by the session count.
-fn research_slots(searcher: &Arc<Searcher>) -> Arc<Semaphore> {
-    type Slots = HashMap<usize, (Weak<Searcher>, Arc<Semaphore>)>;
-    static SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
-    let mut slots = SLOTS.lock().unwrap_or_else(|p| p.into_inner());
-    let slots = slots.get_or_insert_default();
-    slots.retain(|_, (owner, _)| owner.strong_count() > 0);
-    let (_, permits) = slots
-        .entry(Arc::as_ptr(searcher) as usize)
-        .or_insert_with(|| {
-            let permits = searcher.settings.research.max_concurrency.max(1);
-            (Arc::downgrade(searcher), Arc::new(Semaphore::new(permits)))
-        });
-    Arc::clone(permits)
+/// The JSON of a report as structured content, whose key order differs from
+/// [`ResearchReport`]'s and so can its token count.
+fn structured_json(report: &ResearchReport) -> String {
+    serde_json::to_value(report)
+        .expect("serializable research report")
+        .to_string()
+}
+
+/// Builds the bounded `read_page` answer from the whole extracted page.
+fn read_page_output(
+    args: ReadPageArgs,
+    page: &crate::fetch::PageContent,
+    end: usize,
+    token_budget: TokenBudget,
+) -> Result<ReadPageOutput, String> {
+    // Find relevant evidence across the extracted page, not only within
+    // the text slice returned for this offset. The page is already cached.
+    let passages =
+        (!args.query.trim().is_empty()).then(|| relevant_passages(&page.text, &args.query));
+    let grounded_passages = if passages.is_some() {
+        let fetched_at = page.fetched_at.clone().unwrap_or_default();
+        grounded_passages(&page.text, &args.query, &args.url, fetched_at)
+    } else {
+        Vec::new()
+    };
+    let (text, next_offset) = slice_page_text(&page.text, args.offset, end)?;
+    let mut output = ReadPageOutput {
+        url: args.url,
+        offset: args.offset,
+        text,
+        truncated: next_offset.is_some(),
+        source_truncated: page.source_truncated,
+        next_offset,
+        passages,
+        grounded_passages,
+        note: UNTRUSTED.into(),
+        token_budget: token_budget.info(),
+    };
+    fit_read_page_payload(
+        &mut output,
+        args.max_payload_chars,
+        args.max_payload_bytes,
+        token_budget,
+    )?;
+    Ok(output)
 }
 
 /// Locates the sentences of `text` that best match `query`.
@@ -891,71 +890,6 @@ fn grounded_passages(text: &str, query: &str, url: &str, fetched_at: String) -> 
         SourceTimestamps::new(None, None, fetched_at),
     )]);
     locate_quotes(query, &paragraphs, &timestamps, MAX_GROUNDED_PASSAGES)
-}
-
-/// Settles a report that research already fitted on the wire representation.
-///
-/// Structured content orders its keys differently than the report type does,
-/// which can move the count by a few tokens; details are dropped one at a
-/// time until the exact count fits.
-fn fit_research(mut report: ResearchReport, budget: TokenBudget) -> Result<ResearchReport, String> {
-    let Some(info) = budget.info() else {
-        return Ok(report);
-    };
-    loop {
-        // The stored count is part of what it counts; it settles quickly.
-        for _ in 0..4 {
-            let wire = serde_json::to_value(&report).map_err(|error| error.to_string())?;
-            let tokens = info.tokenizer.count(&wire.to_string());
-            if tokens == report.budget_usage.tokens_used {
-                break;
-            }
-            report.budget_usage.tokens_used = tokens;
-        }
-        if budget.fits(&report, usize::MAX, usize::MAX)? {
-            return Ok(report);
-        }
-        if !drop_research_detail(&mut report) {
-            return Err("max_tokens is too small for the research report".into());
-        }
-        report.truncated = true;
-        report.budget_usage.budget_exhausted = true;
-        if report.stop_reason.is_none() {
-            report.status = crate::research::ResearchStatus::Partial;
-            report.stop_reason = Some(StopReason::TokenBudget.as_str().into());
-        }
-    }
-}
-
-/// Removes the least valuable remaining detail; false when none is left.
-fn drop_research_detail(report: &mut ResearchReport) -> bool {
-    if report.extracted_records.pop().is_some() || report.mapped_urls.pop().is_some() {
-        return true;
-    }
-    if let Some(evidence) = &mut report.evidence
-        && evidence.comparisons.pop().is_some()
-    {
-        return true;
-    }
-    let longest = report
-        .sources
-        .iter_mut()
-        .max_by_key(|source| source.content.len())
-        .filter(|source| !source.content.is_empty());
-    if let Some(source) = longest {
-        let chars = source.content.chars().count();
-        source.content = truncate_chars(&source.content, chars - chars.div_ceil(10)).0;
-        return true;
-    }
-    if report.evidence.take().is_some() || report.citation_checks.pop().is_some() {
-        return true;
-    }
-    if report.sources.pop().is_some() || report.queries.pop().is_some() {
-        return true;
-    }
-    let chars = report.question.chars().count();
-    report.question = truncate_chars(&report.question, chars / 2).0;
-    chars > 0
 }
 
 /// Serve MCP over stdin/stdout until the client disconnects.

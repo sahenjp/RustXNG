@@ -267,12 +267,17 @@ impl PageParts<'_> {
     }
 
     /// Holds every part to `max` characters, so each covers the same lead.
-    fn keep(self, max: usize, tokenizer: Tokenizer) {
+    fn keep(mut self, max: usize, chunking: Chunking) {
         let mut cut = false;
         if let Some(markdown) = self.markdown
             && markdown.chars().count() > max
         {
             *markdown = crate::content::truncate_markdown(markdown, max);
+            // The cut may move fences and drop a partial line, so offsets into
+            // the longer Markdown no longer hold.
+            if let Some(chunks) = self.chunks.take() {
+                *chunks = chunking.split(markdown);
+            }
             cut = true;
         }
         if let Some(raw) = self.raw
@@ -289,7 +294,7 @@ impl PageParts<'_> {
             for chunk in chunks.iter_mut().filter(|chunk| chunk.char_end > max) {
                 chunk.text = chunk.text.chars().take(max - chunk.char_start).collect();
                 chunk.char_end = max;
-                chunk.token_count = tokenizer.count(&chunk.text);
+                chunk.token_count = chunking.tokenizer.count(&chunk.text);
                 cut = true;
             }
         }
@@ -314,16 +319,17 @@ pub(crate) trait BudgetedPage: Clone {
 ///
 /// Text, chunks, links and records shrink together first; trailing pages go
 /// next, down to `min_pages`. `envelope` receives the kept pages and whether
-/// the budget cut anything.
+/// the budget cut anything. Shortened Markdown is chunked again by `chunking`.
 pub(crate) fn fit_pages<P: BudgetedPage, R: Serialize>(
     mut pages: Vec<P>,
     min_pages: usize,
     budget: TokenBudget,
+    chunking: Chunking,
     envelope: impl Fn(Vec<P>, bool) -> R,
 ) -> Result<R, String> {
-    let Some(info) = budget.info() else {
+    if budget.info().is_none() {
         return Ok(envelope(pages, false));
-    };
+    }
     let fitting = |report: R| -> Result<Option<R>, String> {
         let fits = budget.fits(&report, usize::MAX, usize::MAX)?;
         Ok(fits.then_some(report))
@@ -339,7 +345,7 @@ pub(crate) fn fit_pages<P: BudgetedPage, R: Serialize>(
             if bare {
                 page.drop_metadata();
             }
-            page.parts().keep(max_chars, info.tokenizer);
+            page.parts().keep(max_chars, chunking);
         }
         fitting(envelope(kept, true))
     };
@@ -368,6 +374,7 @@ pub(crate) async fn budgeted_response<P, R>(
     pages: Vec<P>,
     min_pages: usize,
     budget: TokenBudget,
+    chunking: Chunking,
     envelope: impl Fn(Vec<P>, bool) -> R + Send + 'static,
 ) -> Response
 where
@@ -378,7 +385,7 @@ where
         return Json(envelope(pages, false)).into_response();
     }
     let fitted = tokio::task::spawn_blocking(move || {
-        let report = fit_pages(pages, min_pages, budget, envelope)?;
+        let report = fit_pages(pages, min_pages, budget, chunking, envelope)?;
         // The budget counts this representation, so send exactly it.
         serde_json::to_value(report).map_err(|error| error.to_string())
     })
@@ -928,7 +935,7 @@ pub async fn scrape(
     )
     .await;
     if result.status == "ok" || result.status == "not_modified" {
-        budgeted_response(vec![result], 1, budget, single_result).await
+        budgeted_response(vec![result], 1, budget, options.chunking, single_result).await
     } else {
         (
             StatusCode::BAD_GATEWAY,
@@ -1153,10 +1160,12 @@ pub async fn scrape_batch(
         })
         .collect();
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    budgeted_response(results, 0, budget, move |results, cut| BatchReport {
-        results,
-        truncated_by_budget: cut,
-        elapsed_ms,
+    budgeted_response(results, 0, budget, options.chunking, move |results, cut| {
+        BatchReport {
+            results,
+            truncated_by_budget: cut,
+            elapsed_ms,
+        }
     })
     .await
 }
