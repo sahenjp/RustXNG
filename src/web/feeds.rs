@@ -1,12 +1,24 @@
 //! CSV, RSS and OpenSearch responses, ported from `searx/webutils.py` and
 //! `searx/templates/opensearch_response_rss.xml`.
 
+use std::collections::HashMap;
+
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
+use serde_json::Value;
 
+use super::scrape_api::largest_fit;
 use super::{AppState, SuspendedEngineView};
 use crate::aggregator::SearchResponse;
+use crate::budget::TokenBudget;
+use crate::content::truncate;
 use crate::engine::util::encode;
+use crate::evidence::{SourceDocument, SourceTimestamps, build_evidence_bundle};
+
+/// Most quotes in the evidence of one search.
+const MAX_QUOTES: usize = 20;
+/// Quotes kept for as long as whole results can be dropped instead.
+const QUOTES_FLOOR: usize = 3;
 
 /// `format=csv`: one row per result, like upstream's `write_csv_response`.
 /// The exact JSON document of upstream's `get_json_response`.
@@ -159,6 +171,241 @@ pub fn json_response_full(
         );
     }
     value
+}
+
+/// What an agent asked of `format=json` beyond the upstream document.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JsonOptions {
+    pub full: bool,
+    pub include_evidence: bool,
+    pub budget: TokenBudget,
+}
+
+/// `format=json` with optional `evidence`, held to an optional token budget.
+///
+/// A cut answer carries `truncated_by_budget`. Raw content goes first, then
+/// topic comparisons, conflicts and snippets, then trailing results; evidence
+/// only ever describes the results that are returned.
+pub fn agent_json(
+    response: &SearchResponse,
+    suspended: &[SuspendedEngineView],
+    options: JsonOptions,
+) -> Result<Value, String> {
+    let mut full = if options.full {
+        json_response_full(response, suspended)
+    } else {
+        upstream_json(response, suspended)
+    };
+    let fetched_at = chrono::Utc::now().to_rfc3339();
+    let evidence_for = |count: usize| {
+        if options.include_evidence {
+            search_evidence(response, count, &fetched_at)
+        } else {
+            Value::Null
+        }
+    };
+    let total = response.results.len();
+    if options.include_evidence {
+        full["evidence"] = evidence_for(total);
+    }
+    let fits = |value: &Value| options.budget.fits(value, usize::MAX, usize::MAX);
+    if fits(&full)? {
+        return Ok(full);
+    }
+
+    full["truncated_by_budget"] = true.into();
+    let mut keep = Keep::all(response, &full["evidence"]);
+    let whole = keep;
+    let mut bundles = HashMap::from([(total, full["evidence"].take())]);
+    let mut render = |keep: &Keep| -> Result<Option<Value>, String> {
+        let evidence = (options.include_evidence && keep.evidence > 0).then(|| {
+            &*bundles
+                .entry(keep.results)
+                .or_insert_with(|| evidence_for(keep.results))
+        });
+        let trimmed = trim_search(&full, keep, evidence);
+        Ok(fits(&trimmed)?.then_some(trimmed))
+    };
+    let steps: [(Field, usize); 10] = [
+        (|k| &mut k.raw, 0),
+        (|k| &mut k.topics, 0),
+        (|k| &mut k.conflicts, 0),
+        (|k| &mut k.snippet, 0),
+        (|k| &mut k.quotes, QUOTES_FLOOR),
+        (|k| &mut k.extras, 0),
+        (|k| &mut k.results, 1),
+        (|k| &mut k.quotes, 1),
+        (|k| &mut k.evidence, 0),
+        (|k| &mut k.results, 0),
+    ];
+    for (field, floor) in steps {
+        if *field(&mut keep) <= floor {
+            continue;
+        }
+        let Some(mut best) = grow(
+            &mut keep,
+            field,
+            (floor, *field(&mut whole.clone())),
+            &mut render,
+        )?
+        else {
+            *field(&mut keep) = floor;
+            continue;
+        };
+        // Dropping a large part can leave room to give text back.
+        for (field, whole) in [
+            ((|k| &mut k.snippet) as Field, whole.snippet),
+            (|k| &mut k.raw, whole.raw),
+        ] {
+            let low = *field(&mut keep);
+            if low < whole
+                && let Some(longer) = grow(&mut keep, field, (low, whole), &mut render)?
+            {
+                best = longer;
+            }
+        }
+        return Ok(best);
+    }
+    Err("max_tokens is too small for the query and its required fields".into())
+}
+
+/// How much of each part of a search answer survives the budget.
+#[derive(Debug, Clone, Copy)]
+struct Keep {
+    raw: usize,
+    topics: usize,
+    conflicts: usize,
+    snippet: usize,
+    quotes: usize,
+    /// Suggestions, infoboxes, timings and the other top-level collections.
+    extras: usize,
+    results: usize,
+    evidence: usize,
+}
+
+type Field = fn(&mut Keep) -> &mut usize;
+
+impl Keep {
+    fn all(response: &SearchResponse, evidence: &Value) -> Self {
+        let longest = |text: fn(&crate::results::SearchResult) -> &str| {
+            let lengths = response.results.iter().map(|r| text(r).chars().count());
+            lengths.max().unwrap_or(0)
+        };
+        let count = |name: &str| evidence[name].as_array().map_or(0, Vec::len);
+        Self {
+            raw: longest(|result| result.raw_content.as_deref().unwrap_or_default()),
+            topics: count("comparisons"),
+            conflicts: count("conflicts"),
+            snippet: longest(|result| &result.content),
+            quotes: count("quotes"),
+            extras: 1,
+            results: response.results.len(),
+            evidence: usize::from(!evidence.is_null()),
+        }
+    }
+}
+
+/// Sets `field` to the largest value in the range that fits, if any does.
+fn grow(
+    keep: &mut Keep,
+    field: Field,
+    (low, high): (usize, usize),
+    render: &mut impl FnMut(&Keep) -> Result<Option<Value>, String>,
+) -> Result<Option<Value>, String> {
+    let fitted = largest_fit(low, high, |value| {
+        *field(keep) = value;
+        render(keep)
+    })?;
+    Ok(fitted.map(|(value, output)| {
+        *field(keep) = value;
+        output
+    }))
+}
+
+fn trim_search(full: &Value, keep: &Keep, evidence: Option<&Value>) -> Value {
+    let mut value = full.clone();
+    let Some(object) = value.as_object_mut() else {
+        return value;
+    };
+    object.remove("evidence");
+    if keep.extras == 0 {
+        object.remove("query_understanding");
+        for (name, entry) in object.iter_mut() {
+            match entry {
+                Value::Array(items) if name != "results" => items.clear(),
+                Value::Object(fields) => fields.clear(),
+                _ => {}
+            }
+        }
+    }
+    if let Some(Value::Array(results)) = object.get_mut("results") {
+        results.truncate(keep.results);
+        for result in results.iter_mut().filter_map(Value::as_object_mut) {
+            let cut = |name: &str, max: usize| {
+                let text = result.get(name)?.as_str()?;
+                (text.chars().count() > max).then(|| truncate(text, max))
+            };
+            let (raw, snippet) = (cut("raw_content", keep.raw), cut("content", keep.snippet));
+            if let Some(raw) = raw {
+                if keep.raw == 0 {
+                    result.remove("raw_content");
+                } else {
+                    result.insert("raw_content".into(), raw.into());
+                }
+                result.insert("raw_content_truncated".into(), true.into());
+            }
+            if let Some(snippet) = snippet {
+                let snippet = if keep.snippet == 0 {
+                    String::new()
+                } else {
+                    snippet
+                };
+                result.insert("content".into(), snippet.into());
+            }
+        }
+    }
+    if let Some(evidence) = evidence {
+        let mut evidence = evidence.clone();
+        for (name, max) in [
+            ("comparisons", keep.topics),
+            ("conflicts", keep.conflicts),
+            ("quotes", keep.quotes),
+        ] {
+            if let Some(Value::Array(items)) = evidence.get_mut(name) {
+                items.truncate(max);
+            }
+        }
+        object.insert("evidence".into(), evidence);
+    }
+    value
+}
+
+/// Grounds the first `count` results in their page text or snippet.
+fn search_evidence(response: &SearchResponse, count: usize, fetched_at: &str) -> Value {
+    let results = response.results.iter().take(count);
+    let documents: Vec<SourceDocument> = results
+        .enumerate()
+        .map(|(index, result)| SourceDocument {
+            id: format!("s{}", index + 1),
+            url: result.url.clone(),
+            canonical_url: None,
+            title: result.title.clone(),
+            text: result
+                .raw_content
+                .as_ref()
+                .unwrap_or(&result.content)
+                .clone(),
+            timestamps: SourceTimestamps::new(
+                result.published_date.clone(),
+                None,
+                fetched_at.to_string(),
+            ),
+            merged_sources: result.merged_sources.clone(),
+        })
+        .collect();
+    let max_quotes = (documents.len() * 2).min(MAX_QUOTES);
+    let bundle = build_evidence_bundle(&response.search_query, &documents, max_quotes);
+    serde_json::json!(bundle)
 }
 
 /// The host of a result URL (upstream's `parsed_url.netloc`).

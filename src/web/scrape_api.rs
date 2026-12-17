@@ -2,9 +2,10 @@
 //!
 //! `/extract` answers with structured records only and `/map` with URLs
 //! only; `/scrape` returns the formats an agent actually reads — the page's
-//! main text, its same-origin links, its structured records, the served
-//! markup and a content fingerprint — all derived from one fetch and one
-//! parse. `POST /scrape` runs the same pipeline over a small batch of URLs.
+//! main text, semantic chunks of it, its same-origin links, its structured
+//! records, the served markup and a content fingerprint — all derived from
+//! one fetch and one parse. `POST /scrape` runs the same pipeline over a
+//! small batch of URLs. `max_tokens` bounds the serialised answer exactly.
 //!
 //! Pages are read through the shared checked page reader: destinations are
 //! validated (no private addresses, no unvalidated redirects), robots.txt is
@@ -15,6 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -26,8 +28,11 @@ use serde::{Deserialize, Serialize};
 use super::AppState;
 use super::extract_api::{error, flag_enabled, url_argument};
 use super::limiter::ClientAddr;
+use crate::budget::{TokenBudget, Tokenizer};
+use crate::content::{ContentChunk, chunk_markdown};
 use crate::extract::{MAX_RECORDS, Record};
-use crate::fetch::PageReader;
+use crate::fetch::{AcceptLanguage, PageCache, PageReader};
+use crate::research::{MAX_TOKENS, MIN_TOKENS};
 
 /// Characters of `markdown` (and `raw`) when the caller does not ask for a
 /// number — the same default MCP `read_page` uses.
@@ -41,6 +46,10 @@ const BATCH_CONCURRENCY: usize = 4;
 /// Whole-batch budget: the cost of one request must not grow with its URL
 /// count, the same reason `/research` runs under a deadline.
 const BATCH_DEADLINE: Duration = Duration::from_secs(60);
+const DEFAULT_CHUNK_TOKENS: usize = 512;
+const DEFAULT_CHUNK_OVERLAP: usize = 64;
+/// Text each page keeps under a token budget before whole pages are dropped.
+const PAGE_FLOOR_CHARS: usize = 200;
 
 /// An output format `/scrape` derives from the fetched document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +62,8 @@ pub(crate) enum Format {
     Records,
     /// The served markup, capped at `max_chars`.
     Raw,
+    /// Semantic chunks of the Markdown (`content::chunk_markdown`).
+    Chunks,
 }
 
 impl Format {
@@ -62,6 +73,7 @@ impl Format {
             "links" => Some(Self::Links),
             "records" => Some(Self::Records),
             "raw" => Some(Self::Raw),
+            "chunks" => Some(Self::Chunks),
             _ => None,
         }
     }
@@ -79,7 +91,7 @@ pub(crate) fn formats<'a>(names: impl Iterator<Item = &'a str>) -> Result<Vec<Fo
         }
         let Some(format) = Format::named(name) else {
             return Err(format!(
-                "unknown format {name:?} (expected markdown, links, records or raw)"
+                "unknown format {name:?} (expected markdown, links, records, raw or chunks)"
             ));
         };
         if !formats.contains(&format) {
@@ -92,10 +104,323 @@ pub(crate) fn formats<'a>(names: impl Iterator<Item = &'a str>) -> Result<Vec<Fo
     Ok(formats)
 }
 
+/// How a page's Markdown is split into chunks.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Chunking {
+    tokens: usize,
+    overlap: usize,
+    tokenizer: Tokenizer,
+}
+
+impl Chunking {
+    /// Omitted sizes take the defaults; others are clamped to the bounds.
+    pub(crate) fn new(tokens: Option<usize>, overlap: Option<usize>, tokenizer: Tokenizer) -> Self {
+        Self {
+            tokens: tokens.unwrap_or(DEFAULT_CHUNK_TOKENS).clamp(64, 4_096),
+            overlap: overlap.unwrap_or(DEFAULT_CHUNK_OVERLAP).min(512),
+            tokenizer,
+        }
+    }
+
+    pub(crate) fn split(self, markdown: &str) -> Vec<ContentChunk> {
+        chunk_markdown(markdown, self.tokens, self.overlap, self.tokenizer)
+    }
+}
+
+/// What to derive from each scraped page.
+#[derive(Debug, Clone)]
+pub(crate) struct ScrapeOptions {
+    pub(crate) formats: Vec<Format>,
+    pub(crate) max_chars: usize,
+    pub(crate) include_fingerprint: bool,
+    pub(crate) chunking: Chunking,
+}
+
+impl ScrapeOptions {
+    fn wants(&self, format: Format) -> bool {
+        self.formats.contains(&format)
+    }
+}
+
+/// Parses `tokenizer` and `max_tokens`; an empty tokenizer is `cl100k_base`.
+///
+/// Without `max_tokens` the tokenizer only counts chunks and the budget is
+/// unlimited.
+pub(crate) fn token_budget(
+    tokenizer: Option<&str>,
+    max_tokens: Option<usize>,
+) -> Result<(Tokenizer, TokenBudget), String> {
+    if max_tokens.is_some_and(|max| !(MIN_TOKENS..=MAX_TOKENS).contains(&max)) {
+        return Err(format!(
+            "max_tokens must be between {MIN_TOKENS} and {MAX_TOKENS}"
+        ));
+    }
+    let name = match tokenizer.map(str::trim) {
+        None | Some("") => "cl100k_base",
+        Some(name) => name,
+    };
+    let budget = TokenBudget::parse(name, max_tokens.unwrap_or(MAX_TOKENS))?;
+    let tokenizer = budget
+        .info()
+        .map_or(Tokenizer::Cl100kBase, |info| info.tokenizer);
+    Ok((
+        tokenizer,
+        max_tokens.map_or_else(TokenBudget::default, |_| budget),
+    ))
+}
+
+/// When the body that `reader` just returned for `url` left its origin.
+///
+/// Only an unconditional read (`cacheable`) can have been answered from the
+/// page cache, and then its entry is still fresh; any other read is current.
+pub(crate) fn fetched_at(
+    reader: &PageReader,
+    url: &str,
+    language: &AcceptLanguage,
+    cacheable: bool,
+) -> String {
+    let cached = reqwest::Url::parse(url)
+        .ok()
+        .filter(|_| cacheable)
+        .and_then(|url| {
+            let key = PageCache::key(&url, language.as_str());
+            reader.page_cache().lookup(&key, true)
+        });
+    match cached {
+        Some((page, _)) => crate::evidence::normalize_timestamp(&page.fetched_at),
+        None => crate::evidence::now_rfc3339(),
+    }
+}
+
+/// The largest value in `low..=high` that `render` accepts, with its output.
+///
+/// Token counts are not strictly monotonic, so only accepted renderings are
+/// ever returned.
+pub(crate) fn largest_fit<R>(
+    low: usize,
+    high: usize,
+    mut render: impl FnMut(usize) -> Result<Option<R>, String>,
+) -> Result<Option<(usize, R)>, String> {
+    let Some(mut best) = render(low)?.map(|output| (low, output)) else {
+        return Ok(None);
+    };
+    let mut high = high.max(low) + 1;
+    while best.0 + 1 < high {
+        let middle = best.0 + (high - best.0) / 2;
+        match render(middle)? {
+            Some(output) => best = (middle, output),
+            None => high = middle,
+        }
+    }
+    Ok(Some(best))
+}
+
+/// The parts of a page that a token budget may shorten.
+pub(crate) struct PageParts<'a> {
+    pub(crate) markdown: Option<&'a mut String>,
+    pub(crate) raw: Option<&'a mut String>,
+    pub(crate) chunks: Option<&'a mut Vec<ContentChunk>>,
+    pub(crate) links: Option<&'a mut Vec<String>>,
+    pub(crate) records: Option<&'a mut Vec<Record>>,
+    pub(crate) truncated: &'a mut bool,
+}
+
+fn record_chars(record: &Record) -> usize {
+    let fields = record.fields.iter();
+    let fields: usize = fields
+        .map(|(key, value)| (key.chars().chain(value.chars())).count())
+        .sum();
+    fields + record.path.chars().count()
+}
+
+/// Keeps the leading items that together hold at most `max` characters.
+fn keep_items<T>(items: &mut Vec<T>, max: usize, chars: impl Fn(&T) -> usize) -> bool {
+    let mut total = 0;
+    let fitting = items.iter().take_while(|item| {
+        total += chars(item).max(1);
+        total <= max
+    });
+    let kept = fitting.count();
+    let cut = kept < items.len();
+    items.truncate(kept);
+    cut
+}
+
+impl PageParts<'_> {
+    /// The smallest `max` at which [`Self::keep`] cuts nothing.
+    fn extent(self) -> usize {
+        let chars = |text: &String| text.chars().count();
+        [
+            self.markdown.map(|text| chars(text)),
+            self.raw.map(|text| chars(text)),
+            self.chunks
+                .map(|chunks| chunks.last().map_or(0, |chunk| chunk.char_end)),
+            self.links
+                .map(|links| links.iter().map(|link| chars(link).max(1)).sum()),
+            self.records
+                .map(|records| records.iter().map(|r| record_chars(r).max(1)).sum()),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(0)
+    }
+
+    /// Holds every part to `max` characters, so each covers the same lead.
+    fn keep(self, max: usize, tokenizer: Tokenizer) {
+        let mut cut = false;
+        if let Some(markdown) = self.markdown
+            && markdown.chars().count() > max
+        {
+            *markdown = crate::content::truncate_markdown(markdown, max);
+            cut = true;
+        }
+        if let Some(raw) = self.raw
+            && let Some((end, _)) = raw.char_indices().nth(max)
+        {
+            raw.truncate(end);
+            cut = true;
+        }
+        if let Some(chunks) = self.chunks {
+            let kept = chunks.partition_point(|chunk| chunk.char_start < max);
+            cut |= kept < chunks.len();
+            chunks.truncate(kept);
+            // Overlap lets more than the last chunk cross the limit.
+            for chunk in chunks.iter_mut().filter(|chunk| chunk.char_end > max) {
+                chunk.text = chunk.text.chars().take(max - chunk.char_start).collect();
+                chunk.char_end = max;
+                chunk.token_count = tokenizer.count(&chunk.text);
+                cut = true;
+            }
+        }
+        if let Some(links) = self.links {
+            cut |= keep_items(links, max, |link| link.chars().count());
+        }
+        if let Some(records) = self.records {
+            cut |= keep_items(records, max, record_chars);
+        }
+        *self.truncated |= cut;
+    }
+}
+
+/// A page entry that can be shortened to fit a token budget.
+pub(crate) trait BudgetedPage: Clone {
+    fn parts(&mut self) -> PageParts<'_>;
+    /// Drops descriptive metadata, keeping identity, status and content.
+    fn drop_metadata(&mut self);
+}
+
+/// Builds the report around as much of `pages` as the budget allows.
+///
+/// Text, chunks, links and records shrink together first; trailing pages go
+/// next, down to `min_pages`. `envelope` receives the kept pages and whether
+/// the budget cut anything.
+pub(crate) fn fit_pages<P: BudgetedPage, R: Serialize>(
+    mut pages: Vec<P>,
+    min_pages: usize,
+    budget: TokenBudget,
+    envelope: impl Fn(Vec<P>, bool) -> R,
+) -> Result<R, String> {
+    let Some(info) = budget.info() else {
+        return Ok(envelope(pages, false));
+    };
+    let fitting = |report: R| -> Result<Option<R>, String> {
+        let fits = budget.fits(&report, usize::MAX, usize::MAX)?;
+        Ok(fits.then_some(report))
+    };
+    if let Some(report) = fitting(envelope(pages.clone(), false))? {
+        return Ok(report);
+    }
+    let extent = pages.iter_mut().map(|page| page.parts().extent()).max();
+    let extent = extent.unwrap_or(0);
+    let render = |count: usize, max_chars: usize, bare: bool| {
+        let mut kept = pages[..count].to_vec();
+        for page in &mut kept {
+            if bare {
+                page.drop_metadata();
+            }
+            page.parts().keep(max_chars, info.tokenizer);
+        }
+        fitting(envelope(kept, true))
+    };
+    if !pages.is_empty() {
+        let counted = largest_fit(1, pages.len(), |count| {
+            render(count, PAGE_FLOOR_CHARS, false)
+        })?;
+        let count = counted.map_or(1, |(count, _)| count);
+        for bare in [false, true] {
+            let fitted = largest_fit(0, extent, |max_chars| render(count, max_chars, bare))?;
+            if let Some((_, report)) = fitted {
+                return Ok(report);
+            }
+        }
+    }
+    if min_pages == 0
+        && let Some(report) = render(0, 0, true)?
+    {
+        return Ok(report);
+    }
+    Err("max_tokens is too small for the URL and its required fields".into())
+}
+
+/// Answers with the fitted report, built off the async workers.
+pub(crate) async fn budgeted_response<P, R>(
+    pages: Vec<P>,
+    min_pages: usize,
+    budget: TokenBudget,
+    envelope: impl Fn(Vec<P>, bool) -> R + Send + 'static,
+) -> Response
+where
+    P: BudgetedPage + Send + 'static,
+    R: Serialize + 'static,
+{
+    if budget.info().is_none() {
+        return Json(envelope(pages, false)).into_response();
+    }
+    let fitted = tokio::task::spawn_blocking(move || {
+        let report = fit_pages(pages, min_pages, budget, envelope)?;
+        // The budget counts this representation, so send exactly it.
+        serde_json::to_value(report).map_err(|error| error.to_string())
+    })
+    .await;
+    match fitted {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(message)) => error(StatusCode::BAD_REQUEST, &message),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the response could not be prepared",
+        ),
+    }
+}
+
+/// Schema of [`ContentChunk`], which does not describe itself.
+fn chunks_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "required": [
+                "id", "index", "heading_path", "kind", "text",
+                "char_start", "char_end", "token_count"
+            ],
+            "properties": {
+                "id": { "type": "string" },
+                "index": { "type": "integer", "minimum": 0 },
+                "heading_path": { "type": "array", "items": { "type": "string" } },
+                "kind": { "type": "string", "enum": ["Prose", "Code", "Table", "List", "Mixed"] },
+                "text": { "type": "string" },
+                "char_start": { "type": "integer", "minimum": 0 },
+                "char_end": { "type": "integer", "minimum": 0 },
+                "token_count": { "type": "integer", "minimum": 0 }
+            }
+        }
+    })
+}
+
 /// What one URL produced. Only the requested fields are serialised, so the
 /// answer carries exactly what the caller asked for — and on failure only
 /// `status` and `error`, never a half-filled record.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
 pub struct ScrapeResult {
     pub url: String,
     /// `ok` when the page was fetched and parsed, `error` otherwise.
@@ -112,8 +437,16 @@ pub struct ScrapeResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_secs: Option<u64>,
     pub elapsed_ms: u64,
-    /// The `markdown` text hit `max_chars`.
+    /// The `markdown` or `raw` text hit `max_chars`, or a token budget cut
+    /// something.
     pub truncated: bool,
+    /// `max_tokens` shortened this answer; absent otherwise.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated_by_budget: bool,
+    /// When the body was fetched or last revalidated (RFC 3339 UTC); older
+    /// than the request when the page cache answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_at: Option<String>,
     /// `<title>` or `og:title` of the served page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -186,10 +519,19 @@ pub struct ScrapeResult {
     pub records: Option<Vec<Record>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw: Option<String>,
+    /// Semantic chunks of the Markdown cut at `max_chars`; `char_start` and
+    /// `char_end` are Unicode character offsets into it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "chunks_schema")]
+    pub chunks: Option<Vec<ContentChunk>>,
     /// `content_fingerprint` of the full readable text as 16 lowercase hex
     /// digits: stable across serialisation and `max_chars`, easy to store.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
+}
+
+pub(crate) fn is_false(flag: &bool) -> bool {
+    !flag
 }
 
 /// `redirects` stays out of the answer when the page was served directly.
@@ -210,31 +552,41 @@ impl ScrapeResult {
             error_kind,
             retry_after_secs,
             elapsed_ms: started.elapsed().as_millis() as u64,
-            truncated: false,
-            title: None,
-            description: None,
-            canonical: None,
-            image: None,
-            language: None,
-            media_type: None,
-            last_modified: None,
-            etag: None,
-            digest: None,
-            author: None,
-            published: None,
-            modified: None,
-            feeds: None,
-            robots: None,
-            alternates: None,
-            next: None,
-            prev: None,
-            redirects: 0,
-            markdown: None,
-            links: None,
-            records: None,
-            raw: None,
-            fingerprint: None,
+            ..Self::default()
         }
+    }
+}
+
+impl BudgetedPage for ScrapeResult {
+    fn parts(&mut self) -> PageParts<'_> {
+        PageParts {
+            markdown: self.markdown.as_mut(),
+            raw: self.raw.as_mut(),
+            chunks: self.chunks.as_mut(),
+            links: self.links.as_mut(),
+            records: self.records.as_mut(),
+            truncated: &mut self.truncated,
+        }
+    }
+
+    fn drop_metadata(&mut self) {
+        let full = std::mem::take(self);
+        *self = Self {
+            url: full.url,
+            status: full.status,
+            error_kind: full.error_kind,
+            retry_after_secs: full.retry_after_secs,
+            elapsed_ms: full.elapsed_ms,
+            truncated: true,
+            fetched_at: full.fetched_at,
+            redirects: full.redirects,
+            markdown: full.markdown,
+            links: full.links,
+            records: full.records,
+            raw: full.raw,
+            chunks: full.chunks,
+            ..Self::default()
+        };
     }
 }
 
@@ -245,10 +597,8 @@ impl ScrapeResult {
 pub(crate) async fn scrape_one(
     reader: &PageReader,
     url: &str,
-    formats: &[Format],
-    max_chars: usize,
-    include_fingerprint: bool,
-    language: &crate::fetch::AcceptLanguage,
+    options: &ScrapeOptions,
+    language: &AcceptLanguage,
     conditional: &crate::fetch::ConditionalHeaders,
 ) -> ScrapeResult {
     let started = Instant::now();
@@ -271,6 +621,7 @@ pub(crate) async fn scrape_one(
                 Err(message) => return ScrapeResult::failed(&url, message, started),
             };
         total_hops = total_hops.saturating_add(hops);
+        let fetched_at = fetched_at(reader, &url, language, conditional.is_unconditional());
         // The caller's validators still hold — no body was served to parse.
         // (`fetch` itself rejects a 304 it never sent validators for, so a
         // `NotModified` reaching this arm is always an authorised answer.)
@@ -282,34 +633,12 @@ pub(crate) async fn scrape_one(
             return ScrapeResult {
                 url: final_url,
                 status: "not_modified",
-                error: None,
-                error_kind: None,
-                retry_after_secs: None,
                 elapsed_ms: started.elapsed().as_millis() as u64,
-                truncated: false,
-                title: None,
-                description: None,
-                canonical: None,
-                image: None,
-                language: None,
-                media_type: None,
+                fetched_at: Some(fetched_at),
                 last_modified,
                 etag,
-                digest: None,
-                author: None,
-                published: None,
-                modified: None,
-                feeds: None,
-                robots: None,
-                alternates: None,
-                next: None,
-                prev: None,
                 redirects: total_hops,
-                markdown: None,
-                links: None,
-                records: None,
-                raw: None,
-                fingerprint: None,
+                ..ScrapeResult::default()
             };
         }
         if let crate::fetch::ServedBody::Pdf {
@@ -323,41 +652,27 @@ pub(crate) async fn scrape_one(
             let digest = crate::crawl::body_digest(&bytes);
             return match crate::fetch::pdf::extract(bytes, usize::MAX).await {
                 Ok(text) => {
-                    let truncated = text.chars().count() > max_chars;
+                    let truncated = text.chars().count() > options.max_chars;
+                    let capped = crate::content::truncate(&text, options.max_chars);
                     ScrapeResult {
                         url: final_url,
                         status: "ok",
-                        error: None,
-                        error_kind: None,
-                        retry_after_secs: None,
                         elapsed_ms: started.elapsed().as_millis() as u64,
                         truncated,
-                        title: None,
-                        description: None,
-                        canonical: None,
-                        image: None,
-                        language: None,
+                        fetched_at: Some(fetched_at),
                         media_type: Some("pdf"),
                         last_modified,
                         etag,
                         digest: Some(digest),
-                        author: None,
-                        published: None,
-                        modified: None,
-                        feeds: None,
-                        robots: None,
-                        alternates: None,
-                        next: None,
-                        prev: None,
                         redirects: total_hops,
-                        markdown: formats
-                            .contains(&Format::Markdown)
-                            .then(|| crate::content::truncate(&text, max_chars)),
-                        links: None,
-                        records: None,
-                        raw: None,
-                        fingerprint: include_fingerprint
+                        chunks: options
+                            .wants(Format::Chunks)
+                            .then(|| options.chunking.split(&capped)),
+                        markdown: options.wants(Format::Markdown).then_some(capped),
+                        fingerprint: options
+                            .include_fingerprint
                             .then(|| format!("{:016x}", crate::crawl::content_fingerprint(&text))),
+                        ..ScrapeResult::default()
                     }
                 }
                 Err(message) => ScrapeResult::failed(&final_url, message, started),
@@ -384,7 +699,7 @@ pub(crate) async fn scrape_one(
             .map(|(header, base)| crate::content::pagination_links(header, &base))
             .unwrap_or_default();
         let owned_url = final_url.clone();
-        let owned_formats = formats.to_vec();
+        let options = options.clone();
         // Parsing several MiB of markup is CPU work; like the reader's own text
         // extraction it runs off the async workers, which matters when a batch
         // scrapes several pages at once.
@@ -398,17 +713,12 @@ pub(crate) async fn scrape_one(
             let mut result = ScrapeResult {
                 url: owned_url,
                 status: "ok",
-                error: None,
-                error_kind: None,
-                retry_after_secs: None,
-                elapsed_ms: 0,
-                truncated: false,
+                fetched_at: Some(fetched_at),
                 title: crate::content::page_title(&document),
                 description: crate::content::meta_description(&document),
                 canonical: crate::content::canonical_url(&document, base.as_ref()),
                 image: crate::content::lead_image(&document, base.as_ref()),
                 language: crate::content::page_language(&document),
-                media_type: None,
                 last_modified,
                 etag,
                 digest: Some(digest),
@@ -437,30 +747,28 @@ pub(crate) async fn scrape_one(
                 next,
                 prev,
                 redirects: total_hops,
-                markdown: None,
-                links: None,
-                records: None,
-                raw: None,
-                fingerprint: None,
+                ..ScrapeResult::default()
             };
             // The fingerprint hashes the *whole* readable text, so it is stable
             // across `max_chars` choices and two pages cannot collide by sharing
             // a prefix; the markdown field is then capped separately.
-            if include_fingerprint || owned_formats.contains(&Format::Markdown) {
-                if include_fingerprint {
-                    let full = crate::content::main_text_limited(&document, usize::MAX);
-                    result.fingerprint =
-                        Some(format!("{:016x}", crate::crawl::content_fingerprint(&full)));
-                }
-                if owned_formats.contains(&Format::Markdown) {
-                    let full = crate::content::main_markdown(&document, base.as_ref(), usize::MAX);
-                    result.truncated |= full.chars().count() > max_chars;
-                    result.markdown = Some(crate::content::truncate_markdown(&full, max_chars));
-                }
+            if options.include_fingerprint {
+                let full = crate::content::main_text_limited(&document, usize::MAX);
+                result.fingerprint =
+                    Some(format!("{:016x}", crate::crawl::content_fingerprint(&full)));
             }
-            for format in &owned_formats {
+            if options.wants(Format::Markdown) || options.wants(Format::Chunks) {
+                let full = crate::content::main_markdown(&document, base.as_ref(), usize::MAX);
+                result.truncated |= full.chars().count() > options.max_chars;
+                let capped = crate::content::truncate_markdown(&full, options.max_chars);
+                if options.wants(Format::Chunks) {
+                    result.chunks = Some(options.chunking.split(&capped));
+                }
+                result.markdown = options.wants(Format::Markdown).then_some(capped);
+            }
+            for format in &options.formats {
                 match format {
-                    Format::Markdown => {}
+                    Format::Markdown | Format::Chunks => {}
                     Format::Links => {
                         // `body` only returns for a parseable URL, so the None
                         // arm here is an empty list, never a panic.
@@ -484,8 +792,8 @@ pub(crate) async fn scrape_one(
                         ));
                     }
                     Format::Raw => {
-                        result.truncated |= body.chars().count() > max_chars;
-                        result.raw = Some(crate::content::truncate(&body, max_chars));
+                        result.truncated |= body.chars().count() > options.max_chars;
+                        result.raw = Some(crate::content::truncate(&body, options.max_chars));
                     }
                 }
             }
@@ -553,6 +861,14 @@ pub struct ScrapeParams {
     pub if_modified_since: Option<String>,
     /// Conditional re-fetch: `If-None-Match` validator.
     pub if_none_match: Option<String>,
+    /// Target tokens per chunk, clamped to 64-4096; default 512.
+    pub chunk_tokens: Option<usize>,
+    /// Tokens repeated between neighbouring chunks, at most 512; default 64.
+    pub chunk_overlap: Option<usize>,
+    /// `cl100k_base` (default) or `o200k_base`.
+    pub tokenizer: Option<String>,
+    /// Bound of the serialised JSON answer, 256-64000.
+    pub max_tokens: Option<usize>,
 }
 
 /// `GET /scrape`: one page as agent-ready output.
@@ -577,6 +893,10 @@ pub async fn scrape(
         Ok(formats) => formats,
         Err(message) => return error(StatusCode::BAD_REQUEST, &message),
     };
+    let (tokenizer, budget) = match token_budget(params.tokenizer.as_deref(), params.max_tokens) {
+        Ok(parsed) => parsed,
+        Err(message) => return error(StatusCode::BAD_REQUEST, &message),
+    };
     let language = match crate::fetch::AcceptLanguage::parse(
         params.accept_language.as_deref().unwrap_or_default(),
     ) {
@@ -590,22 +910,25 @@ pub async fn scrape(
         Ok(conditional) => conditional,
         Err(message) => return error(StatusCode::BAD_REQUEST, &message),
     };
-    let max_chars = params
-        .max_chars
-        .unwrap_or(DEFAULT_CHARS)
-        .clamp(1, MAX_CHARS);
+    let options = ScrapeOptions {
+        formats,
+        max_chars: params
+            .max_chars
+            .unwrap_or(DEFAULT_CHARS)
+            .clamp(1, MAX_CHARS),
+        include_fingerprint: flag_enabled(&params.include_fingerprint),
+        chunking: Chunking::new(params.chunk_tokens, params.chunk_overlap, tokenizer),
+    };
     let result = scrape_one(
         &state.searcher.page_reader,
         &url,
-        &formats,
-        max_chars,
-        flag_enabled(&params.include_fingerprint),
+        &options,
         &language,
         &conditional,
     )
     .await;
     if result.status == "ok" || result.status == "not_modified" {
-        Json(result).into_response()
+        budgeted_response(vec![result], 1, budget, single_result).await
     } else {
         (
             StatusCode::BAD_GATEWAY,
@@ -618,6 +941,16 @@ pub async fn scrape(
             })),
         )
             .into_response()
+    }
+}
+
+/// The one page of a single scrape, flagged when the budget cut it.
+pub(crate) fn single_result(pages: Vec<ScrapeResult>, cut: bool) -> ScrapeResult {
+    let page = pages.into_iter().next().unwrap_or_default();
+    ScrapeResult {
+        truncated: page.truncated || cut,
+        truncated_by_budget: cut,
+        ..page
     }
 }
 
@@ -646,12 +979,28 @@ pub struct BatchRequest {
     /// Conditional re-fetch: `If-None-Match` for every URL in the batch.
     #[serde(default)]
     pub if_none_match: Option<String>,
+    /// Target tokens per chunk, clamped to 64-4096; default 512.
+    #[serde(default)]
+    pub chunk_tokens: Option<usize>,
+    /// Tokens repeated between neighbouring chunks, at most 512; default 64.
+    #[serde(default)]
+    pub chunk_overlap: Option<usize>,
+    /// `cl100k_base` (default) or `o200k_base`.
+    #[serde(default)]
+    pub tokenizer: Option<String>,
+    /// Bound of the whole serialised answer, 256-64000.
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
 }
 
 /// The `POST /scrape` answer: one entry per requested URL, in request order.
 #[derive(Debug, Serialize)]
 pub struct BatchReport {
     pub results: Vec<ScrapeResult>,
+    /// `max_tokens` shortened entries or dropped trailing ones; absent
+    /// otherwise.
+    #[serde(skip_serializing_if = "is_false")]
+    pub truncated_by_budget: bool,
     /// Wall time for the whole batch — parity with `CrawlReport`.
     pub elapsed_ms: u64,
 }
@@ -667,9 +1016,20 @@ pub async fn scrape_batch(
     State(state): State<AppState>,
     peer: ClientAddr,
     headers: HeaderMap,
-    Json(request): Json<BatchRequest>,
+    body: Result<Json<BatchRequest>, JsonRejection>,
 ) -> Response {
     let started = Instant::now();
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(rejection) => {
+            // A field of the wrong type is as invalid as one out of range.
+            let status = match rejection.status() {
+                StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+                status => status,
+            };
+            return error(status, &rejection.body_text());
+        }
+    };
     if request.urls.is_empty() {
         return error(
             StatusCode::BAD_REQUEST,
@@ -698,11 +1058,19 @@ pub async fn scrape_batch(
         Ok(formats) => formats,
         Err(message) => return error(StatusCode::BAD_REQUEST, &message),
     };
-    let max_chars = request
-        .max_chars
-        .unwrap_or(DEFAULT_CHARS)
-        .clamp(1, MAX_CHARS);
-    let include_fingerprint = request.include_fingerprint;
+    let (tokenizer, budget) = match token_budget(request.tokenizer.as_deref(), request.max_tokens) {
+        Ok(parsed) => parsed,
+        Err(message) => return error(StatusCode::BAD_REQUEST, &message),
+    };
+    let options = ScrapeOptions {
+        formats,
+        max_chars: request
+            .max_chars
+            .unwrap_or(DEFAULT_CHARS)
+            .clamp(1, MAX_CHARS),
+        include_fingerprint: request.include_fingerprint,
+        chunking: Chunking::new(request.chunk_tokens, request.chunk_overlap, tokenizer),
+    };
     let language = match crate::fetch::AcceptLanguage::parse(&request.accept_language) {
         Ok(language) => language,
         Err(message) => return error(StatusCode::BAD_REQUEST, &message),
@@ -732,7 +1100,7 @@ pub async fn scrape_batch(
         }
         let reader = state.searcher.page_reader.clone();
         let semaphore = semaphore.clone();
-        let formats = formats.clone();
+        let options = options.clone();
         let language = language.clone();
         let conditional = conditional.clone();
         let url = url.trim().to_string();
@@ -750,16 +1118,7 @@ pub async fn scrape_batch(
             // done; a closed semaphore cannot happen and would only mean the
             // bound is not enforced, never a panic.
             let permit = semaphore.acquire_owned().await;
-            let result = scrape_one(
-                &reader,
-                &url,
-                &formats,
-                max_chars,
-                include_fingerprint,
-                &language,
-                &conditional,
-            )
-            .await;
+            let result = scrape_one(&reader, &url, &options, &language, &conditional).await;
             drop(permit);
             (index, result)
         });
@@ -793,11 +1152,13 @@ pub async fn scrape_batch(
             ),
         })
         .collect();
-    Json(BatchReport {
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    budgeted_response(results, 0, budget, move |results, cut| BatchReport {
         results,
-        elapsed_ms: started.elapsed().as_millis() as u64,
+        truncated_by_budget: cut,
+        elapsed_ms,
     })
-    .into_response()
+    .await
 }
 
 #[cfg(test)]
@@ -808,12 +1169,13 @@ mod tests {
     fn formats_default_to_markdown_and_reject_unknown_names() {
         assert_eq!(formats("".split(',')).unwrap(), [Format::Markdown]);
         assert_eq!(
-            formats("markdown,links,records,raw".split(',')).unwrap(),
+            formats("markdown,links,records,raw,chunks".split(',')).unwrap(),
             [
                 Format::Markdown,
                 Format::Links,
                 Format::Records,
-                Format::Raw
+                Format::Raw,
+                Format::Chunks
             ]
         );
         // Whitespace and repeats collapse to one entry.
@@ -862,40 +1224,25 @@ mod tests {
         let result = ScrapeResult {
             url: "https://example.com/".into(),
             status: "ok",
-            error: None,
-            error_kind: None,
-            retry_after_secs: None,
             elapsed_ms: 3,
-            truncated: false,
             title: Some("Example".into()),
-            description: None,
-            canonical: None,
-            image: None,
-            language: None,
-            media_type: None,
-            last_modified: None,
-            etag: None,
-            digest: None,
-            author: None,
-            published: None,
-            modified: None,
-            feeds: None,
-            robots: None,
-            alternates: None,
-            next: None,
-            prev: None,
-            redirects: 0,
             markdown: Some("readable text".into()),
-            links: None,
-            records: None,
-            raw: None,
             fingerprint: Some("0123456789abcdef".into()),
+            ..ScrapeResult::default()
         };
         let value = serde_json::to_value(&result).unwrap();
         assert_eq!(value["status"], "ok");
         assert_eq!(value["markdown"], "readable text");
         assert_eq!(value["fingerprint"], "0123456789abcdef");
-        for absent in ["links", "records", "raw", "error"] {
+        for absent in [
+            "links",
+            "records",
+            "raw",
+            "chunks",
+            "error",
+            "fetched_at",
+            "truncated_by_budget",
+        ] {
             assert!(value.get(absent).is_none(), "{absent} must be skipped");
         }
     }

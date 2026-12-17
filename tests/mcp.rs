@@ -142,13 +142,16 @@ async fn connect_with_page(page: String) -> Fixture {
     settings.search.site_scoped_retry = false;
     settings.search.embedding_url.clear();
     settings.search.local_index_path.clear();
-    let searcher = Searcher::new(settings).expect("searcher");
+    let mut searcher = Searcher::new(settings).expect("searcher");
 
     let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
     let overrides = [(
         "example.com".to_string(),
         std::net::SocketAddr::from(([127, 0, 0, 1], port)),
     )];
+    // `research` reads pages through the searcher's own reader.
+    searcher.page_reader =
+        rustxng::fetch::PageReader::new(&searcher.settings.outgoing, &overrides).unwrap();
     let server = McpServer::with_page_overrides(Arc::new(searcher), &overrides).unwrap();
     tokio::spawn(async move {
         let running = server.serve(server_transport).await.expect("server");
@@ -197,7 +200,7 @@ async fn tools_are_listed_read_only_with_schemas() {
     let tools = client.list_all_tools().await.unwrap();
     let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
     names.sort();
-    assert_eq!(names, ["read_page", "scrape_page", "search"]);
+    assert_eq!(names, ["read_page", "research", "scrape_page", "search"]);
     for tool in &tools {
         let annotations = tool.annotations.as_ref().expect("annotations");
         assert_eq!(annotations.read_only_hint, Some(true), "{}", tool.name);
@@ -213,6 +216,134 @@ async fn tools_are_listed_read_only_with_schemas() {
             "{}: {input}",
             tool.name
         );
+    }
+    let tool = |name: &str| tools.iter().find(|tool| tool.name == name).unwrap();
+    let research = serde_json::to_value(&*tool("research").input_schema).unwrap();
+    assert_eq!(research["required"], json!(["query"]));
+    for (name, default, minimum, maximum) in [
+        ("depth", 1, Some(1), 3),
+        ("max_queries", 3, Some(1), 10),
+        ("max_sources", 8, Some(1), 20),
+        ("max_tokens", 0, Some(0), 64_000),
+    ] {
+        let property = &research["properties"][name];
+        assert_eq!(property["default"], default, "{property}");
+        assert_eq!(property["minimum"].as_i64(), minimum, "{property}");
+        assert_eq!(property["maximum"], maximum, "{property}");
+    }
+    let output = |name: &str| serde_json::to_value(tool(name).output_schema.as_deref()).unwrap();
+    assert!(output("research")["properties"]["budget_usage"].is_object());
+    let scrape = output("scrape_page");
+    assert_eq!(scrape["properties"]["chunks"]["type"], "array");
+    let required = scrape["required"].as_array().unwrap();
+    assert!(!required.contains(&json!("chunks")), "{required:?}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn scrape_page_budgets_and_chunks_are_exact() {
+    let sections: String = (0..20)
+        .map(|index| {
+            format!("<h2>Part {index}</h2><p>所有権 \"rule\" {index}. Owners drop values.</p>")
+        })
+        .collect();
+    let Fixture { client, origin, .. } =
+        connect_with_page(format!("<article><h1>Guide</h1>{sections}</article>")).await;
+    call(&client, "search", json!({"query": "rust", "limit": 1})).await;
+    let url = format!("{origin}/rust");
+    let whole = call(
+        &client,
+        "scrape_page",
+        json!({"url": url, "formats": "markdown,chunks"}),
+    )
+    .await;
+    let whole = structured(&whole);
+    let markdown = whole["markdown"].as_str().unwrap();
+    assert!(whole["fetched_at"].is_string());
+    for chunk in whole["chunks"].as_array().unwrap() {
+        let bounds = ["char_start", "char_end"].map(|name| chunk[name].as_u64().unwrap() as usize);
+        let span: String = markdown
+            .chars()
+            .skip(bounds[0])
+            .take(bounds[1] - bounds[0])
+            .collect();
+        assert_eq!(chunk["text"], span);
+    }
+    for encoding in ["cl100k_base", "o200k_base"] {
+        let args = json!({
+            "url": url, "formats": "markdown,chunks", "tokenizer": encoding, "max_tokens": 400,
+        });
+        let cut = call(&client, "scrape_page", args).await;
+        let cut = structured(&cut);
+        let tokenizer = tiktoken::get_encoding(encoding).unwrap();
+        assert!(tokenizer.count(&cut.to_string()) <= 400);
+        assert_eq!(cut["truncated_by_budget"], true);
+        assert_eq!(cut["token_budget"]["tokenizer"], encoding);
+        assert!(!cut["chunks"].as_array().unwrap().is_empty());
+    }
+    for (args, reason) in [
+        (json!({"url": url, "max_tokens": 255}), "between 256 and"),
+        (json!({"url": url, "tokenizer": "guess"}), "cl100k_base or"),
+    ] {
+        let refused = call(&client, "scrape_page", args).await;
+        assert!(error_text(&refused).contains(reason), "{refused:?}");
+    }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn read_page_grounds_passages_only_for_a_query() {
+    let page = "<article><p>An opening line.</p><p>所有権 is unique. Other text.</p></article>";
+    let Fixture { client, origin, .. } = connect_with_page(page.into()).await;
+    call(&client, "search", json!({"query": "rust", "limit": 1})).await;
+    let url = format!("{origin}/rust");
+    let read = call(
+        &client,
+        "read_page",
+        json!({"url": url, "query": "所有権 unique"}),
+    )
+    .await;
+    let read = structured(&read);
+    assert_eq!(read["passages"], json!(["所有権 is unique"]));
+    let grounded = read["grounded_passages"].as_array().unwrap();
+    assert_eq!(grounded.len(), 1, "{read}");
+    assert_eq!(grounded[0]["quote"], "所有権 is unique.");
+    assert_eq!(grounded[0]["paragraph_id"], "page:p1");
+    assert_eq!(grounded[0]["char_start"], 17);
+    assert_eq!(grounded[0]["char_end"], 31);
+    assert_eq!(grounded[0]["verified"], true);
+    assert!(grounded[0]["timestamps"]["fetched_at"].is_string());
+
+    let plain = call(&client, "read_page", json!({"url": url})).await;
+    assert!(structured(&plain).get("grounded_passages").is_none());
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn research_gathers_sources_within_its_budget() {
+    let Fixture { client, origin, .. } = connect().await;
+    let args = json!({
+        "query": "rust ownership", "depth": 2, "max_queries": 2, "max_sources": 2,
+        "max_tokens": 2000, "tokenizer": "o200k_base",
+    });
+    let report = call(&client, "research", args).await;
+    let report = structured(&report);
+    let tokenizer = tiktoken::get_encoding("o200k_base").unwrap();
+    assert!(tokenizer.count(&report.to_string()) <= 2000, "{report}");
+    let sources = report["sources"].as_array().unwrap();
+    assert!((1..=2).contains(&sources.len()), "{report}");
+    let read = sources
+        .iter()
+        .find(|source| source["url"] == format!("{origin}/rust"))
+        .expect("the readable page is a source");
+    assert!(read["content"].as_str().unwrap().contains("所有権"));
+    assert_eq!(report["budget_usage"]["max_tokens"], 2000);
+    for args in [
+        json!({"query": "rust", "depth": 4}),
+        json!({"query": "rust", "max_queries": 0}),
+        json!({"query": "rust", "max_tokens": 1}),
+    ] {
+        error_text(&call(&client, "research", args).await);
     }
     client.cancel().await.unwrap();
 }
@@ -859,7 +990,7 @@ fn the_binary_serves_mcp_on_stdio() {
     let listed = receive();
     assert_eq!(listed["id"], 2);
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 3);
+    assert_eq!(tools.len(), 4);
     drop(stdin);
     let status = child.wait().unwrap();
     let logs = logs.join().unwrap();
