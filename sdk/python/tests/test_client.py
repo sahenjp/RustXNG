@@ -414,7 +414,7 @@ class Handler(BaseHTTPRequestHandler):
             if query.get("q") == "deadline" or (
                 method == "POST"
                 and isinstance(self._last_body(), dict)
-                and self._last_body().get("q") == "deadline"
+                and self._last_body().get("question") == "deadline"
             ):
                 self._json(
                     504,
@@ -423,6 +423,9 @@ class Handler(BaseHTTPRequestHandler):
                         "error_kind": "timeout",
                     },
                 )
+                return
+            if method == "POST" and not (self._last_body() or {}).get("question"):
+                self._json(400, {"error": "missing question"})
                 return
             if query.get("q") == "jsonmode":
                 self._json(200, RESEARCH_RESPONSE)
@@ -819,7 +822,8 @@ class TestResearch(ClientTestCase):
         self.assertEqual(request["method"], "POST")
         self.assertEqual(request["headers"]["Content-Type"], "application/json")
         body = json.loads(request["body"])
-        self.assertEqual(body["q"], "rust async runtimes")
+        self.assertEqual(body["question"], "rust async runtimes")
+        self.assertNotIn("q", body)
         self.assertEqual(body["max_queries"], 3)
         self.assertEqual(body["max_sources"], 10)
         self.assertEqual(body["depth"], 2)
@@ -916,7 +920,8 @@ class TestResearchStream(ClientTestCase):
         self.assertEqual(request["method"], "POST")
         self.assertEqual(request["headers"]["Accept"], "text/event-stream")
         body = json.loads(request["body"])
-        self.assertEqual(body["q"], "rust async runtimes")
+        self.assertEqual(body["question"], "rust async runtimes")
+        self.assertNotIn("q", body)
         self.assertEqual(body["depth"], 2)
         self.assertEqual(body["queries"], ["rust async runtime"])
 

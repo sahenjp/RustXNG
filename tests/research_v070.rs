@@ -23,7 +23,7 @@ use rustxng::mcp::PayloadTokenizer;
 use rustxng::research::{
     CancelHandle, EventSink, ResearchEvent, ResearchRequest, ResearchStatus, execute,
 };
-use rustxng::settings::{EngineConfig, LimiterSettings, SearchMode, Settings};
+use rustxng::settings::{EngineConfig, LimiterSettings, Profile, SearchMode, Settings};
 use rustxng::web::{AppState, router};
 
 const HOSTS: [&str; 5] = [
@@ -42,6 +42,8 @@ struct Fixture {
     pages: Arc<Mutex<Vec<String>>>,
     queries: Arc<Mutex<Vec<String>>>,
     llm_requests: Arc<AtomicUsize>,
+    /// Every request of any kind, robots.txt included.
+    requests: Arc<AtomicUsize>,
 }
 
 fn html(head: &str, body: &str) -> Response {
@@ -220,6 +222,8 @@ impl Fixture {
         let queries = Arc::new(Mutex::new(Vec::new()));
         let llm_requests = Arc::new(AtomicUsize::new(0));
         let seen_llm = llm_requests.clone();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen_requests = requests.clone();
         let (seen_pages, seen_queries) = (pages.clone(), queries.clone());
         let app = Router::new()
             .route(
@@ -256,13 +260,20 @@ impl Fixture {
                     seen_pages.lock().unwrap().push(seen);
                 }
                 async move { page(&host, uri.path(), port).await }
-            });
+            })
+            .layer(axum::middleware::map_request(
+                move |request: Request<Body>| {
+                    seen_requests.fetch_add(1, Ordering::Relaxed);
+                    async move { request }
+                },
+            ));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
             address,
             pages,
             queries,
             llm_requests,
+            requests,
         }
     }
 
@@ -607,17 +618,14 @@ async fn private_results_are_never_fetched_at_any_depth() {
     );
 }
 
-#[tokio::test]
-async fn a_local_only_instance_sends_no_request() {
-    let fixture = Fixture::start().await;
-    let mut settings = fixture.settings();
+/// Runs every depth over a populated index and expects no outbound request.
+async fn assert_stays_local(fixture: &Fixture, mut settings: Settings) {
     fixture.enable_llm(&mut settings);
-    settings.search.mode = Some(SearchMode::LocalOnly);
     let directory = tempfile::tempdir().unwrap();
     let index = rustxng::localindex::LocalIndex::open_for_write(directory.path()).unwrap();
     index
         .add(&rustxng::localindex::Page {
-            url: "https://alpha.example/local",
+            url: &format!("http://alpha.example:{}/local", fixture.address.port()),
             title: QUESTION,
             body: "The local Rust ownership and pinning reference.",
             lang: "en",
@@ -635,9 +643,25 @@ async fn a_local_only_instance_sends_no_request() {
         assert_eq!(report["llm_used"], false, "{report}");
         assert!(report["report"].is_null(), "{report}");
     }
-    assert_eq!(fixture.llm_requests.load(Ordering::Relaxed), 0);
-    assert!(fixture.pages().is_empty());
-    assert!(fixture.queries.lock().unwrap().is_empty());
+    assert_eq!(fixture.requests.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn a_local_only_instance_sends_no_request() {
+    let fixture = Fixture::start().await;
+    let mut settings = fixture.settings();
+    settings.search.mode = Some(SearchMode::LocalOnly);
+    assert_stays_local(&fixture, settings).await;
+}
+
+#[tokio::test]
+async fn an_engine_free_instance_sends_no_request() {
+    let fixture = Fixture::start().await;
+    let mut settings = Settings::load_profile(None, Profile::Clean).unwrap();
+    settings.search.wikipedia_index_path = String::new();
+    settings.server.secret_key = "test".into();
+    assert_eq!(settings.search.default_mode(), SearchMode::Hybrid);
+    assert_stays_local(&fixture, settings).await;
 }
 
 #[tokio::test]

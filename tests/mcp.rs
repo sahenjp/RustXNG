@@ -231,6 +231,15 @@ async fn tools_are_listed_read_only_with_schemas() {
         assert_eq!(property["minimum"].as_i64(), minimum, "{property}");
         assert_eq!(property["maximum"], maximum, "{property}");
     }
+    for name in ["research", "scrape_page"] {
+        let input = serde_json::to_value(&*tool(name).input_schema).unwrap();
+        let budget = &input["properties"]["max_tokens"];
+        assert_eq!(budget["type"], "integer", "{name}: {budget}");
+        // The gap between 0 and 256 is stated, as the range cannot show it.
+        let description = budget["description"].as_str().unwrap();
+        assert!(description.contains("0 (default"), "{name}: {description}");
+        assert!(description.contains("256..=64000"), "{name}: {description}");
+    }
     let output = |name: &str| serde_json::to_value(tool(name).output_schema.as_deref()).unwrap();
     assert!(output("research")["properties"]["budget_usage"].is_object());
     let scrape = output("scrape_page");

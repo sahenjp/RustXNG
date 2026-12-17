@@ -17,10 +17,14 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{Value, json};
 
+use rustxng::aggregator::Searcher;
 use rustxng::client::{
     ClientError, CrawlQuery, ExtractQuery, Freshness, MAX_EVENT_BYTES, MapQuery, ResearchQuery,
     RustXngClient, ScrapeBatchRequest, ScrapeQuery, SearchQuery,
 };
+use rustxng::localindex::{LocalIndex, Page};
+use rustxng::settings::{Profile, Settings};
+use rustxng::web::AppState;
 
 /// One request the stub recorded, with the headers the client defaults sent.
 #[derive(Debug, Clone)]
@@ -390,6 +394,13 @@ async fn research_post(
     Json(body): Json<Value>,
 ) -> Response {
     stub.record("POST", "/research", &HashMap::new(), body.clone(), &headers);
+    let Some(question) = body["question"].as_str().map(str::to_string) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "missing question"})),
+        )
+            .into_response();
+    };
     if body
         .get("stream")
         .and_then(|stream| stream.as_bool())
@@ -397,12 +408,7 @@ async fn research_post(
     {
         return sse_response();
     }
-    let q = body
-        .get("q")
-        .and_then(|q| q.as_str())
-        .unwrap_or_default()
-        .to_string();
-    Json(report_body(&q, body)).into_response()
+    Json(report_body(&question, body)).into_response()
 }
 
 fn app(stub: Stub) -> Router {
@@ -784,7 +790,8 @@ async fn research_get_for_basic_and_post_for_extended() {
     let seen = stub.last();
     assert_eq!(seen.method, "POST");
     assert_eq!(seen.path, "/research");
-    assert_eq!(seen.body["q"], "rust async");
+    assert_eq!(seen.body["question"], "rust async");
+    assert!(seen.body.get("q").is_none());
     assert_eq!(seen.body["depth"], 2);
     assert_eq!(seen.body["queries"].as_array().unwrap().len(), 2);
     assert_eq!(seen.body["max_requests"], 20);
@@ -792,6 +799,64 @@ async fn research_get_for_basic_and_post_for_extended() {
     assert_eq!(seen.body["max_tokens"], 4096);
     assert_eq!(seen.body["tokenizer"], "o200k_base");
     assert_eq!(seen.body["stream"], false);
+}
+
+/// The real server over a local index, so requests and answers cannot drift
+/// from a hand-written stub.
+async fn spawn_server(index: &std::path::Path) -> String {
+    let writer = LocalIndex::open_for_write(index).unwrap();
+    writer
+        .add(&Page {
+            url: "https://docs.example/ownership",
+            title: "Rust ownership",
+            body: "Rust ownership gives every value exactly one owner.",
+            lang: "en",
+            snippet: "Rust ownership gives every value exactly one owner.",
+        })
+        .unwrap();
+    writer.commit().unwrap();
+    let mut settings = Settings::load_profile(None, Profile::Clean).unwrap();
+    settings.search.local_index_path = index.display().to_string();
+    settings.search.wikipedia_index_path = String::new();
+    settings.server.secret_key = "test".into();
+    let state = AppState::new(Searcher::new(settings).unwrap());
+    spawn_app(rustxng::web::router(state)).await
+}
+
+#[tokio::test]
+async fn research_round_trips_through_the_real_router() {
+    let directory = tempfile::tempdir().unwrap();
+    let client = RustXngClient::new(spawn_server(directory.path()).await).unwrap();
+    let basic = ResearchQuery {
+        q: "rust ownership".into(),
+        ..Default::default()
+    };
+    let extended = ResearchQuery {
+        depth: Some(2),
+        ..basic.clone()
+    };
+
+    for (query, depth) in [(&basic, 1), (&extended, 2)] {
+        let report = client.research(query).await.unwrap();
+        assert_eq!(report.question, "rust ownership");
+        assert_eq!(report.sources[0].url, "https://docs.example/ownership");
+        assert_eq!(report.extra["depth"], depth);
+        assert_eq!(report.extra["status"], "complete");
+
+        let events = client.research_stream(query).await.unwrap();
+        let names: Vec<&str> = events.iter().map(|event| event.event.as_str()).collect();
+        assert_eq!(names.first(), Some(&"stage"), "{names:?}");
+        assert!(names.contains(&"source"), "{names:?}");
+        let done = events.last().unwrap();
+        assert_eq!(done.event, "done");
+        let report = &done.json().unwrap()["report"];
+        assert_eq!(report["question"], "rust ownership");
+        assert_eq!(report["depth"], depth);
+        assert_eq!(
+            report["sources"][0]["url"],
+            "https://docs.example/ownership"
+        );
+    }
 }
 
 #[tokio::test]
@@ -925,6 +990,8 @@ async fn research_stream_parses_sse_across_chunks_and_falls_back_to_json() {
     assert_eq!(events.len(), 4);
     let seen = stub.last();
     assert_eq!(seen.method, "POST");
+    assert_eq!(seen.body["question"], "rust async");
+    assert!(seen.body.get("q").is_none());
     assert_eq!(seen.body["stream"], true);
     assert_eq!(seen.body["depth"], 2);
 

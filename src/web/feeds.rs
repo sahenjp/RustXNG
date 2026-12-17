@@ -1,8 +1,6 @@
 //! CSV, RSS and OpenSearch responses, ported from `searx/webutils.py` and
 //! `searx/templates/opensearch_response_rss.xml`.
 
-use std::collections::HashMap;
-
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use serde_json::Value;
@@ -19,6 +17,8 @@ use crate::evidence::{SourceDocument, SourceTimestamps, build_evidence_bundle};
 const MAX_QUOTES: usize = 20;
 /// Quotes kept for as long as whole results can be dropped instead.
 const QUOTES_FLOOR: usize = 3;
+/// Snippet characters kept beside evidence, which can only quote returned text.
+const GROUNDED_SNIPPET_FLOOR: usize = 200;
 
 /// `format=csv`: one row per result, like upstream's `write_csv_response`.
 /// The exact JSON document of upstream's `get_json_response`.
@@ -184,8 +184,8 @@ pub struct JsonOptions {
 /// `format=json` with optional `evidence`, held to an optional token budget.
 ///
 /// A cut answer carries `truncated_by_budget`. Raw content goes first, then
-/// topic comparisons, conflicts and snippets, then trailing results; evidence
-/// only ever describes the results that are returned.
+/// topic comparisons, conflicts and snippets, then trailing results. Evidence is
+/// rebuilt from the text that is left, so its spans always match the answer.
 pub fn agent_json(
     response: &SearchResponse,
     suspended: &[SuspendedEngineView],
@@ -197,16 +197,8 @@ pub fn agent_json(
         upstream_json(response, suspended)
     };
     let fetched_at = chrono::Utc::now().to_rfc3339();
-    let evidence_for = |count: usize| {
-        if options.include_evidence {
-            search_evidence(response, count, &fetched_at)
-        } else {
-            Value::Null
-        }
-    };
-    let total = response.results.len();
     if options.include_evidence {
-        full["evidence"] = evidence_for(total);
+        full["evidence"] = search_evidence(response, &full, &fetched_at);
     }
     let fits = |value: &Value| options.budget.fits(value, usize::MAX, usize::MAX);
     if fits(&full)? {
@@ -216,26 +208,43 @@ pub fn agent_json(
     full["truncated_by_budget"] = true.into();
     let mut keep = Keep::all(response, &full["evidence"]);
     let whole = keep;
-    let mut bundles = HashMap::from([(total, full["evidence"].take())]);
+    let mut grounded = (keep.text(), full["evidence"].take());
     let mut render = |keep: &Keep| -> Result<Option<Value>, String> {
-        let evidence = (options.include_evidence && keep.evidence > 0).then(|| {
-            &*bundles
-                .entry(keep.results)
-                .or_insert_with(|| evidence_for(keep.results))
-        });
-        let trimmed = trim_search(&full, keep, evidence);
-        Ok(fits(&trimmed)?.then_some(trimmed))
+        let mut trimmed = trim_search(&full, keep);
+        // Grounding is the costly part, so oversized text never reaches it.
+        if !fits(&trimmed)? {
+            return Ok(None);
+        }
+        if options.include_evidence && keep.evidence > 0 {
+            if grounded.0 != keep.text() {
+                grounded = (
+                    keep.text(),
+                    search_evidence(response, &trimmed, &fetched_at),
+                );
+            }
+            trimmed["evidence"] = trim_evidence(&grounded.1, keep);
+            if !fits(&trimmed)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(trimmed))
     };
-    let steps: [(Field, usize); 10] = [
+    let snippet_floor = if options.include_evidence {
+        GROUNDED_SNIPPET_FLOOR
+    } else {
+        0
+    };
+    let steps: [(Field, usize); 11] = [
         (|k| &mut k.raw, 0),
         (|k| &mut k.topics, 0),
         (|k| &mut k.conflicts, 0),
-        (|k| &mut k.snippet, 0),
+        (|k| &mut k.snippet, snippet_floor),
         (|k| &mut k.quotes, QUOTES_FLOOR),
         (|k| &mut k.extras, 0),
         (|k| &mut k.results, 1),
         (|k| &mut k.quotes, 1),
         (|k| &mut k.evidence, 0),
+        (|k| &mut k.snippet, 0),
         (|k| &mut k.results, 0),
     ];
     for (field, floor) in steps {
@@ -286,6 +295,11 @@ struct Keep {
 type Field = fn(&mut Keep) -> &mut usize;
 
 impl Keep {
+    /// The limits that decide which text is returned.
+    fn text(&self) -> [usize; 3] {
+        [self.results, self.raw, self.snippet]
+    }
+
     fn all(response: &SearchResponse, evidence: &Value) -> Self {
         let longest = |text: fn(&crate::results::SearchResult) -> &str| {
             let lengths = response.results.iter().map(|r| text(r).chars().count());
@@ -322,7 +336,7 @@ fn grow(
     }))
 }
 
-fn trim_search(full: &Value, keep: &Keep, evidence: Option<&Value>) -> Value {
+fn trim_search(full: &Value, keep: &Keep) -> Value {
     let mut value = full.clone();
     let Some(object) = value.as_object_mut() else {
         return value;
@@ -364,37 +378,39 @@ fn trim_search(full: &Value, keep: &Keep, evidence: Option<&Value>) -> Value {
             }
         }
     }
-    if let Some(evidence) = evidence {
-        let mut evidence = evidence.clone();
-        for (name, max) in [
-            ("comparisons", keep.topics),
-            ("conflicts", keep.conflicts),
-            ("quotes", keep.quotes),
-        ] {
-            if let Some(Value::Array(items)) = evidence.get_mut(name) {
-                items.truncate(max);
-            }
-        }
-        object.insert("evidence".into(), evidence);
-    }
     value
 }
 
-/// Grounds the first `count` results in their page text or snippet.
-fn search_evidence(response: &SearchResponse, count: usize, fetched_at: &str) -> Value {
-    let results = response.results.iter().take(count);
-    let documents: Vec<SourceDocument> = results
+fn trim_evidence(evidence: &Value, keep: &Keep) -> Value {
+    let mut evidence = evidence.clone();
+    for (name, max) in [
+        ("comparisons", keep.topics),
+        ("conflicts", keep.conflicts),
+        ("quotes", keep.quotes),
+    ] {
+        if let Some(Value::Array(items)) = evidence.get_mut(name) {
+            items.truncate(max);
+        }
+    }
+    evidence
+}
+
+/// Grounds the results of `answer` in the page text or snippet it returns.
+fn search_evidence(response: &SearchResponse, answer: &Value, fetched_at: &str) -> Value {
+    let returned = answer["results"].as_array().into_iter().flatten();
+    let documents: Vec<SourceDocument> = (response.results.iter().zip(returned))
         .enumerate()
-        .map(|(index, result)| SourceDocument {
+        .map(|(index, (result, returned))| SourceDocument {
             id: format!("s{}", index + 1),
             url: result.url.clone(),
             canonical_url: None,
             title: result.title.clone(),
-            text: result
-                .raw_content
-                .as_ref()
-                .unwrap_or(&result.content)
-                .clone(),
+            text: returned
+                .get("raw_content")
+                .unwrap_or(&returned["content"])
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
             timestamps: SourceTimestamps::new(
                 result.published_date.clone(),
                 None,

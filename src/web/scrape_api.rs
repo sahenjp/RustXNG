@@ -127,6 +127,38 @@ impl Chunking {
     }
 }
 
+/// What a PDF's extracted text yields for `/scrape` and `/crawl`.
+pub(crate) struct PdfContent {
+    pub(crate) markdown: String,
+    pub(crate) truncated: bool,
+    pub(crate) chunks: Option<Vec<ContentChunk>>,
+    /// Fingerprint of the whole text, before `max_chars` cut it.
+    pub(crate) fingerprint: String,
+}
+
+impl PdfContent {
+    /// Extracts and derives off the async workers; chunking counts tokens.
+    pub(crate) async fn extract(
+        bytes: Vec<u8>,
+        max_chars: usize,
+        chunking: Option<Chunking>,
+    ) -> Result<Self, String> {
+        let text = crate::fetch::pdf::extract(bytes, usize::MAX).await?;
+        tokio::task::spawn_blocking(move || {
+            let markdown = crate::content::truncate(&text, max_chars);
+            Self {
+                truncated: text.chars().count() > max_chars,
+                chunks: chunking.map(|chunking| chunking.split(&markdown)),
+                fingerprint: format!("{:016x}", crate::crawl::content_fingerprint(&text)),
+                markdown,
+            }
+        })
+        .await
+        // A join error can carry the panic payload; keep it out of the answer.
+        .map_err(|_| "the page could not be processed".to_string())
+    }
+}
+
 /// What to derive from each scraped page.
 #[derive(Debug, Clone)]
 pub(crate) struct ScrapeOptions {
@@ -657,31 +689,24 @@ pub(crate) async fn scrape_one(
             // A PDF has no markup to parse: the `markdown` field carries the
             // extracted text, and formats that need markup stay absent.
             let digest = crate::crawl::body_digest(&bytes);
-            return match crate::fetch::pdf::extract(bytes, usize::MAX).await {
-                Ok(text) => {
-                    let truncated = text.chars().count() > options.max_chars;
-                    let capped = crate::content::truncate(&text, options.max_chars);
-                    ScrapeResult {
-                        url: final_url,
-                        status: "ok",
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                        truncated,
-                        fetched_at: Some(fetched_at),
-                        media_type: Some("pdf"),
-                        last_modified,
-                        etag,
-                        digest: Some(digest),
-                        redirects: total_hops,
-                        chunks: options
-                            .wants(Format::Chunks)
-                            .then(|| options.chunking.split(&capped)),
-                        markdown: options.wants(Format::Markdown).then_some(capped),
-                        fingerprint: options
-                            .include_fingerprint
-                            .then(|| format!("{:016x}", crate::crawl::content_fingerprint(&text))),
-                        ..ScrapeResult::default()
-                    }
-                }
+            let chunking = options.wants(Format::Chunks).then_some(options.chunking);
+            return match PdfContent::extract(bytes, options.max_chars, chunking).await {
+                Ok(content) => ScrapeResult {
+                    url: final_url,
+                    status: "ok",
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    truncated: content.truncated,
+                    fetched_at: Some(fetched_at),
+                    media_type: Some("pdf"),
+                    last_modified,
+                    etag,
+                    digest: Some(digest),
+                    redirects: total_hops,
+                    chunks: content.chunks,
+                    markdown: options.wants(Format::Markdown).then_some(content.markdown),
+                    fingerprint: options.include_fingerprint.then_some(content.fingerprint),
+                    ..ScrapeResult::default()
+                },
                 Err(message) => ScrapeResult::failed(&final_url, message, started),
             };
         }
