@@ -43,6 +43,7 @@ impl Searcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::{EngineConfig, Settings};
 
     #[test]
     fn parses_json_array_from_llm_reply() {
@@ -96,9 +97,23 @@ mod tests {
         assert!(items.is_empty());
     }
 
+    /// An LLM at `base_url`, which also backs the one engine: an engine-free
+    /// instance never calls its LLM.
+    fn llm_settings(base_url: String) -> Settings {
+        let mut settings = Settings::defaults();
+        let mut engine = EngineConfig::new("mwmbl", "mwmbl", "mwm", &["general"]);
+        engine.base_url = Some(base_url.clone());
+        settings.engines = vec![engine];
+        settings.search.local_index_path.clear();
+        settings.search.wikipedia_index_path.clear();
+        settings.research.enabled = true;
+        settings.research.base_url = base_url;
+        settings.research.api_key = "test-key".into();
+        settings
+    }
+
     #[tokio::test]
     async fn invalid_plans_fall_back_to_the_original_question() {
-        use crate::settings::Settings;
         use axum::{Json, Router, routing::post};
 
         for reply in [
@@ -118,14 +133,7 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base_url = format!("http://{}", listener.local_addr().unwrap());
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let mut settings = Settings::defaults();
-            settings.engines.clear();
-            settings.search.local_index_path.clear();
-            settings.search.wikipedia_index_path.clear();
-            settings.research.enabled = true;
-            settings.research.base_url = base_url;
-            settings.research.api_key = "test-key".into();
-            let searcher = Searcher::new(settings).unwrap();
+            let searcher = Searcher::new(llm_settings(base_url)).unwrap();
 
             let report = searcher.research("Rust ownership", 3, 5).await;
             server.abort();
@@ -158,20 +166,15 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let mut settings = crate::settings::Settings::defaults();
-        settings.engines.clear();
-        settings.search.local_index_path.clear();
-        settings.search.wikipedia_index_path.clear();
-        settings.research.enabled = true;
-        settings.research.base_url = base_url;
-        settings.research.api_key = "test-key".into();
-        let report = Searcher::new(settings)
+        let report = Searcher::new(llm_settings(base_url))
             .unwrap()
             .research("Rust", 2, 5)
             .await;
         server.abort();
         assert!(!report.llm_used);
         assert!(report.report.is_none());
+        // Two searches plus the failed planning and synthesis calls.
+        assert_eq!(report.budget_usage.requests_used, 4);
     }
 
     #[test]

@@ -235,14 +235,20 @@ async fn a_pdf_leaf_returns_extracted_text_and_no_links() {
     let (app, base) = fixture().await;
     let (status, json) = get(
         &app,
-        &crawl_uri(&format!("{base}/doc.pdf"), "&include_links=1"),
+        &crawl_uri(
+            &format!("{base}/doc.pdf"),
+            "&include_links=1&include_chunks=1",
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{json}");
     let page = page_at(&json, "/doc.pdf");
     assert_eq!(page["status"], "ok", "{json}");
     assert_eq!(page["media_type"], "pdf", "{json}");
-    assert!(!page["markdown"].as_str().unwrap().is_empty(), "{json}");
+    let markdown = page["markdown"].as_str().unwrap();
+    assert!(!markdown.is_empty(), "{json}");
+    let chunk = page["chunks"][0]["text"].as_str().unwrap();
+    assert!(markdown.starts_with(chunk), "{json}");
     // Markup-only fields stay absent on a PDF — not present-but-empty.
     assert!(page.get("links").is_none(), "{json}");
     assert_eq!(page["fingerprint"].as_str().unwrap().len(), 16);

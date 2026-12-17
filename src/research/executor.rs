@@ -28,7 +28,6 @@ use crate::evidence::{
 };
 use crate::fetch::{AcceptLanguage, ConditionalHeaders, PageReader, ServedBody};
 use crate::query::Query;
-use crate::settings::SearchMode;
 
 /// Rank constant of reciprocal rank fusion.
 const FUSION_K: f64 = 60.0;
@@ -81,7 +80,7 @@ pub(crate) async fn execute_with_progress(
     wire: WireJson,
 ) -> (ResearchReport, bool) {
     let budget = Arc::new(ResearchBudget::new(options, cancel).with_wire(wire));
-    let local_only = searcher.settings.search.default_mode() == SearchMode::LocalOnly;
+    let local_only = searcher.is_local_only();
     let settings = &searcher.settings.research;
     let llm = (!local_only && settings.enabled && !settings.api_key.is_empty())
         .then(|| {
@@ -158,7 +157,7 @@ struct Run<'a> {
     options: &'a ResearchOptions,
     budget: &'a Arc<ResearchBudget>,
     events: &'a EventSink,
-    /// A local-only instance must not fetch pages.
+    /// See [`Searcher::is_local_only`]: no page, site map or LLM request.
     local_only: bool,
     queries: Vec<String>,
     candidates: Vec<Candidate>,

@@ -569,7 +569,7 @@ export class RustXNGClient {
       response = await this.request("/research", {
         ...request,
         method: "POST",
-        jsonBody: { q, ...payload },
+        jsonBody: { question: q, ...payload },
       });
     } else {
       // `queries` implies POST above, so the GET query string is safe here.
@@ -599,7 +599,7 @@ export class RustXNGClient {
       response = await this.request("/research", {
         ...init,
         method: "POST",
-        jsonBody: { q, ...payload },
+        jsonBody: { question: q, ...payload },
       });
     } else {
       response = await this.request("/research", {

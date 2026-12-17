@@ -1281,7 +1281,9 @@ pub struct ApiRecord {
 /// `POST /research`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResearchQuery {
-    /// The question to research (required by the server).
+    /// The question to research (required by the server). `GET` takes it as
+    /// the query parameter `q`, the JSON body as `question`.
+    #[serde(rename = "question", alias = "q")]
     pub q: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_queries: Option<usize>,

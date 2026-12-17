@@ -175,6 +175,18 @@ impl Fixture {
         }
     }
 
+    /// Waits until `count` requests reached the slow page.
+    async fn slow_reads_reach(&self, count: usize) {
+        let reached = async {
+            while self.slow_reads.load(Ordering::SeqCst) < count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), reached)
+            .await
+            .expect("the slow page was never requested");
+    }
+
     fn url(&self, site: usize, path: &str) -> String {
         format!("http://site{site}.example:{}{path}", self.address.port())
     }
@@ -694,6 +706,44 @@ async fn budgeted_search_evidence_matches_the_returned_results() {
 }
 
 #[tokio::test]
+async fn budgeted_evidence_only_quotes_text_that_is_returned() {
+    let fixture = Fixture::start().await;
+    let app = fixture.app();
+    for encoding in ENCODINGS {
+        for max_tokens in [600, 1_024, 2_000, 3_000, 6_000, 12_000] {
+            let max = max_tokens.to_string();
+            let pairs = [
+                ("q", "rust ownership"),
+                ("format", "json"),
+                ("include_raw_content", "1"),
+                ("include_evidence", "1"),
+                ("max_tokens", &max),
+                ("tokenizer", encoding),
+            ];
+            let (status, body) = get_text(&app, &uri("/search", &pairs)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(tokens(encoding, &body) <= max_tokens, "{body}");
+            let answer: Value = serde_json::from_str(&body).unwrap();
+            let results = array(&answer, "results");
+            let evidence = &answer["evidence"];
+            let text = |claim: &Value| {
+                let cited = |result: &&Value| result["url"] == claim["source_url"];
+                let result = results.iter().find(cited).expect("a returned source");
+                let text = result.get("raw_content").unwrap_or(&result["content"]);
+                text.as_str().unwrap().to_string()
+            };
+            let quotes = array(evidence, "quotes");
+            assert!(!quotes.is_empty(), "{encoding} {max_tokens}: {body}");
+            for quote in quotes {
+                assert_eq!(quote["verified"], true);
+                let cited = chars(&text(quote), &quote["char_start"], &quote["char_end"]);
+                assert_eq!(quote["quote"], cited, "{encoding} {max_tokens}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_query_larger_than_the_budget_is_refused() {
     let fixture = Fixture::start().await;
     let query = "所有権😀".repeat(400);
@@ -891,9 +941,7 @@ async fn mcp_research_slots_are_shared_between_sessions() {
     let slow = json!({"query": "slow ownership", "max_queries": 1});
     let running = call(&first, "research", slow);
     let refused = async {
-        while fixture.slow_reads.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        fixture.slow_reads_reach(1).await;
         call(&second, "research", json!({"query": "rust"})).await
     };
     let (finished, refused) = tokio::join!(running, refused);
@@ -914,11 +962,6 @@ async fn research_slots_are_shared_between_http_and_mcp() {
     let state = AppState::new(fixture.searcher(settings));
     let client = fixture.mcp_session(&state.searcher).await;
     let app = router(state);
-    let reads_reach = async |count: usize| {
-        while fixture.slow_reads.load(Ordering::SeqCst) < count {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
     let slow_uri = uri(
         "/research",
         &[("q", "slow ownership"), ("max_queries", "1")],
@@ -926,7 +969,7 @@ async fn research_slots_are_shared_between_http_and_mcp() {
     let fast_uri = uri("/research", &[("q", "rust"), ("max_queries", "1")]);
 
     let (held, refused) = tokio::join!(get_text(&app, &slow_uri), async {
-        reads_reach(1).await;
+        fixture.slow_reads_reach(1).await;
         call(&client, "research", json!({"query": "rust"})).await
     });
     assert_eq!(held.0, StatusCode::OK, "{}", held.1);
@@ -936,7 +979,7 @@ async fn research_slots_are_shared_between_http_and_mcp() {
 
     let slow = json!({"query": "slow ownership", "max_queries": 1});
     let (held, refused) = tokio::join!(call(&client, "research", slow), async {
-        reads_reach(2).await;
+        fixture.slow_reads_reach(2).await;
         get_text(&app, &fast_uri).await
     });
     structured(&held);

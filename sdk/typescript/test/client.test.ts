@@ -331,7 +331,11 @@ async function handle(req: IncomingMessage, res: import("node:http").ServerRespo
     return;
   }
   if (path === "/research") {
-    const question = bodyJson?.q ?? query.get("q");
+    const question = req.method === "POST" ? bodyJson?.question : query.get("q");
+    if (!question) {
+      sendJson(res, 400, { error: "missing question" });
+      return;
+    }
     if (question === "deadline") {
       sendJson(res, 504, {
         error: "research did not finish within 120s; reduce max_queries or max_sources",
@@ -732,7 +736,8 @@ test("research posts a body for v0.50+ options", async () => {
   assert.equal(request.method, "POST");
   assert.equal(request.headers["content-type"], "application/json");
   const body = JSON.parse(request.body ?? "{}");
-  assert.equal(body.q, "rust async runtimes");
+  assert.equal(body.question, "rust async runtimes");
+  assert.ok(!("q" in body));
   assert.equal(body.max_queries, 3);
   assert.equal(body.max_sources, 10);
   assert.equal(body.depth, 2);
@@ -830,7 +835,8 @@ test("researchStream posts a body for v0.50+ options", async () => {
   assert.equal(request.method, "POST");
   assert.equal(request.headers.accept, "text/event-stream");
   const body = JSON.parse(request.body ?? "{}");
-  assert.equal(body.q, "rust async runtimes");
+  assert.equal(body.question, "rust async runtimes");
+  assert.ok(!("q" in body));
   assert.equal(body.depth, 2);
   assert.deepEqual(body.queries, ["rust async runtime"]);
 });

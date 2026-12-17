@@ -320,7 +320,8 @@ pub struct ScrapePageArgs {
     /// empty) or o200k_base.
     #[serde(default)]
     pub tokenizer: String,
-    /// Maximum tokens in serialized structured JSON: 256-64000; 0 sets no limit.
+    /// Maximum tokens in serialized structured JSON: 0 (default, no limit) or
+    /// 256..=64000.
     #[serde(default)]
     #[schemars(range(max = 64000))]
     pub max_tokens: u32,
@@ -357,8 +358,8 @@ pub struct ResearchArgs {
     #[serde(default = "default_research_sources")]
     #[schemars(range(min = 1, max = 20))]
     pub max_sources: usize,
-    /// Maximum tokens in serialized structured JSON: 256-64000; 0 uses the
-    /// server default of 16000.
+    /// Maximum tokens in serialized structured JSON: 0 (default, the server
+    /// limit of 16000) or 256..=64000.
     #[serde(default)]
     #[schemars(range(max = 64000))]
     pub max_tokens: u32,

@@ -14,6 +14,7 @@ use rustxng::fetch::pdf::extract_document;
 use rustxng::fetch::{PageReader, is_fetchable};
 use rustxng::settings::Outgoing;
 use scraper::Html;
+use tokio::sync::Semaphore;
 
 fn markdown_of(html: &str) -> String {
     rustxng::content::main_markdown(&Html::parse_document(html), None, usize::MAX)
@@ -1045,5 +1046,85 @@ async fn reused_pages_keep_the_time_they_were_fetched() {
         assert_eq!(again.fetched_at, first.fetched_at, "{path}");
         assert_eq!(calls.load(Ordering::SeqCst), before + 1, "{path}");
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn only_redirected_pages_enter_the_redirected_extraction_cache() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = redirecting_app(calls.clone(), 60, Duration::ZERO);
+    let (reader, address, server) = test_reader(app).await;
+    // Too small for any page, so a direct body is always refused.
+    let reader = reader.with_page_cache(PageCache::new(1, Duration::from_secs(60)));
+    let read = async |path: &str| {
+        let url = format!("http://example.test:{}/{path}", address.port());
+        reader.read(&url, 100).await.unwrap().text.to_string()
+    };
+    assert_eq!(read("target").await, "version 0");
+    assert!(reader.page_cache().is_empty());
+    assert_eq!(read("target").await, "version 1");
+    assert_eq!(read("jump").await, "version 2");
+    assert_eq!(read("jump").await, "version 2");
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_overtaken_redirected_read_cannot_restore_an_invalidated_entry() {
+    let jumps = Arc::new(AtomicUsize::new(0));
+    let (loading, release) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+    let (count, started, gate) = (jumps.clone(), loading.clone(), release.clone());
+    let app = Router::new().fallback(get(move |uri: Uri| {
+        let (count, started, gate) = (count.clone(), started.clone(), gate.clone());
+        async move {
+            let redirect = |location: &str, control: &str| {
+                Response::builder()
+                    .status(302)
+                    .header(header::LOCATION, location)
+                    .header(header::CACHE_CONTROL, control)
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            let text = |body: &'static str| {
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .header(header::CACHE_CONTROL, "max-age=60")
+                    .body(Body::from(body))
+                    .unwrap()
+            };
+            match uri.path() {
+                "/robots.txt" => Response::builder().status(404).body(Body::empty()).unwrap(),
+                "/entry" => redirect("/jump", "max-age=60"),
+                "/jump" if count.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    redirect("/old", "max-age=60")
+                }
+                "/jump" => redirect("/new", "no-store"),
+                "/old" => {
+                    started.add_permits(1);
+                    gate.acquire().await.unwrap().forget();
+                    text("withdrawn")
+                }
+                _ => text("current"),
+            }
+        }
+    }));
+    let (reader, address, server) = test_reader(app).await;
+    let url = |path: &str| format!("http://example.test:{}/{path}", address.port());
+
+    let (slow, entry) = (reader.clone(), url("jump"));
+    let overtaken = tokio::spawn(async move { slow.read(&entry, 100).await });
+    let wait = tokio::time::timeout(Duration::from_secs(5), loading.acquire());
+    wait.await
+        .expect("the old target is loading")
+        .unwrap()
+        .forget();
+    // Another page now learns that `/jump` must not be stored any more.
+    let page = reader.read(&url("entry"), 100).await.unwrap();
+    assert_eq!(&*page.text, "current");
+    release.add_permits(1);
+    assert_eq!(&*overtaken.await.unwrap().unwrap().text, "withdrawn");
+
+    let page = reader.read(&url("jump"), 100).await.unwrap();
+    assert_eq!(&*page.text, "current");
+    assert_eq!(jumps.load(Ordering::SeqCst), 3);
     server.abort();
 }

@@ -18,8 +18,9 @@
 //! admitted through this path; it is never shared with engine response caching.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -637,11 +638,13 @@ struct ExtractedPage {
 enum Validity {
     /// Lives as long as the page-cache entry it was extracted from.
     Generation(Arc<()>),
-    /// Not in the page cache, as after a redirect: every requested URL must
+    /// The page cache holds no redirected page: every requested URL must
     /// still be permitted whenever the text is reused.
     Redirected {
         chain: Vec<reqwest::Url>,
         expires_at: Instant,
+        /// Storing needs the key's epoch to be unchanged since the fetch.
+        epoch: u64,
     },
     External {
         expires_at: Instant,
@@ -660,6 +663,8 @@ struct Fetched {
     fetched_at: String,
     /// Set when the page cache holds this body for reuse.
     generation: Option<Arc<()>>,
+    /// The key's epoch before the first request, plus this fetch's own bump.
+    epoch: u64,
 }
 
 /// A page read before extraction, or the session's earlier extraction of it.
@@ -668,7 +673,27 @@ enum ReadOutcome {
     Fetched(Box<Fetched>),
 }
 
-type ExtractedCache = Arc<Mutex<VecDeque<ExtractedPage>>>;
+/// Keys sharing a slot only cost each other a skipped store.
+const EPOCH_SLOTS: usize = 32;
+
+/// The session's extractions, least recently used first.
+#[derive(Default)]
+struct ExtractedPages {
+    entries: VecDeque<ExtractedPage>,
+    /// Invalidations per key slot, so that a read overtaken by one cannot
+    /// restore the entry it removed.
+    epochs: [u64; EPOCH_SLOTS],
+}
+
+impl ExtractedPages {
+    fn epoch(&mut self, key: &str) -> &mut u64 {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        &mut self.epochs[hasher.finish() as usize % EPOCH_SLOTS]
+    }
+}
+
+type ExtractedCache = Arc<Mutex<ExtractedPages>>;
 
 /// robots.txt policies by site, with the time they were fetched.
 type RobotsCache = HashMap<String, (Instant, Arc<crate::robots::Robots>)>;
@@ -855,11 +880,12 @@ impl PageReader {
         .map_err(|_| "the page took too long to load".to_string())??;
         let Fetched {
             body,
+            hops,
             chain,
             expires_at,
             fetched_at,
             generation,
-            ..
+            epoch,
         } = match outcome {
             ReadOutcome::Extracted(page) => return Ok(page),
             ReadOutcome::Fetched(fetched) => *fetched,
@@ -955,8 +981,13 @@ impl PageReader {
         if let Some(generation) = generation {
             let validity = Validity::Generation(generation);
             self.store_extracted(key, max_chars, &content, validity);
-        } else if !chain.is_empty() && !prohibited {
-            let validity = Validity::Redirected { chain, expires_at };
+        } else if hops > 0 && !prohibited {
+            // A direct page without a generation was refused by the page cache.
+            let validity = Validity::Redirected {
+                chain,
+                expires_at,
+                epoch,
+            };
             self.store_extracted(key, max_chars, &content, validity);
         }
         Ok(content)
@@ -992,7 +1023,8 @@ impl PageReader {
             return None;
         }
         let now = Instant::now();
-        let mut cache = self.extracted.lock().unwrap_or_else(|p| p.into_inner());
+        let mut extracted = self.lock_extracted();
+        let cache = &mut extracted.entries;
         let position = cache.iter().position(|entry| {
             entry.key == key
                 && entry.max_chars == max_chars
@@ -1001,9 +1033,9 @@ impl PageReader {
         })?;
         let entry = cache.remove(position)?;
         let result = match &entry.validity {
-            Validity::Redirected { chain, expires_at } => {
-                Some((entry.content.clone(), chain.clone(), *expires_at))
-            }
+            Validity::Redirected {
+                chain, expires_at, ..
+            } => Some((entry.content.clone(), chain.clone(), *expires_at)),
             _ => None,
         };
         cache.push_back(entry);
@@ -1016,7 +1048,8 @@ impl PageReader {
         max_chars: usize,
         generation: Option<&Arc<()>>,
     ) -> Option<PageContent> {
-        let mut cache = self.extracted.lock().unwrap_or_else(|p| p.into_inner());
+        let mut extracted = self.lock_extracted();
+        let cache = &mut extracted.entries;
         let position = cache.iter().position(|entry| {
             entry.key == key
                 && entry.max_chars == max_chars
@@ -1046,19 +1079,21 @@ impl PageReader {
         {
             return;
         }
-        let mut cache = self.extracted.lock().unwrap_or_else(|p| p.into_inner());
+        let mut extracted = self.lock_extracted();
         let reusable = match &validity {
             Validity::Generation(generation) => self
                 .page_cache
                 .lookup(&key, true)
                 .is_some_and(|(_, metadata)| Arc::ptr_eq(generation, &metadata.generation)),
-            Validity::Redirected { expires_at, .. } | Validity::External { expires_at } => {
-                Instant::now() < *expires_at
-            }
+            Validity::Redirected {
+                expires_at, epoch, ..
+            } => Instant::now() < *expires_at && *extracted.epoch(&key) == *epoch,
+            Validity::External { expires_at } => Instant::now() < *expires_at,
         };
         if !reusable {
             return;
         }
+        let cache = &mut extracted.entries;
         cache.retain(|entry| entry.key != key || entry.max_chars != max_chars);
         if cache.len() == MAX_EXTRACTED_PAGES {
             cache.pop_front();
@@ -1413,6 +1448,7 @@ impl PageReader {
                 expires_at: self.expiry(Instant::now(), metadata.policy.max_age),
                 fetched_at: page.fetched_at.clone(),
                 generation: Some(metadata.generation),
+                epoch: 0,
             });
         }
 
@@ -1500,11 +1536,14 @@ impl PageReader {
         (stored && can_reuse_extraction).then_some(generation)
     }
 
+    fn lock_extracted(&self) -> MutexGuard<'_, ExtractedPages> {
+        self.extracted.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn remove_extracted(&self, key: &str) {
-        self.extracted
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain(|entry| entry.key != key);
+        let mut extracted = self.lock_extracted();
+        *extracted.epoch(key) += 1;
+        extracted.entries.retain(|entry| entry.key != key);
     }
 
     fn check_cached_body(
@@ -1541,6 +1580,7 @@ impl PageReader {
         cache_key: Option<&str>,
     ) -> Result<Fetched, String> {
         let mut redirects: u16 = 0;
+        let mut epoch = cache_key.map_or(0, |key| *self.lock_extracted().epoch(key));
         let mut chain: Vec<reqwest::Url> = Vec::new();
         let mut combined_policy = CachePolicy::default();
         let mut earliest_expiry: Option<Instant> = None;
@@ -1607,6 +1647,7 @@ impl PageReader {
             {
                 self.page_cache.remove(key);
                 self.remove_extracted(key);
+                epoch += 1;
             }
             if (status.is_success() || status.is_redirection())
                 && policy.is_some_and(|policy| {
@@ -1657,6 +1698,7 @@ impl PageReader {
             expires_at,
             fetched_at,
             generation: None,
+            epoch,
         };
         if response.status() == reqwest::StatusCode::NOT_MODIFIED {
             // A 304 is only a valid answer to the conditional request this
@@ -1973,6 +2015,29 @@ mod tests {
         slow.store(true, Ordering::SeqCst);
         assert_eq!(&*reader.read(&url, 100).await.unwrap().text, "version 1");
         assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn an_extraction_is_stored_only_in_the_epoch_it_was_fetched_in() {
+        let reader = PageReader::new(&crate::settings::Outgoing::default(), &[]).unwrap();
+        let content = PageContent {
+            text: Arc::from("text"),
+            ..PageContent::default()
+        };
+        let store = |epoch| {
+            let validity = Validity::Redirected {
+                chain: Vec::new(),
+                expires_at: Instant::now() + Duration::from_secs(60),
+                epoch,
+            };
+            reader.store_extracted("key".into(), 10, &content, validity);
+            reader.extracted_redirected_page("key", 10).is_some()
+        };
+        let epoch = *reader.lock_extracted().epoch("key");
+        assert!(store(epoch));
+        reader.remove_extracted("key");
+        assert!(!store(epoch));
+        assert!(store(epoch + 1));
     }
 
     #[tokio::test]

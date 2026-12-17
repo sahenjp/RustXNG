@@ -153,7 +153,7 @@ components:
           description: local_first で外部エンジンへ問い合わせたとき true。search_mode と同時に返る。
         evidence:
           $ref: '#/components/schemas/EvidenceBundle'
-          description: include_evidence=1 のときだけ返る、返却した結果の根拠。
+          description: include_evidence=1 のときだけ返る、返却した結果（先頭 128 件まで）の根拠。
         truncated_by_budget:
           type: boolean
           description: max_tokens に収めるため内容を削ったとき true。削っていなければ省略される。
@@ -590,7 +590,7 @@ components:
         max_sources: { type: integer, minimum: 1, maximum: 50, description: レポートの出典数。範囲外は丸める }
         depth: { type: integer, minimum: 1, maximum: 3, description: "1（既定）は検索と本文取得、2 は構造化抽出と追加検索、3 はサイトマップと関連ページ。範囲外は 400" }
         timeout_secs: { type: integer, minimum: 1, description: 全体の期限（秒）。research.deadline が上限 }
-        max_requests: { type: integer, minimum: 1, maximum: 60, description: 検索・ページ取得・サイトマップの合計回数。範囲外は丸める }
+        max_requests: { type: integer, minimum: 1, maximum: 60, description: 検索・ページ取得・サイトマップ・LLM 呼び出しの合計回数。範囲外は丸める }
         max_tokens: { type: integer, minimum: 256, maximum: 64000, description: JSON 全体のトークン上限。範囲外は 400 }
         tokenizer: { type: string, enum: [cl100k_base, o200k_base], description: 既定 cl100k_base }
         include_evidence: { type: boolean, description: 既定は depth 2 以上で true }
@@ -614,7 +614,7 @@ components:
       required: [elapsed_ms, requests_used, max_requests, tokens_used, max_tokens, budget_exhausted]
       properties:
         elapsed_ms: { type: integer, minimum: 0 }
-        requests_used: { type: integer, minimum: 0, description: 開始した検索・ページ取得・サイトマップの数 }
+        requests_used: { type: integer, minimum: 0, description: 開始した検索・ページ取得・サイトマップの数。LLM が有効なら計画と統合の呼び出しも 1 回ずつ数える }
         max_requests: { type: integer, minimum: 0 }
         tokens_used: { type: integer, minimum: 0, description: このレポートの JSON のトークン数 }
         max_tokens: { type: [integer, "null"] }
@@ -720,7 +720,9 @@ paths:
           schema: { type: string, enum: ['0', '1', 'true', 'false', 'on', 'off', 'yes', 'no'] }
           description: |
             1 で JSON に evidence を加える。返却した結果の本文（include_raw_content=1 のとき）か
-            スニペットから、LLM を使わずに引用・独立性・食い違いをまとめる。html/csv/rss では無視するが、どの形式でも未知の値は 400。
+            スニペットから、LLM を使わずに引用・独立性・食い違いをまとめる。対象は先頭 128 件の結果で、
+            それより後の結果は evidence に含まれない。max_tokens で本文を削ったときは、残した本文から
+            作り直す。html/csv/rss では無視するが、どの形式でも未知の値は 400。
         - $ref: '#/components/parameters/Tokenizer'
         - $ref: '#/components/parameters/MaxTokens'
       responses:
@@ -950,7 +952,7 @@ paths:
         - { name: max_sources, in: query, schema: { type: integer, minimum: 1, maximum: 50 } }
         - { name: depth, in: query, schema: { type: integer, minimum: 1, maximum: 3 }, description: "1（既定）は検索と本文取得、2 は構造化抽出と追加検索、3 はサイトマップと関連ページ。範囲外は 400" }
         - { name: timeout_secs, in: query, schema: { type: integer, minimum: 1 }, description: 全体の期限（秒）。research.deadline が上限 }
-        - { name: max_requests, in: query, schema: { type: integer, minimum: 1, maximum: 60 }, description: 検索・ページ取得・サイトマップの合計回数。範囲外は丸める }
+        - { name: max_requests, in: query, schema: { type: integer, minimum: 1, maximum: 60 }, description: 検索・ページ取得・サイトマップ・LLM 呼び出しの合計回数。範囲外は丸める }
         - $ref: '#/components/parameters/Tokenizer'
         - $ref: '#/components/parameters/MaxTokens'
         - { name: include_evidence, in: query, schema: { type: string }, description: "根拠（evidence）を返す。既定は depth 2 以上で有効。0/false/no/off で無効" }

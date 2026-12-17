@@ -666,7 +666,7 @@ class RustXNGClient:
             queries=queries,
         )
         if self._research_uses_post(payload):
-            data = self._request_json("POST", "/research", json_body={"q": q, **payload})
+            data = self._request_json("POST", "/research", json_body={"question": q, **payload})
         else:
             data = self._request_json("GET", "/research", params={"q": q, **payload})
         return ResearchReport.from_dict(data)
@@ -702,7 +702,7 @@ class RustXNGClient:
             queries=queries,
         )
         if self._research_uses_post(payload):
-            response = self._open_stream("POST", "/research", json_body={"q": q, **payload})
+            response = self._open_stream("POST", "/research", json_body={"question": q, **payload})
         else:
             response = self._open_stream("GET", "/research", params={"q": q, **payload})
         with response:

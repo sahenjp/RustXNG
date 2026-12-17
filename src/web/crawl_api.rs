@@ -30,7 +30,8 @@ use super::AppState;
 use super::extract_api::{error, flag_enabled, url_argument};
 use super::limiter::ClientAddr;
 use super::scrape_api::{
-    BudgetedPage, Chunking, PageParts, budgeted_response, fetched_at, is_false, token_budget,
+    BudgetedPage, Chunking, PageParts, PdfContent, budgeted_response, fetched_at, is_false,
+    token_budget,
 };
 use crate::content::ContentChunk;
 use crate::fetch::PageReader;
@@ -599,34 +600,27 @@ async fn fetch_page(
         // A PDF is a leaf: its text fills `markdown` and it has no links to
         // expand, so it never widens the frontier.
         let digest = crate::crawl::body_digest(&bytes);
-        return match crate::fetch::pdf::extract(bytes, usize::MAX).await {
-            Ok(text) => {
-                let truncated = text.chars().count() > max_chars;
-                let markdown = crate::content::truncate(&text, max_chars);
-                PageOutcome {
-                    page: CrawledPage {
-                        url: page_url,
-                        depth,
-                        status: "ok",
-                        fetched_at: Some(fetched_at),
-                        last_modified,
-                        etag,
-                        digest: Some(digest),
-                        redirects: hops,
-                        media_type: Some("pdf"),
-                        chunks: bounds.chunking.map(|chunking| chunking.split(&markdown)),
-                        markdown: Some(markdown),
-                        fingerprint: Some(format!(
-                            "{:016x}",
-                            crate::crawl::content_fingerprint(&text)
-                        )),
-                        truncated,
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                        ..CrawledPage::default()
-                    },
-                    followable: Vec::new(),
-                }
-            }
+        return match PdfContent::extract(bytes, max_chars, bounds.chunking).await {
+            Ok(content) => PageOutcome {
+                page: CrawledPage {
+                    url: page_url,
+                    depth,
+                    status: "ok",
+                    fetched_at: Some(fetched_at),
+                    last_modified,
+                    etag,
+                    digest: Some(digest),
+                    redirects: hops,
+                    media_type: Some("pdf"),
+                    chunks: content.chunks,
+                    markdown: Some(content.markdown),
+                    fingerprint: Some(content.fingerprint),
+                    truncated: content.truncated,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    ..CrawledPage::default()
+                },
+                followable: Vec::new(),
+            },
             Err(reason) => PageOutcome::error(url, depth, &reason, started),
         };
     }

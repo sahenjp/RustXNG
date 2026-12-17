@@ -646,15 +646,19 @@ impl Searcher {
         indexes.local.is_some() || indexes.wiki.is_some()
     }
 
-    /// The mode a request runs in. An instance that is local-only, by setting
-    /// or because it has no external engine, cannot be widened per request.
+    /// Whether this instance must stay off the network: by setting, or because
+    /// it has no external engine.
+    pub fn is_local_only(&self) -> bool {
+        self.settings.search.default_mode() == SearchMode::LocalOnly || self.registry.is_empty()
+    }
+
+    /// The mode a request runs in. A local-only instance cannot be widened per
+    /// request.
     fn effective_mode(&self, request: &SearchRequest) -> SearchMode {
         let configured = self.settings.search.default_mode();
         match request.mode {
             None => configured,
-            Some(_) if configured == SearchMode::LocalOnly || self.registry.is_empty() => {
-                SearchMode::LocalOnly
-            }
+            Some(_) if self.is_local_only() => SearchMode::LocalOnly,
             Some(mode) => mode,
         }
     }

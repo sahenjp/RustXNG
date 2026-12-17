@@ -599,7 +599,7 @@ async fn scrape_extracts_text_from_a_pdf() {
     let (status, json) = get_uri(
         &app,
         &format!(
-            "/scrape?url={}&formats=markdown,links&include_fingerprint=1",
+            "/scrape?url={}&formats=markdown,links,chunks&include_fingerprint=1",
             encoded(&pdf)
         ),
     )
@@ -614,6 +614,9 @@ async fn scrape_extracts_text_from_a_pdf() {
     assert_eq!(json["fingerprint"].as_str().unwrap().len(), 16);
     assert!(json.get("title").is_none(), "{json}");
     assert_eq!(json["media_type"], "pdf", "{json}");
+    assert_eq!(json["chunks"][0]["char_start"], 0, "{json}");
+    let chunk = json["chunks"][0]["text"].as_str().unwrap();
+    assert!(markdown.starts_with(chunk), "{json}");
 }
 
 #[tokio::test]
