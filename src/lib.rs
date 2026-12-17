@@ -27,6 +27,7 @@ pub mod answerers;
 pub mod autocomplete;
 pub mod cache;
 pub mod categories;
+pub mod client;
 pub mod content;
 pub mod crawl;
 pub mod crawler;
