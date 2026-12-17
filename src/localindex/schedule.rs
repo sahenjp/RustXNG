@@ -218,7 +218,7 @@ fn site_of(url: &str) -> Option<String> {
 }
 
 /// What the scheduler remembers about one site.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SiteState {
     /// The interval the plan asked for, in seconds.
     pub interval_seconds: u64,
@@ -233,6 +233,10 @@ pub struct SiteState {
     pub consecutive_failures: u32,
     /// When the next attempt becomes due, in seconds since the Unix epoch.
     pub next_due: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_change_rate: Option<f64>,
 }
 
 impl SiteState {
@@ -243,12 +247,43 @@ impl SiteState {
             last_success: None,
             consecutive_failures: 0,
             next_due: now,
+            adaptive_interval_secs: None,
+            last_change_rate: None,
         }
+    }
+
+    /// Schedules a successful crawl using the fraction of checks that changed.
+    pub fn record_adaptive_success(
+        &mut self,
+        now: u64,
+        base_interval_secs: u64,
+        changed_pages: usize,
+        checked_pages: usize,
+    ) {
+        let base = base_interval_secs.max(1);
+        if self.interval_seconds != base {
+            self.adaptive_interval_secs = None;
+            self.last_change_rate = None;
+        }
+        self.interval_seconds = base;
+        self.last_attempt = Some(now);
+        self.last_success = Some(now);
+        self.consecutive_failures = 0;
+
+        if checked_pages > 0 {
+            let rate = changed_pages.min(checked_pages) as f64 / checked_pages as f64;
+            let min = (base / 2).max(1);
+            let max = base.saturating_mul(4);
+            let interval = (base as f64 / (0.25 + 1.75 * rate)).round() as u64;
+            self.last_change_rate = Some(rate);
+            self.adaptive_interval_secs = Some(interval.clamp(min, max));
+        }
+        self.next_due = now.saturating_add(self.adaptive_interval_secs.unwrap_or(base));
     }
 }
 
 /// Crawl schedule stored inside an index directory.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Schedule {
     version: u32,
     #[serde(default)]
@@ -332,6 +367,8 @@ impl Schedule {
             .or_insert_with(|| SiteState::new(interval_seconds, now));
         if state.interval_seconds != interval_seconds {
             state.interval_seconds = interval_seconds;
+            state.adaptive_interval_secs = None;
+            state.last_change_rate = None;
             let base = state.last_success.or(state.last_attempt).unwrap_or(now);
             state.next_due = base.saturating_add(interval_seconds);
         }
@@ -365,6 +402,8 @@ impl Schedule {
         state.last_attempt = Some(started);
         state.last_success = Some(finished);
         state.consecutive_failures = 0;
+        state.adaptive_interval_secs = None;
+        state.last_change_rate = None;
         state.next_due = finished.saturating_add(interval_seconds);
     }
 
@@ -382,7 +421,11 @@ impl Schedule {
             .sites
             .entry(name.to_string())
             .or_insert_with(|| SiteState::new(interval_seconds, finished));
-        state.interval_seconds = interval_seconds;
+        if state.interval_seconds != interval_seconds {
+            state.interval_seconds = interval_seconds;
+            state.adaptive_interval_secs = None;
+            state.last_change_rate = None;
+        }
         state.last_attempt = Some(started);
         state.consecutive_failures = state.consecutive_failures.saturating_add(1);
         state.next_due =

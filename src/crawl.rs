@@ -2,6 +2,11 @@
 //! canonical links. They live in the library so they can be unit tested; the
 //! network and threading live in `rustxng-index`.
 
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::path::Path;
+
 use scraper::{Html, Selector};
 use url::Url;
 
@@ -256,21 +261,51 @@ pub fn canonical_url(html: &Html, base: &Url) -> Option<String> {
     None
 }
 
-/// One entry of a sitemap or sitemap index.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SitemapUrl {
-    /// The declared address.
-    pub url: String,
-    /// `<lastmod>` of the same `<url>`/`<sitemap>` block, when declared.
-    pub lastmod: Option<String>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeFreq {
+    Always,
+    Hourly,
+    Daily,
+    Weekly,
+    Monthly,
+    Yearly,
+    Never,
 }
 
-/// Parse URL locations from a sitemap or sitemap index.
-///
-/// `<loc>` and `<lastmod>` are paired by their enclosing block so an entry's
-/// declared freshness cannot slide onto a neighbouring URL. A block without a
-/// `<loc>`, a `<loc>` that fails to normalise, and stray tags outside a block
-/// are skipped; the first entry past `limit` ends the document.
+impl ChangeFreq {
+    fn parse(text: &str) -> Option<Self> {
+        Some(match text.to_ascii_lowercase().as_str() {
+            "always" => Self::Always,
+            "hourly" => Self::Hourly,
+            "daily" => Self::Daily,
+            "weekly" => Self::Weekly,
+            "monthly" => Self::Monthly,
+            "yearly" => Self::Yearly,
+            "never" => Self::Never,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SitemapUrl {
+    pub url: String,
+    pub lastmod: Option<String>,
+    pub priority: Option<f32>,
+    pub changefreq: Option<ChangeFreq>,
+}
+
+impl SitemapUrl {
+    pub fn new(url: impl Into<String>, lastmod: Option<String>) -> Self {
+        Self {
+            url: url.into(),
+            lastmod,
+            ..Self::default()
+        }
+    }
+}
+
+/// Parses sitemap entries up to `limit`, ignoring nested extension fields.
 pub fn sitemap_locations(xml: &[u8], limit: usize) -> Result<(bool, Vec<SitemapUrl>), String> {
     use quick_xml::Reader;
     use quick_xml::events::Event;
@@ -278,73 +313,72 @@ pub fn sitemap_locations(xml: &[u8], limit: usize) -> Result<(bool, Vec<SitemapU
     let mut reader = Reader::from_reader(xml);
     let mut index = None;
     let mut urls = Vec::new();
-    // The block being read: `<url>` inside a urlset, `<sitemap>` inside an
-    // index. Holds the loc and lastmod seen so far in it, and the depth the
-    // block opened at so nested `<x:loc>` (image/news entries) stay out.
-    let mut block: Option<(Option<String>, Option<String>)> = None;
-    let mut block_depth = 0usize;
+    let mut entry = None::<SitemapUrl>;
     let mut depth = 0usize;
     loop {
         match reader.read_event().map_err(|error| error.to_string())? {
             Event::Start(element) => {
                 depth += 1;
+                let name = element.local_name();
                 if index.is_none() {
-                    index = match element.local_name().as_ref() {
+                    index = match name.as_ref() {
                         "urlset" => Some(false),
                         "sitemapindex" => Some(true),
                         _ => return Err("not a sitemap document".into()),
                     };
                     continue;
                 }
-                match element.local_name().as_ref() {
-                    "url" if index == Some(false) => {
-                        block = Some((None, None));
-                        block_depth = depth;
+                if depth == 2
+                    && matches!(
+                        (index, name.as_ref()),
+                        (Some(false), "url") | (Some(true), "sitemap")
+                    )
+                {
+                    entry = Some(SitemapUrl::default());
+                }
+                if let Some(entry) = entry.as_mut()
+                    && depth == 3
+                    && matches!(name.as_ref(), "loc" | "lastmod" | "priority" | "changefreq")
+                {
+                    let text = reader
+                        .read_text(element.name())
+                        .map_err(|error| error.to_string())?;
+                    // read_text consumes the closing tag.
+                    depth -= 1;
+                    let text =
+                        quick_xml::escape::unescape(&text).map_err(|error| error.to_string())?;
+                    if text.len() > 8192 {
+                        continue;
                     }
-                    "sitemap" if index == Some(true) => {
-                        block = Some((None, None));
-                        block_depth = depth;
-                    }
-                    "loc" | "lastmod" if block.is_some() && depth == block_depth + 1 => {
-                        // `read_text` consumes the matching end tag, so the
-                        // depth this Start added is balanced here, not by an
-                        // End event the loop would never see.
-                        let text = reader
-                            .read_text(element.name())
-                            .map_err(|error| error.to_string())?;
-                        depth = depth.saturating_sub(1);
-                        let text = quick_xml::escape::unescape(&text)
-                            .map_err(|error| error.to_string())?;
-                        if text.len() > 8192 {
-                            continue;
-                        }
-                        let Some((loc, lastmod)) = block.as_mut() else {
-                            continue;
-                        };
-                        if element.local_name().as_ref() == "loc" {
-                            if let Some(url) = normalize_url(&text) {
-                                *loc = Some(url);
+                    let text = text.trim();
+                    match name.as_ref() {
+                        "loc" => {
+                            if let Some(url) = normalize_url(text) {
+                                entry.url = url;
                             }
-                        } else {
-                            *lastmod = Some(text.trim().to_string());
                         }
+                        "lastmod" => entry.lastmod = Some(text.to_string()),
+                        "priority" => {
+                            entry.priority = text
+                                .parse::<f32>()
+                                .ok()
+                                .filter(|value| value.is_finite())
+                                .map(|value| value.clamp(0.0, 1.0));
+                        }
+                        "changefreq" => entry.changefreq = ChangeFreq::parse(text),
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
-            Event::End(element) => {
-                let name = element.local_name();
-                let closes = (index == Some(false) && name.as_ref() == "url")
-                    || (index == Some(true) && name.as_ref() == "sitemap");
-                if closes {
-                    if let Some((Some(url), lastmod)) = block.take() {
-                        if urls.len() >= limit {
-                            break;
-                        }
-                        urls.push(SitemapUrl { url, lastmod });
-                    } else {
-                        block = None;
+            Event::End(_) => {
+                if depth == 2
+                    && let Some(entry) = entry.take()
+                    && !entry.url.is_empty()
+                {
+                    if urls.len() >= limit {
+                        break;
                     }
+                    urls.push(entry);
                 }
                 depth = depth.saturating_sub(1);
             }
@@ -355,6 +389,68 @@ pub fn sitemap_locations(xml: &[u8], limit: usize) -> Result<(bool, Vec<SitemapU
     index
         .map(|index| (index, urls))
         .ok_or_else(|| "empty sitemap document".into())
+}
+
+/// Resolves sitemap links against the page URL.
+pub fn html_sitemap_links(html: &Html, base: &Url) -> Vec<String> {
+    let Ok(selector) = Selector::parse("link[rel][href]") else {
+        return Vec::new();
+    };
+    html.select(&selector)
+        .filter_map(|element| {
+            let link = element.value();
+            let rel = link.attr("rel")?;
+            if !rel
+                .split_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("sitemap"))
+            {
+                return None;
+            }
+            resolve_sitemap_url(base, link.attr("href")?)
+        })
+        .collect()
+}
+
+/// Lists sitemap candidates in discovery order, with the origin fallback last.
+pub fn candidate_sitemap_urls(
+    seed: &Url,
+    robots_sitemaps: &[String],
+    html_sitemaps: &[String],
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    robots_sitemaps
+        .iter()
+        .chain(html_sitemaps)
+        .map(String::as_str)
+        .chain(std::iter::once("/sitemap.xml"))
+        .filter_map(|href| resolve_sitemap_url(seed, href))
+        .filter(|url| seen.insert(url.clone()))
+        .collect()
+}
+
+fn resolve_sitemap_url(base: &Url, href: &str) -> Option<String> {
+    let href = href.trim();
+    if href.is_empty() {
+        return None;
+    }
+    normalize_url(base.join(href).ok()?.as_str())
+}
+
+/// Sums regular file sizes without following symbolic links.
+pub fn dir_size_bytes(path: &Path) -> io::Result<u64> {
+    let mut pending = vec![path.to_path_buf()];
+    let mut bytes = 0u64;
+    while let Some(path) = pending.pop() {
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.is_file() {
+            bytes = bytes.saturating_add(metadata.len());
+        } else if metadata.is_dir() {
+            for entry in fs::read_dir(path)? {
+                pending.push(entry?.path());
+            }
+        }
+    }
+    Ok(bytes)
 }
 
 /// Two URLs share an origin when scheme, host and port all match. A prefix
@@ -627,10 +723,7 @@ mod tests {
             sitemap_locations(xml, 1).unwrap(),
             (
                 false,
-                vec![SitemapUrl {
-                    url: "https://example.org/p?a=1&b=2".into(),
-                    lastmod: None,
-                }]
+                vec![SitemapUrl::new("https://example.org/p?a=1&b=2", None)]
             )
         );
         assert!(sitemap_locations(xml, 0).unwrap().1.is_empty());
@@ -655,14 +748,8 @@ mod tests {
         assert_eq!(
             urls,
             vec![
-                SitemapUrl {
-                    url: "https://example.org/first".into(),
-                    lastmod: Some("2024-05-01".into()),
-                },
-                SitemapUrl {
-                    url: "https://example.org/second".into(),
-                    lastmod: None,
-                },
+                SitemapUrl::new("https://example.org/first", Some("2024-05-01".into())),
+                SitemapUrl::new("https://example.org/second", None),
             ]
         );
     }
