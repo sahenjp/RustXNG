@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Response, Uri, header};
@@ -395,8 +395,14 @@ async fn test_reader(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let reader =
-        PageReader::new(&Outgoing::default(), &[("example.test".into(), address)]).unwrap();
+    let reader = PageReader::new(
+        &Outgoing::default(),
+        &[
+            ("example.test".into(), address),
+            ("final.test".into(), address),
+        ],
+    )
+    .unwrap();
     (reader, address, server)
 }
 
@@ -458,10 +464,18 @@ async fn page_cache_does_not_reuse_a_body_when_the_redirect_target_changes() {
             }
             match uri.path() {
                 "/jump" => {
+                    assert!(!headers.contains_key(header::IF_NONE_MATCH));
+                    assert!(!headers.contains_key(header::IF_MODIFIED_SINCE));
                     let target = if redirects.fetch_add(1, Ordering::SeqCst) == 0 {
-                        "/target-a"
+                        format!(
+                            "http://{}/target-a",
+                            headers[header::HOST]
+                                .to_str()
+                                .unwrap()
+                                .replace("example.test", "final.test")
+                        )
                     } else {
-                        "/target-b"
+                        "/target-b".to_string()
                     };
                     Response::builder()
                         .status(302)
@@ -472,6 +486,7 @@ async fn page_cache_does_not_reuse_a_body_when_the_redirect_target_changes() {
                 "/target-a" => Response::builder()
                     .header(header::CONTENT_TYPE, "text/html")
                     .header(header::ETAG, "\"v1\"")
+                    .header(header::LAST_MODIFIED, "Thu, 01 Jan 2026 00:00:00 GMT")
                     .body(Body::from(
                         "<html><body><article><p>first target</p></article></body></html>",
                     ))
@@ -495,10 +510,12 @@ async fn page_cache_does_not_reuse_a_body_when_the_redirect_target_changes() {
         &*reader.read(&url, 1000).await.unwrap().text,
         "first target"
     );
+    assert!(reader.page_cache().is_empty());
     assert_eq!(
         &*reader.read(&url, 1000).await.unwrap().text,
         "second target"
     );
+    assert!(reader.page_cache().is_empty());
     server.abort();
 }
 
@@ -615,4 +632,360 @@ async fn cache_never_stores_or_serves_ssrf_rejected_urls() {
         &reqwest::Url::parse("http://127.0.0.1/").unwrap()
     ));
     assert_eq!(reader.page_cache().len(), 0);
+}
+
+#[test]
+fn deeply_nested_content_and_tables_remain_readable() {
+    let prose = "Substantial prose from the deepest division. ".repeat(12);
+    let nested = format!(
+        "<body>{}<p>{prose}</p>{}</body>",
+        "<div>".repeat(5000),
+        "</div>".repeat(5000)
+    );
+    let document = Html::parse_document(&nested);
+    let start = Instant::now();
+    assert_eq!(
+        rustxng::content::main_text_limited(&document, usize::MAX),
+        prose.trim()
+    );
+    assert!(start.elapsed() < Duration::from_secs(3));
+
+    let tables = format!(
+        "<body><main>{}deepest cell{}</main></body>",
+        "<table><tr><td>".repeat(100),
+        "</td></tr></table>".repeat(100)
+    );
+    let markdown = markdown_of(&tables);
+    assert!(markdown.contains("deepest cell"), "{markdown}");
+    assert!(markdown.matches('|').count() <= 8, "{markdown}");
+}
+
+#[test]
+fn tiny_divs_leave_sibling_prose_and_main_roles_keep_article_chrome() {
+    let markdown = markdown_of(
+        "<body><div>Small label</div><p>First sibling paragraph has the real content.</p>         <p>The second sibling paragraph also belongs to the document.</p></body>",
+    );
+    assert!(markdown.contains("First sibling paragraph"));
+    assert!(markdown.contains("second sibling paragraph"));
+    let markdown = markdown_of(
+        r#"<body><div role="main"><header>Article heading</header><aside>Article note</aside>        <p>Article body</p></div><header>Site chrome</header></body>"#,
+    );
+    assert!(markdown.contains("Article heading"));
+    assert!(markdown.contains("Article note"));
+    assert!(!markdown.contains("Site chrome"));
+}
+
+#[test]
+fn chunking_long_lines_keeps_exact_offsets_and_caps() {
+    let tokenizer = Tokenizer::Cl100kBase;
+    let heading = "A long heading with distinct words ".repeat(80);
+    let markdown = format!(
+        "   \n\n# {heading}\n\n{}",
+        "日本語 and some prose. ".repeat(7000)
+    );
+    let chunks = chunk_markdown(&markdown, 64, 0, tokenizer);
+    let heading = heading.trim_end().to_owned();
+    let mut offset = 0;
+    for chunk in &chunks {
+        assert_eq!(chunk.char_start, offset);
+        assert_eq!(chunk.token_count, count_tokens(&chunk.text, tokenizer));
+        assert!(chunk.token_count <= 128);
+        assert_eq!(
+            chunk.heading_path.as_slice(),
+            std::slice::from_ref(&heading)
+        );
+        offset = chunk.char_end;
+    }
+    assert_eq!(offset, markdown.chars().count());
+    assert_eq!(
+        chunks
+            .into_iter()
+            .map(|chunk| chunk.text)
+            .collect::<String>(),
+        markdown
+    );
+
+    let markdown = "  \n\n# Large heading\n\n```\n1 2 3\n```\n\nextra words\n\n⛽𐍈.\n";
+    for tokenizer in [Tokenizer::Cl100kBase, Tokenizer::O200kBase] {
+        for target in [1, 8, 12] {
+            let chunks = chunk_markdown(markdown, target, target - 1, tokenizer);
+            for chunk in chunks {
+                assert_eq!(
+                    chunk.text,
+                    char_slice(markdown, chunk.char_start, chunk.char_end)
+                );
+                assert_eq!(chunk.token_count, count_tokens(&chunk.text, tokenizer));
+                assert!(chunk.token_count <= target * 2, "{chunk:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn fence_runs_and_truncation_preserve_code_structure() {
+    let markdown = markdown_of("<article><pre>before\n``````\nafter</pre></article>");
+    assert!(markdown.starts_with("```````\n"), "{markdown}");
+    assert!(markdown.ends_with("\n```````"), "{markdown}");
+
+    let fenced = "```rust\ncode\n```rust\ninside the code\n```   \n\n# After\n\nmore";
+    let chunks = chunk_markdown(fenced, 14, 0, Tokenizer::Cl100kBase);
+    assert_eq!(chunks[0].kind, ChunkKind::Code, "{chunks:?}");
+    assert!(
+        chunks[0].text.contains("inside the code\n```   "),
+        "{chunks:?}"
+    );
+
+    let open = "```markdown\nthis intentionally has no closing fence";
+    let intact = render_document("text/markdown", open, 100);
+    assert_eq!(intact.markdown, open);
+    assert!(!intact.truncated);
+    let clipped = render_document("text/markdown", open, 30);
+    assert!(clipped.truncated);
+    assert!(clipped.markdown.ends_with("\n```"), "{}", clipped.markdown);
+    assert!(clipped.markdown.chars().count() <= 30);
+
+    let followed = "```text\ncode\n```\n\nA long paragraph keeps going after the fence";
+    let clipped = render_document("text/markdown", followed, 30);
+    assert!(clipped.markdown.contains("\n```\n"), "{}", clipped.markdown);
+}
+
+#[test]
+fn csv_preserves_wider_rows_and_reports_clipping() {
+    let csv = render_document("text/csv", "name,name,name_2\na,b,c,extra\n", 1000);
+    assert_eq!(csv.records[0]["name"], "a");
+    assert_eq!(csv.records[0]["name_2"], "b");
+    assert_eq!(csv.records[0]["name_2_2"], "c");
+    assert_eq!(csv.records[0]["column_4"], "extra");
+    assert!(!csv.truncated);
+
+    let csv = format!(
+        "header\n{}\n{}\n{}",
+        "日".repeat(5000),
+        "field,".repeat(40),
+        "val\n".repeat(201)
+    );
+    let clipped = render_document("text/csv", &csv, 100_000);
+    assert!(clipped.truncated);
+    assert_eq!(clipped.records.len(), 200);
+    assert_eq!(clipped.records[1].as_object().unwrap().len(), 32);
+    assert!(clipped.records[0]["header"].as_str().unwrap().len() <= 4096);
+}
+
+#[test]
+fn xml_entities_atom_href_and_structured_limits_are_preserved() {
+    let entries = r#"<feed><entry><title>A &amp; B &#x65E5; <![CDATA[&amp;]]></title>
+        <link href="https://example.test/a?x=1&amp;y=2"> </link>
+        <link rel="self" href="https://example.test/self"/></entry></feed>"#;
+    let atom = render_document("application/atom+xml", entries, 1000);
+    assert_eq!(atom.records[0]["title"], "A & B 日 &amp;");
+    assert_eq!(atom.records[0]["link"], "https://example.test/a?x=1&y=2");
+
+    let xml = format!(
+        "<rss><channel><item><title>{}</title></item>{}</channel></rss>",
+        "日".repeat(2000),
+        "<item><title>extra</title></item>".repeat(150)
+    );
+    let clipped = render_document("application/rss+xml", &xml, 1000);
+    assert!(clipped.truncated);
+    assert_eq!(clipped.records.len(), 100);
+    assert!(clipped.records[0]["title"].as_str().unwrap().len() <= 4096);
+    assert!(clipped.markdown.chars().count() <= 1000);
+
+    let json = format!(
+        r#"[{{"title":"{}"}},{}{{"title":"last"}}]"#,
+        "日".repeat(2000),
+        r#"{"title":"more"},"#.repeat(210)
+    );
+    let clipped = render_document("application/json", &json, 1000);
+    assert!(clipped.truncated);
+    assert_eq!(clipped.records.len(), 200);
+    assert!(clipped.records[0]["title"].as_str().unwrap().len() <= 4096);
+    assert!(clipped.markdown.chars().count() <= 1000);
+    assert!(clipped.markdown.ends_with("\n```"), "{}", clipped.markdown);
+}
+
+#[test]
+fn tokenizer_enum_variants_can_be_imported_through_mcp() {
+    use rustxng::mcp::PayloadTokenizer::*;
+    assert_eq!(Cl100kBase, Tokenizer::Cl100kBase);
+    assert_eq!(O200kBase, Tokenizer::O200kBase);
+}
+
+#[tokio::test]
+async fn raw_only_media_and_large_cached_bodies_are_rejected_by_readers() {
+    let (reader, address, server) =
+        test_reader(Router::new().fallback(get(|uri: Uri| async move {
+            let (status, media_type, body) = match uri.path() {
+                "/robots.txt" => (404, "text/plain", String::new()),
+                "/raw" => (200, "application/octet-stream", "raw document".into()),
+                _ => (200, "text/plain", "日".repeat(32)),
+            };
+            Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, media_type)
+                .body(Body::from(body))
+                .unwrap()
+        })))
+        .await;
+    let base = format!("http://example.test:{}", address.port());
+    let raw = format!("{base}/raw");
+    assert_eq!(reader.raw(&raw).await.unwrap(), "raw document");
+    assert!(
+        reader
+            .read(&raw, 100)
+            .await
+            .unwrap_err()
+            .contains("not a text page")
+    );
+    let text = format!("{base}/text");
+    let page = reader.read(&text, 8).await.unwrap();
+    assert!(page.source_truncated);
+    assert_eq!(&*page.text, "日日日日日日日…");
+    let small = reader.clone().with_max_body_bytes(80);
+    assert!(
+        small
+            .read(&text, 100)
+            .await
+            .unwrap_err()
+            .contains("decoded body limit")
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn forbidden_revalidation_and_replacement_evict_the_cached_page() {
+    for (status, directive) in [
+        (304, "no-store"),
+        (304, "private"),
+        (200, "no-store"),
+        (200, "private"),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let app = Router::new().fallback(get(move |uri: Uri, headers: HeaderMap| {
+            let count = count.clone();
+            async move {
+                if uri.path() == "/robots.txt" {
+                    return Response::builder().status(404).body(Body::empty()).unwrap();
+                }
+                match count.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        assert!(!headers.contains_key(header::IF_NONE_MATCH));
+                        Response::builder()
+                            .header(header::CONTENT_TYPE, "text/plain")
+                            .header(header::CACHE_CONTROL, "max-age=0")
+                            .header(header::ETAG, "\"old\"")
+                            .body(Body::from("first"))
+                            .unwrap()
+                    }
+                    1 => {
+                        assert_eq!(headers[header::IF_NONE_MATCH], "\"old\"");
+                        Response::builder()
+                            .status(status)
+                            .header(header::CONTENT_TYPE, "text/plain")
+                            .header(header::CACHE_CONTROL, directive)
+                            .body(if status == 304 {
+                                Body::empty()
+                            } else {
+                                Body::from("replacement")
+                            })
+                            .unwrap()
+                    }
+                    _ => {
+                        assert!(!headers.contains_key(header::IF_NONE_MATCH));
+                        Response::builder()
+                            .header(header::CONTENT_TYPE, "text/plain")
+                            .body(Body::from("unconditional"))
+                            .unwrap()
+                    }
+                }
+            }
+        }));
+        let (reader, address, server) = test_reader(app).await;
+        let url = format!("http://example.test:{}/page", address.port());
+        assert_eq!(&*reader.read(&url, 100).await.unwrap().text, "first");
+        let expected = if status == 304 {
+            "first"
+        } else {
+            "replacement"
+        };
+        assert_eq!(&*reader.read(&url, 100).await.unwrap().text, expected);
+        assert!(reader.page_cache().is_empty(), "{status} {directive}");
+        assert_eq!(
+            &*reader.read(&url, 100).await.unwrap().text,
+            "unconditional"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn renewed_304_metadata_is_returned_and_controls_freshness() {
+    use rustxng::fetch::{AcceptLanguage, ConditionalHeaders, ServedBody};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let app = Router::new().fallback(get(move |uri: Uri, headers: HeaderMap| {
+        let count = count.clone();
+        async move {
+            if uri.path() == "/robots.txt" {
+                return Response::builder().status(404).body(Body::empty()).unwrap();
+            }
+            let call = count.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                return Response::builder()
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .header(header::CACHE_CONTROL, "max-age=0")
+                    .header(header::ETAG, "\"v1\"")
+                    .body(Body::from("body"))
+                    .unwrap();
+            }
+            assert_eq!(headers[header::IF_NONE_MATCH], format!("\"v{}\"", call));
+            let mut reply = Response::builder()
+                .status(304)
+                .header(header::ETAG, format!("\"v{}\"", call + 1))
+                .header(header::LAST_MODIFIED, "Fri, 02 Jan 2026 00:00:00 GMT");
+            if call == 1 {
+                reply = reply.header(header::CACHE_CONTROL, "max-age=\"0\"");
+            } else if call == 3 {
+                reply = reply.header(header::CACHE_CONTROL, "max-age=60");
+            }
+            reply.body(Body::empty()).unwrap()
+        }
+    }));
+    let (reader, address, server) = test_reader(app).await;
+    let url = format!("http://example.test:{}/page", address.port());
+    let key = PageCache::key(&reqwest::Url::parse(&url).unwrap(), None);
+    assert_eq!(&*reader.read(&url, 100).await.unwrap().text, "body");
+    let initial = reader.page_cache().get_stale(&key).unwrap();
+    for version in 2..=4 {
+        let (body, _, _) = reader
+            .served_resolved(&url, &AcceptLanguage::default(), &ConditionalHeaders::NONE)
+            .await
+            .unwrap();
+        let ServedBody::Markup {
+            etag,
+            last_modified,
+            body,
+            ..
+        } = body
+        else {
+            panic!("expected the revalidated body");
+        };
+        assert_eq!(body, "body");
+        assert_eq!(etag, Some(format!("\"v{version}\"")));
+        assert_eq!(
+            last_modified.as_deref(),
+            Some("Fri, 02 Jan 2026 00:00:00 GMT")
+        );
+        assert_ne!(
+            reader.page_cache().get_stale(&key).unwrap().fetched_at,
+            initial.fetched_at
+        );
+        assert_eq!(reader.page_cache().get(&key).is_some(), version == 4);
+    }
+    reader.read(&url, 100).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    server.abort();
 }

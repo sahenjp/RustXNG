@@ -2,7 +2,7 @@
 //! SSRF-isolated page response cache, separate from the engine HTTP cache.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -21,10 +21,10 @@ pub enum ServedPageBody {
 }
 
 impl ServedPageBody {
-    fn len(&self) -> usize {
+    fn capacity(&self) -> usize {
         match self {
-            Self::Text(text) => text.len(),
-            Self::Pdf(bytes) => bytes.len(),
+            Self::Text(text) => text.capacity(),
+            Self::Pdf(bytes) => bytes.capacity(),
         }
     }
 }
@@ -45,28 +45,68 @@ pub struct ServedPage {
 
 impl ServedPage {
     fn cache_bytes(&self) -> usize {
-        self.body.len()
-            + self.media_type.len()
-            + self.final_url.len()
-            + self.fetched_at.len()
-            + self.etag.as_deref().map_or(0, str::len)
-            + self.last_modified.as_deref().map_or(0, str::len)
-            + self.x_robots_tag.as_deref().map_or(0, str::len)
-            + self.link_header.as_deref().map_or(0, str::len)
+        self.body.capacity()
+            + self.media_type.capacity()
+            + self.final_url.capacity()
+            + self.fetched_at.capacity()
+            + self.etag.as_ref().map_or(0, String::capacity)
+            + self.last_modified.as_ref().map_or(0, String::capacity)
+            + self.x_robots_tag.as_ref().map_or(0, String::capacity)
+            + self.link_header.as_ref().map_or(0, String::capacity)
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CachePolicy {
+    pub(crate) prohibited: bool,
+    pub(crate) max_age: Option<Duration>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CacheMetadata {
+    pub(crate) policy: CachePolicy,
+    pub(crate) body_bytes: usize,
+    pub(crate) generation: Arc<()>,
+}
+
 struct Entry {
-    page: ServedPage,
+    page: Arc<ServedPage>,
+    metadata: CacheMetadata,
     saved: Instant,
     bytes: usize,
 }
 
+type CacheKey = Arc<str>;
+type RequestLock = tokio::sync::Mutex<()>;
+type Inflight = Mutex<HashMap<CacheKey, Weak<RequestLock>>>;
+
 struct Inner {
-    entries: HashMap<String, Entry>,
-    lru: VecDeque<String>,
+    entries: HashMap<CacheKey, Entry>,
+    lru: VecDeque<CacheKey>,
     bytes: usize,
     ttl: Duration,
+}
+
+pub(crate) struct FetchGuard {
+    _lock: OwnedMutexGuard<()>,
+    _registration: FetchRegistration,
+}
+
+struct FetchRegistration {
+    key: CacheKey,
+    requests: Arc<Inflight>,
+}
+
+impl Drop for FetchRegistration {
+    fn drop(&mut self) {
+        let mut requests = self.requests.lock().unwrap_or_else(|p| p.into_inner());
+        if requests
+            .get(&self.key)
+            .is_some_and(|lock| lock.strong_count() == 0)
+        {
+            requests.remove(&self.key);
+        }
+    }
 }
 
 /// Byte-bounded LRU cache for validated page responses.
@@ -78,7 +118,7 @@ struct Inner {
 pub struct PageCache {
     inner: Arc<Mutex<Inner>>,
     max_bytes: usize,
-    inflight: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    inflight: Arc<Inflight>,
 }
 
 impl Default for PageCache {
@@ -122,67 +162,111 @@ impl PageCache {
         self.lock().ttl = ttl;
     }
 
-    /// A fresh entry; stale entries remain available only for revalidation.
+    /// Returns a fresh entry, subject to the origin and local lifetimes.
     pub fn get(&self, key: &str) -> Option<ServedPage> {
-        let mut inner = self.lock();
-        let ttl = inner.ttl;
-        let fresh = inner
-            .entries
-            .get(key)
-            .filter(|entry| entry.saved.elapsed() < ttl)?;
-        let page = fresh.page.clone();
-        Self::touch_locked(&mut inner, key);
-        Some(page)
+        self.lookup(key, true).map(|(page, _)| (*page).clone())
     }
 
-    /// An entry regardless of freshness, for conditional revalidation.
+    /// Returns an entry regardless of freshness, for conditional revalidation.
     pub fn get_stale(&self, key: &str) -> Option<ServedPage> {
+        self.lookup(key, false).map(|(page, _)| (*page).clone())
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        key: &str,
+        fresh: bool,
+    ) -> Option<(Arc<ServedPage>, CacheMetadata)> {
         let mut inner = self.lock();
-        let page = inner.entries.get(key)?.page.clone();
-        Self::touch_locked(&mut inner, key);
-        Some(page)
+        let (key, entry) = inner.entries.get_key_value(key)?;
+        let ttl = entry
+            .metadata
+            .policy
+            .max_age
+            .map_or(inner.ttl, |age| age.min(inner.ttl));
+        if fresh && entry.saved.elapsed() >= ttl {
+            return None;
+        }
+        let key = Arc::clone(key);
+        let result = (Arc::clone(&entry.page), entry.metadata.clone());
+        inner.lru.retain(|candidate| candidate != &key);
+        inner.lru.push_back(key);
+        Some(result)
     }
 
     pub fn insert(&self, key: &str, page: ServedPage) {
-        let bytes = page.cache_bytes();
-        if bytes > self.max_bytes {
-            return;
+        let body_bytes = match &page.body {
+            ServedPageBody::Text(text) => text.len(),
+            ServedPageBody::Pdf(bytes) => bytes.len(),
+        };
+        self.store(
+            key,
+            page,
+            CacheMetadata {
+                policy: CachePolicy::default(),
+                body_bytes,
+                generation: Arc::new(()),
+            },
+        );
+    }
+
+    pub(crate) fn store(&self, key: &str, page: ServedPage, metadata: CacheMetadata) -> bool {
+        let key = self.shared_key(key);
+        self.store_locked(&mut self.lock(), key, page, metadata)
+    }
+
+    fn store_locked(
+        &self,
+        inner: &mut Inner,
+        key: CacheKey,
+        page: ServedPage,
+        metadata: CacheMetadata,
+    ) -> bool {
+        let bytes = page.cache_bytes()
+            + key.len()
+            + size_of::<ServedPage>()
+            + size_of::<Entry>()
+            + 3 * size_of::<CacheKey>()
+            + 6 * size_of::<usize>();
+        Self::remove_locked(inner, &key);
+        if bytes > self.max_bytes || page.redirect_hops != 0 || metadata.policy.prohibited {
+            return false;
         }
-        let mut inner = self.lock();
-        Self::remove_locked(&mut inner, key);
         inner.entries.insert(
-            key.to_string(),
+            Arc::clone(&key),
             Entry {
-                page,
+                page: Arc::new(page),
+                metadata,
                 saved: Instant::now(),
                 bytes,
             },
         );
-        inner.lru.push_back(key.to_string());
+        inner.lru.push_back(key);
         inner.bytes += bytes;
-        Self::enforce_budget_locked(&mut inner, self.max_bytes);
+        Self::enforce_budget_locked(inner, self.max_bytes);
+        true
+    }
+
+    pub(crate) fn remove(&self, key: &str) {
+        Self::remove_locked(&mut self.lock(), key);
     }
 
     /// Refreshes freshness after a validated 304 and adopts renewed validators.
     pub fn refresh(&self, key: &str, etag: Option<&str>, last_modified: Option<&str>) -> bool {
         let mut inner = self.lock();
-        let Some(entry) = inner.entries.get_mut(key) else {
+        let Some((key, entry)) = inner.entries.get_key_value(key) else {
             return false;
         };
+        let key = Arc::clone(key);
+        let metadata = entry.metadata.clone();
+        let mut page = (*entry.page).clone();
         if let Some(etag) = etag {
-            entry.page.etag = Some(etag.to_string());
+            page.etag = Some(etag.to_string());
         }
         if let Some(last_modified) = last_modified {
-            entry.page.last_modified = Some(last_modified.to_string());
+            page.last_modified = Some(last_modified.to_string());
         }
-        let old_bytes = entry.bytes;
-        let bytes = entry.page.cache_bytes();
-        entry.bytes = bytes;
-        entry.saved = Instant::now();
-        inner.bytes = inner.bytes.saturating_sub(old_bytes) + bytes;
-        Self::touch_locked(&mut inner, key);
-        Self::enforce_budget_locked(&mut inner, self.max_bytes);
-        inner.entries.contains_key(key)
+        self.store_locked(&mut inner, key, page, metadata)
     }
 
     pub fn len(&self) -> usize {
@@ -204,37 +288,59 @@ impl PageCache {
         inner.bytes = 0;
     }
 
-    /// Serializes concurrent fetches of one key. The map is bounded rather
-    /// than removed on completion so a timed-out waiter cannot leak counters.
-    pub(crate) async fn inflight(&self, key: &str) -> OwnedMutexGuard<()> {
-        const MAX_INFLIGHT_KEYS: usize = 1024;
-        let mutex = {
-            let mut inflight = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
-            if inflight.len() >= MAX_INFLIGHT_KEYS && !inflight.contains_key(key) {
-                inflight.retain(|_, mutex| Arc::strong_count(mutex) > 1);
-            }
-            Arc::clone(
-                inflight
-                    .entry(key.to_string())
-                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    /// Serializes concurrent fetches of one key.
+    pub(crate) async fn inflight(&self, key: &str) -> FetchGuard {
+        let (registration, mutex) = {
+            let mut requests = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+            let key = requests
+                .get_key_value(key)
+                .map(|(key, _)| Arc::clone(key))
+                .or_else(|| self.cached_key(key))
+                .unwrap_or_else(|| Arc::from(key));
+            let request = requests.entry(Arc::clone(&key)).or_default();
+            let mutex = request.upgrade().unwrap_or_else(|| {
+                let mutex = Arc::new(RequestLock::new(()));
+                *request = Arc::downgrade(&mutex);
+                mutex
+            });
+            (
+                FetchRegistration {
+                    key,
+                    requests: Arc::clone(&self.inflight),
+                },
+                mutex,
             )
         };
-        mutex.lock_owned().await
+        let lock = mutex.lock_owned().await;
+        FetchGuard {
+            _lock: lock,
+            _registration: registration,
+        }
+    }
+
+    fn cached_key(&self, key: &str) -> Option<CacheKey> {
+        self.lock()
+            .entries
+            .get_key_value(key)
+            .map(|(key, _)| Arc::clone(key))
+    }
+
+    fn shared_key(&self, key: &str) -> CacheKey {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_key_value(key)
+            .map(|(key, _)| Arc::clone(key))
+            .or_else(|| self.cached_key(key))
+            .unwrap_or_else(|| Arc::from(key))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn touch_locked(inner: &mut Inner, key: &str) {
-        if let Some(position) = inner.lru.iter().position(|candidate| candidate == key) {
-            inner.lru.remove(position);
-        }
-        inner.lru.push_back(key.to_string());
-    }
-
     fn enforce_budget_locked(inner: &mut Inner, max_bytes: usize) {
-        while inner.bytes > max_bytes {
+        while inner.bytes > max_bytes || inner.entries.len() > 1024 {
             let Some(oldest) = inner.lru.pop_front() else {
                 break;
             };
@@ -248,7 +354,7 @@ impl PageCache {
         if let Some(entry) = inner.entries.remove(key) {
             inner.bytes = inner.bytes.saturating_sub(entry.bytes);
         }
-        inner.lru.retain(|candidate| candidate != key);
+        inner.lru.retain(|candidate| &**candidate != key);
     }
 }
 
@@ -308,8 +414,33 @@ mod tests {
     }
 
     #[test]
+    fn entry_budget_charges_keys_and_discards_oversized_replacements() {
+        let cache = PageCache::new(2048, Duration::from_secs(60));
+        cache.insert("key", page("original"));
+        assert!(cache.get("key").is_some());
+        let bytes = cache.bytes();
+        cache.insert("key", page(&"x".repeat(2048)));
+        assert!(cache.get_stale("key").is_none());
+        cache.insert(&"x".repeat(1000), page("original"));
+        assert!(cache.bytes() >= bytes + 997);
+        cache.insert(&"y".repeat(3000), page(""));
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn entry_count_stays_bounded_even_for_empty_bodies() {
+        let cache = PageCache::new(DEFAULT_MAX_BYTES, DEFAULT_TTL);
+        for index in 0..1100 {
+            cache.insert(&index.to_string(), page(""));
+        }
+        assert_eq!(cache.len(), 1024);
+        assert!(cache.get("0").is_none());
+        assert!(cache.get("1099").is_some());
+    }
+
+    #[test]
     fn eviction_stays_within_the_byte_budget() {
-        let cache = PageCache::new(180, Duration::from_secs(60));
+        let cache = PageCache::new(500, Duration::from_secs(60));
         cache.insert("one", page(&"a".repeat(50)));
         cache.insert("two", page(&"b".repeat(50)));
         assert!(cache.bytes() <= cache.max_bytes());
