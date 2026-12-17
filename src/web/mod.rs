@@ -13,6 +13,7 @@ pub mod image_proxy;
 pub mod limiter;
 pub mod mcp_http;
 pub mod preferences;
+pub mod research_api;
 pub mod scrape_api;
 #[cfg(test)]
 mod ssrf_tests;
@@ -99,7 +100,10 @@ pub fn router(state: AppState) -> Router {
         .route("/metrics", get(handlers::metrics))
         .route("/image_proxy", get(image_proxy::handler))
         .route("/favicon_proxy", get(favicons::handler))
-        .route("/research", get(handlers::research))
+        .route(
+            "/research",
+            get(handlers::research).post(research_api::research_post),
+        )
         .route("/map", get(extract_api::map))
         .route("/extract", get(extract_api::extract))
         .route("/crawl", get(crawl_api::crawl))
@@ -162,7 +166,7 @@ async fn format_extractor_errors(
             .any(|(name, value)| name == "format" && value == "json")
             || matches!(
                 request.uri().path(),
-                "/scrape" | "/crawl" | "/map" | "/extract"
+                "/scrape" | "/crawl" | "/map" | "/extract" | "/research"
             );
     let response = next.run(request).await;
     if !wants_json {
