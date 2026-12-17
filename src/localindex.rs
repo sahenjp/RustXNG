@@ -1,25 +1,39 @@
 //! Local BM25 retrieval over crawled pages and imported Wikipedia articles.
 //! Word tokens support space-separated text; character bigrams support CJK.
 
+pub mod maintenance;
 mod mixed_script;
+mod query;
 pub mod schedule;
+pub mod schema;
+pub mod tokenizer;
+pub mod vector;
 
-use std::path::Path;
+use std::ops::Bound;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use tantivy::collector::{DocSetCollector, TopDocs};
 use tantivy::directory::MmapDirectory;
 use tantivy::indexer::UserOperation;
 use tantivy::query::{
-    AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, Occur, Query, QueryParser, RegexQuery,
-    TermQuery,
+    AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, Occur, PhraseQuery, Query, QueryParser,
+    RangeQuery, RegexQuery, TermQuery,
 };
-use tantivy::schema::{
-    Field, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
+use tantivy::schema::{Field, IndexRecordOption, Value};
+use tantivy::{
+    DocId, Index, IndexReader, IndexWriter, ReloadPolicy, Score, SegmentReader, TantivyDocument,
+    Term, doc,
 };
-use tantivy::tokenizer::{LowerCaser, NgramTokenizer, TextAnalyzer};
-use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Term, doc};
+
+pub use maintenance::{BackupManifest, CompactReport, MigrateReport, RestoreReport, VerifyReport};
+pub use schema::{IndexMeta, MIN_SCHEMA_VERSION, SCHEMA_VERSION};
+pub use vector::VectorStore;
+
+use schema::{Fields, FieldsV4, INDEXED_AT, build_schema, domain_suffixes, url_words};
 
 /// One page ready to be indexed.
+#[derive(Debug, Clone, Copy)]
 pub struct Page<'a> {
     pub url: &'a str,
     pub title: &'a str,
@@ -50,84 +64,44 @@ const TITLE_BOOST: f32 = 3.0;
 const URL_BOOST: f32 = 1.5;
 /// Extra weight for pages that contain the whole query as a phrase.
 const PHRASE_BOOST: f32 = 2.0;
+/// Weight of a contiguous CJK term against its separate bigrams.
+const CJK_PROXIMITY_BOOST: f32 = 0.5;
 /// Longest stored snippet, in characters.
 const SNIPPET_CHARS: usize = 300;
 pub(crate) const MAX_SEARCH_WINDOW: usize = 10_000;
-/// Bumped whenever the schema changes; an older index must be rebuilt.
-///
-/// 3 added `indexed_at`, the time each document was indexed.
-pub const SCHEMA_VERSION: u32 = 3;
-/// Seconds since the Unix epoch when a document was written.
-const INDEXED_AT: &str = "indexed_at";
-
-/// A name for the CJK tokenizer, registered once per index.
-const BIGRAM: &str = "bigram";
-
-/// Fields of the schema, kept together so the searcher can address them.
-struct Fields {
-    url: Field,
-    title: Field,
-    body: Field,
-    title_ja: Field,
-    body_ja: Field,
-    lang: Field,
-    url_text: Field,
-    snippet: Field,
-    indexed_at: Field,
-}
+/// Memory shared by the indexing threads.
+const WRITER_MEMORY_BYTES: usize = 256_000_000;
+/// Largest share a freshly indexed page gains when recency matters.
+const RECENCY_BOOST: f32 = 0.15;
+/// Age at which half of the recency boost is gone.
+const RECENCY_HALF_DAYS: f32 = 30.0;
 
 /// An opened local index.
 pub struct LocalIndex {
+    path: PathBuf,
     index: Index,
     reader: IndexReader,
     fields: Fields,
-    /// Present only for the process that writes the index.
-    writer: Option<std::sync::Mutex<IndexWriter>>,
+    /// Present only for the process that writes the index. Compaction takes
+    /// the writer out while it waits for running merges.
+    writer: Option<Mutex<Option<IndexWriter>>>,
+    vectors: Mutex<Option<vector::CachedVectors>>,
 }
 
-fn build_schema() -> Schema {
-    let mut builder = Schema::builder();
-    // The plain tokenizer for space-separated languages.
-    let plain = TextOptions::default().set_indexing_options(
-        TextFieldIndexing::default()
-            .set_tokenizer("default")
-            .set_index_option(IndexRecordOption::WithFreqsAndPositions),
-    );
-    let plain_url = TextOptions::default().set_indexing_options(
-        TextFieldIndexing::default()
-            .set_tokenizer("default")
-            .set_index_option(IndexRecordOption::WithFreqs),
-    );
-    // Bigrams for languages without spaces.
-    let ngram = TextOptions::default().set_indexing_options(
-        TextFieldIndexing::default()
-            .set_tokenizer(BIGRAM)
-            .set_index_option(IndexRecordOption::WithFreqsAndPositions),
-    );
-    builder.add_text_field("url", STRING | STORED);
-    builder.add_text_field("title", plain.clone() | STORED);
-    builder.add_text_field("body", plain);
-    builder.add_text_field("title_ja", ngram.clone() | STORED);
-    builder.add_text_field("body_ja", ngram);
-    builder.add_text_field("lang", STRING | STORED);
-    // The words of the host and path, so navigational queries ("tokio
-    // tutorial") match pages whose URL says so.
-    builder.add_text_field("url_text", plain_url);
-    builder.add_text_field("snippet", STORED);
-    // Not indexed: only read back when a crawl asks how old a page is.
-    builder.add_u64_field(INDEXED_AT, STORED);
-    builder.build()
-}
-
-/// The text for the bigram fields: only pages that contain Japanese or Chinese
-/// get bigrams. Every letter pair of an English page would otherwise be
-/// indexed for queries it can never answer, which doubles the index.
-fn cjk_only(text: &str) -> String {
-    if has_cjk(text) {
-        text.to_string()
-    } else {
-        String::new()
-    }
+/// Restrictions and preferences of one search.
+#[derive(Debug, Clone, Default)]
+pub struct SearchOptions<'a> {
+    /// Window of the ranking to return.
+    pub range: std::ops::Range<usize>,
+    pub include_domains: &'a [String],
+    pub exclude_domains: &'a [String],
+    /// Accept pages that hold only one of the content words.
+    pub loose: bool,
+    /// Slightly prefer pages indexed recently. Schema 3 ignores this.
+    pub prefer_recent: bool,
+    /// Only pages indexed at or after this time, in seconds since the Unix
+    /// epoch. An error on schema 3, which cannot filter by time.
+    pub indexed_after: Option<u64>,
 }
 
 /// True when the text contains Japanese or Chinese characters.
@@ -135,17 +109,10 @@ pub fn has_cjk(text: &str) -> bool {
     text.chars().any(is_cjk)
 }
 
-/// The host and path of a URL as plain words ("docs.rs/tokio/latest" becomes
-/// "docs rs tokio latest"); the default tokenizer splits on punctuation.
-fn url_words(url: &str) -> String {
-    match url::Url::parse(url) {
-        Ok(parsed) => format!(
-            "{} {}",
-            parsed.host_str().unwrap_or(""),
-            parsed.path().replace(['/', '-', '_', '.'], " ")
-        ),
-        Err(_) => url.to_string(),
-    }
+fn new_writer(index: &Index) -> Result<IndexWriter, String> {
+    index
+        .writer(WRITER_MEMORY_BYTES)
+        .map_err(|error| format!("writer: {error}"))
 }
 
 impl LocalIndex {
@@ -178,68 +145,38 @@ impl LocalIndex {
         } else {
             Index::open(directory).map_err(|error| format!("open index at {path:?}: {error}"))?
         };
-        let tokenizer = TextAnalyzer::builder(
-            NgramTokenizer::new(2, 2, false).map_err(|error| error.to_string())?,
-        )
-        .filter(LowerCaser)
-        .build();
-        index.tokenizers().register(BIGRAM, tokenizer);
+        tokenizer::register(index.tokenizers())?;
+        let fields = Fields::resolve(&index.schema()).map_err(|error| {
+            format!("the index at {path:?} was {error}; rebuild it with `rustxng-index crawl`")
+        })?;
+        let meta = IndexMeta::load(path)?;
+        if let Some(meta) = &meta {
+            meta.check(fields.version())
+                .map_err(|error| format!("open index at {path:?}: {error}"))?;
+        }
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::OnCommitWithDelay)
             .try_into()
             .map_err(|error| format!("reader: {error}"))?;
-        let writer = if writable {
-            Some(
-                index
-                    .writer(256_000_000)
-                    .map_err(|error| format!("writer: {error}"))?,
-            )
-        } else {
-            None
-        };
-        let schema = index.schema();
-        if schema.get_field("snippet").is_err()
-            || schema.get_field("url_text").is_err()
-            || schema.get_field(INDEXED_AT).is_err()
-        {
-            return Err(format!(
-                "the index at {path:?} was built by an older version (schema < {SCHEMA_VERSION}); rebuild it with `rustxng-index crawl`"
-            ));
+        let writer = writable.then(|| new_writer(&index)).transpose()?;
+        // Also repairs an index whose creation stopped before this file.
+        if writable && meta.is_none() && fields.v4.is_some() {
+            IndexMeta::current(&index, indexed_now()).save(path)?;
         }
-        let fields = Fields {
-            url: schema.get_field("url").map_err(|error| error.to_string())?,
-            title: schema
-                .get_field("title")
-                .map_err(|error| error.to_string())?,
-            body: schema
-                .get_field("body")
-                .map_err(|error| error.to_string())?,
-            title_ja: schema
-                .get_field("title_ja")
-                .map_err(|error| error.to_string())?,
-            body_ja: schema
-                .get_field("body_ja")
-                .map_err(|error| error.to_string())?,
-            lang: schema
-                .get_field("lang")
-                .map_err(|error| error.to_string())?,
-            url_text: schema
-                .get_field("url_text")
-                .map_err(|error| error.to_string())?,
-            snippet: schema
-                .get_field("snippet")
-                .map_err(|error| error.to_string())?,
-            indexed_at: schema
-                .get_field(INDEXED_AT)
-                .map_err(|error| error.to_string())?,
-        };
         Ok(Self {
+            path: path.to_path_buf(),
             index,
             reader,
             fields,
-            writer: writer.map(std::sync::Mutex::new),
+            writer: writer.map(|writer| Mutex::new(Some(writer))),
+            vectors: Mutex::new(None),
         })
+    }
+
+    /// Schema version of the opened index.
+    pub fn schema_version(&self) -> u32 {
+        self.fields.version()
     }
 
     /// Number of indexed documents.
@@ -267,6 +204,21 @@ impl LocalIndex {
             .and_then(|value| value.as_u64()))
     }
 
+    /// Fingerprint of the indexed title and body, see
+    /// [`content_hash`](schema::content_hash).
+    ///
+    /// None for an unknown URL and on schema 3.
+    pub fn content_hash(&self, url: &str) -> Result<Option<u64>, String> {
+        let Some(v4) = self.fields.v4 else {
+            return Ok(None);
+        };
+        Ok(self.stored_document(url)?.and_then(|document| {
+            document
+                .get_first(v4.content_hash)
+                .and_then(|value| value.as_u64())
+        }))
+    }
+
     /// Every indexed URL, sorted. Used by a crawl's deletion pass.
     pub fn urls(&self) -> Result<Vec<String>, String> {
         let searcher = self.reader.searcher();
@@ -275,7 +227,7 @@ impl LocalIndex {
             .map_err(|error| format!("list documents: {error}"))?;
         let mut urls = Vec::with_capacity(addresses.len());
         for address in addresses {
-            let document: tantivy::TantivyDocument = searcher
+            let document: TantivyDocument = searcher
                 .doc(address)
                 .map_err(|error| format!("doc: {error}"))?;
             let url = document
@@ -291,7 +243,7 @@ impl LocalIndex {
     }
 
     /// The stored document of one URL, if the index holds it.
-    fn stored_document(&self, url: &str) -> Result<Option<tantivy::TantivyDocument>, String> {
+    fn stored_document(&self, url: &str) -> Result<Option<TantivyDocument>, String> {
         let searcher = self.reader.searcher();
         let query = TermQuery::new(
             Term::from_field_text(self.fields.url, url),
@@ -317,53 +269,104 @@ impl LocalIndex {
     /// Add a page with a given index time. Tests pin the stamp; production
     /// goes through [`add`](Self::add).
     fn add_at(&self, page: &Page<'_>, indexed_at: u64) -> Result<(), String> {
-        let writer = self.writer.as_ref().ok_or("index opened read-only")?;
-        let writer = writer.lock().map_err(|_| "writer poisoned")?;
         let snippet = if page.snippet.is_empty() {
             crate::crawl::snippet(page.body, SNIPPET_CHARS)
         } else {
             page.snippet.to_string()
         };
-        let document = doc!(
+        let mut document = doc!(
             self.fields.url_text => url_words(page.url),
             self.fields.snippet => snippet,
             self.fields.url => page.url.to_string(),
             self.fields.title => page.title.to_string(),
             self.fields.body => page.body.to_string(),
-            self.fields.title_ja => cjk_only(page.title),
-            self.fields.body_ja => cjk_only(page.body),
             self.fields.lang => page.lang.to_string(),
             self.fields.indexed_at => indexed_at,
         );
-        writer
-            .run([
-                UserOperation::Delete(Term::from_field_text(self.fields.url, page.url)),
-                UserOperation::Add(document),
-            ])
-            .map_err(|error| format!("replace document: {error}"))?;
+        // Schema 3 would index every letter pair of an English page, which
+        // doubles the index for queries it can never answer.
+        for (field, text) in [
+            (self.fields.title_ja, page.title),
+            (self.fields.body_ja, page.body),
+        ] {
+            if self.uses_bigrams(text) {
+                document.add_text(field, text);
+            }
+        }
+        if let Some(v4) = self.fields.v4 {
+            for domain in domain_suffixes(page.url) {
+                document.add_text(v4.domains, domain);
+            }
+            document.add_u64(v4.content_hash, schema::content_hash(page.title, page.body));
+        }
+        self.with_writer(|writer| {
+            writer
+                .run([
+                    UserOperation::Delete(Term::from_field_text(self.fields.url, page.url)),
+                    UserOperation::Add(document),
+                ])
+                .map_err(|error| format!("replace document: {error}"))
+        })?;
         Ok(())
+    }
+
+    fn with_writer<T>(
+        &self,
+        operation: impl FnOnce(&mut IndexWriter) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let writer = self.writer.as_ref().ok_or("index opened read-only")?;
+        let mut writer = writer.lock().map_err(|_| "writer poisoned")?;
+        operation(writer.as_mut().ok_or("index writer is closed")?)
     }
 
     /// Remove a URL, for example after a recrawl discovers `noindex`.
     pub fn remove(&self, url: &str) -> Result<(), String> {
-        let writer = self.writer.as_ref().ok_or("index opened read-only")?;
-        let writer = writer.lock().map_err(|_| "writer poisoned")?;
-        writer.delete_term(Term::from_field_text(self.fields.url, url));
-        Ok(())
+        self.with_writer(|writer| {
+            writer.delete_term(Term::from_field_text(self.fields.url, url));
+            Ok(())
+        })
     }
 
     /// Flush everything added so far and make it searchable.
     pub fn commit(&self) -> Result<(), String> {
-        if let Some(writer) = self.writer.as_ref() {
-            let mut writer = writer.lock().map_err(|_| "writer poisoned")?;
-            writer
-                .commit()
-                .map_err(|error| format!("commit: {error}"))?;
+        if self.writer.is_some() {
+            self.with_writer(|writer| writer.commit().map_err(|error| format!("commit: {error}")))?;
         }
+        self.reload()
+    }
+
+    /// Show the latest commit of any process and the current vectors.
+    ///
+    /// Fails when the index was replaced by one with another schema; it must
+    /// be opened again then.
+    pub fn reload(&self) -> Result<(), String> {
+        let current = self
+            .index
+            .load_metas()
+            .map_err(|error| format!("reload: {error}"))?;
+        if current.schema != self.index.schema() {
+            return Err("the index schema changed; open the index again".to_string());
+        }
+        *self.vectors.lock().map_err(|_| "vector cache poisoned")? = None;
         self.reader
             .reload()
-            .map_err(|error| format!("reload: {error}"))?;
-        Ok(())
+            .map_err(|error| format!("reload: {error}"))
+    }
+
+    /// Add or replace one page and make it searchable at once.
+    ///
+    /// Every call commits; use [`add`](Self::add) for many pages.
+    pub fn upsert_page(&self, page: &Page<'_>) -> Result<(), String> {
+        self.add(page)?;
+        self.commit()
+    }
+
+    /// Delete one page at once. Returns whether it was searchable before.
+    pub fn delete_url(&self, url: &str) -> Result<bool, String> {
+        let existed = self.stored_document(url)?.is_some();
+        self.remove(url)?;
+        self.commit()?;
+        Ok(existed)
     }
 
     /// Rank the indexed pages for a query.
@@ -404,6 +407,27 @@ impl LocalIndex {
         exclude_domains: &[String],
         loose: bool,
     ) -> Result<Vec<Hit>, String> {
+        self.search_with_options(
+            query,
+            &SearchOptions {
+                range,
+                include_domains,
+                exclude_domains,
+                loose,
+                prefer_recent: query::wants_recent(query),
+                indexed_after: None,
+            },
+        )
+    }
+
+    /// Search with every available restriction and preference.
+    pub fn search_with_options(
+        &self,
+        query: &str,
+        options: &SearchOptions<'_>,
+    ) -> Result<Vec<Hit>, String> {
+        let range = &options.range;
+        let (include_domains, exclude_domains) = (options.include_domains, options.exclude_domains);
         let limit = range.end.saturating_sub(range.start);
         let trimmed = query.trim();
         if trimmed.is_empty() || limit == 0 {
@@ -423,14 +447,18 @@ impl LocalIndex {
         {
             return Err("local search domain filters exceed their size limit".to_string());
         }
-        let words = content_words(trimmed);
+        let words = if self.fields.v4.is_some() {
+            query::query_terms(trimmed)
+        } else {
+            content_words(trimmed)
+        };
         if words.is_empty() {
             return Ok(Vec::new());
         }
         if words.len() > 128 || words.iter().any(|word| word.chars().count() > 256) {
             return Err("local search query has too many terms".to_string());
         }
-        let needed = if loose {
+        let needed = if options.loose {
             1
         } else {
             required_matches(words.len())
@@ -452,8 +480,8 @@ impl LocalIndex {
             parser.set_field_boost(self.fields.title, TITLE_BOOST);
             let literal = trimmed.replace('\\', "\\\\").replace('"', "\\\"");
             if let Ok(phrase) = parser.parse_query(&format!("\"{literal}\"")) {
-                if has_cjk(trimmed) {
-                    // Existing indexes keep mixed scripts in one plain token.
+                if cjk_query && self.fields.v4.is_none() {
+                    // Schema 3 keeps mixed scripts in one plain token.
                     required.push(phrase);
                 } else {
                     clauses.push((
@@ -476,36 +504,54 @@ impl LocalIndex {
         if !exclude_domains.is_empty() {
             clauses.push((Occur::MustNot, self.domain_query(exclude_domains)?));
         }
+        if let Some(after) = options.indexed_after {
+            if self.fields.v4.is_none() {
+                return Err(format!(
+                    "filtering by index time needs schema {SCHEMA_VERSION}; migrate the index"
+                ));
+            }
+            let recent = RangeQuery::new(
+                Bound::Included(Term::from_field_u64(self.fields.indexed_at, after)),
+                Bound::Unbounded,
+            );
+            clauses.push((
+                Occur::Must,
+                Box::new(ConstScoreQuery::new(Box::new(recent), 0.0)),
+            ));
+        }
         let query = BooleanQuery::new(clauses);
         let searcher = self.reader.searcher();
-        let top = searcher
-            .search(
-                &query,
-                &TopDocs::with_limit(limit)
-                    .and_offset(range.start)
-                    .order_by_score(),
-            )
-            .map_err(|error| format!("search: {error}"))?;
+        let window = TopDocs::with_limit(limit).and_offset(range.start);
+        let top = if options.prefer_recent && self.fields.v4.is_some() {
+            searcher.search(&query, &window.tweak_score(recency_boost(indexed_now())))
+        } else {
+            searcher.search(&query, &window.order_by_score())
+        }
+        .map_err(|error| format!("search: {error}"))?;
         let mut hits = Vec::new();
         for (score, address) in top {
-            let document: tantivy::TantivyDocument = searcher
+            let document: TantivyDocument = searcher
                 .doc(address)
                 .map_err(|error| format!("doc: {error}"))?;
-            let text = |field: Field| {
-                document
-                    .get_first(field)
-                    .and_then(|value| value.as_str().map(str::to_string))
-                    .unwrap_or_default()
-            };
-            hits.push(Hit {
-                url: text(self.fields.url),
-                title: text(self.fields.title),
-                snippet: text(self.fields.snippet),
-                score,
-                semantic: None,
-            });
+            hits.push(self.hit(&document, score));
         }
         Ok(hits)
+    }
+
+    fn hit(&self, document: &TantivyDocument, score: f32) -> Hit {
+        let text = |field: Field| {
+            document
+                .get_first(field)
+                .and_then(|value| value.as_str().map(str::to_string))
+                .unwrap_or_default()
+        };
+        Hit {
+            url: text(self.fields.url),
+            title: text(self.fields.title),
+            snippet: text(self.fields.snippet),
+            score,
+            semantic: None,
+        }
     }
 
     fn word_query(&self, word: &str, cjk_query: bool) -> Box<dyn Query> {
@@ -514,12 +560,12 @@ impl LocalIndex {
             (self.fields.body, 1.0),
             (self.fields.url_text, URL_BOOST),
         ];
-        if !has_cjk(word) || word.chars().count() < 2 {
+        if !self.uses_bigrams(word) || word.chars().count() < 2 {
             let plain = term_in_fields(word, &fields);
-            if !cjk_query || has_cjk(word) {
+            if !cjk_query || has_cjk(word) || self.fields.v4.is_some() {
                 return plain;
             }
-            // Older indexes retain words such as `Rustの所有権` as one token.
+            // Schema 3 retains words such as `Rustの所有権` as one token.
             let mixed = mixed_script::MixedScriptQuery::new(word, self.fields.title);
             let mut variants = vec![plain];
             let extra_cjk = "[\u{1100}-\u{11ff}\u{3130}-\u{318f}\u{ac00}-\u{d7a3}\u{f900}-\u{faff}\u{20000}-\u{2a6df}]";
@@ -534,10 +580,9 @@ impl LocalIndex {
             }
             return Box::new(BooleanQuery::union(variants));
         }
-        let chars: Vec<char> = word.chars().collect();
-        let mut grams = Vec::new();
-        for pair in chars.windows(2) {
-            let gram: String = pair.iter().collect();
+        let sequence = query::bigrams(word);
+        let mut grams: Vec<&String> = Vec::new();
+        for gram in &sequence {
             if !grams.contains(&gram) {
                 grams.push(gram);
             }
@@ -551,9 +596,41 @@ impl LocalIndex {
             .iter()
             .map(|gram| term_in_fields(gram, &fields))
             .collect();
-        Box::new(BooleanQuery::union_with_minimum_required_clauses(
-            terms, needed,
-        ))
+        let scattered: Box<dyn Query> = Box::new(
+            BooleanQuery::union_with_minimum_required_clauses(terms, needed),
+        );
+        // The bigram positions of schema 3 cannot express a phrase.
+        if self.fields.v4.is_none() || sequence.len() < 2 {
+            return scattered;
+        }
+        // Unscaled, a long term would outweigh a rare exact word because it
+        // scores once per bigram.
+        let weight = query::word_count(word) as f32 / sequence.len() as f32;
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> =
+            vec![(Occur::Must, Box::new(BoostQuery::new(scattered, weight)))];
+        for (field, boost) in fields {
+            let terms = sequence
+                .iter()
+                .map(|gram| Term::from_field_text(field, gram))
+                .collect();
+            clauses.push((
+                Occur::Should,
+                Box::new(BoostQuery::new(
+                    Box::new(PhraseQuery::new(terms)),
+                    boost * weight * CJK_PROXIMITY_BOOST,
+                )),
+            ));
+        }
+        Box::new(BooleanQuery::new(clauses))
+    }
+
+    /// Whether the bigram fields hold text from this script.
+    fn uses_bigrams(&self, text: &str) -> bool {
+        if self.fields.v4.is_some() {
+            tokenizer::has_bigrams(text)
+        } else {
+            has_cjk(text)
+        }
     }
 
     fn domain_query(&self, domains: &[String]) -> Result<Box<dyn Query>, String> {
@@ -561,6 +638,14 @@ impl LocalIndex {
         for domain in domains {
             let domain = crate::results::normalize_domain(domain);
             if domain.is_empty() {
+                continue;
+            }
+            if let Some(FieldsV4 { domains, .. }) = self.fields.v4 {
+                let domain = domain.trim_end_matches('.');
+                queries.push(Box::new(TermQuery::new(
+                    Term::from_field_text(domains, domain),
+                    IndexRecordOption::Basic,
+                )));
                 continue;
             }
             let pattern = format!(
@@ -572,6 +657,23 @@ impl LocalIndex {
             queries.push(Box::new(query));
         }
         Ok(Box::new(BooleanQuery::union(queries)))
+    }
+}
+
+/// Scales scores by up to [`RECENCY_BOOST`], less the older a page is.
+fn recency_boost(
+    now: u64,
+) -> impl Fn(&SegmentReader) -> Box<dyn Fn(DocId, Score) -> Score> + Send + Sync + 'static {
+    move |segment| {
+        let Ok(column) = segment.fast_fields().u64(INDEXED_AT) else {
+            return Box::new(|_, score| score);
+        };
+        Box::new(move |document, score| {
+            let indexed_at = column.first(document).unwrap_or_default();
+            // Whole days keep repeated searches stable.
+            let days = (now.saturating_sub(indexed_at) / 86_400) as f32;
+            score * (1.0 + RECENCY_BOOST * RECENCY_HALF_DAYS / (RECENCY_HALF_DAYS + days))
+        })
     }
 }
 
@@ -655,6 +757,7 @@ fn required_matches(count: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tantivy::schema::{STORED, STRING, Schema};
     use tempfile::TempDir;
 
     fn temp_index() -> (TempDir, LocalIndex) {
