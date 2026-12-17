@@ -26,7 +26,7 @@ LLMや特定の外部検索サービスを必須とせず、低リソース環�
 | `v0.40.0` | Foundation | 既存機能の完成・内部基盤の成熟化 | リリース済み |
 | `v0.40.1` | Foundation Patch | 抽出・プライバシー・MCP保護・韓国語索引・文書整合 | リリース済み |
 | `v0.50.0` | Search Intelligence | 独自ルーティング・ランキング・検索意図理解 | リリース済み |
-| `v0.60.0` | Independent Search | クローラー・ネイティブ索引・ハイブリッド検索 | 計画 |
+| `v0.60.0` | Independent Search | クローラー・ネイティブ索引・ハイブリッド検索 | リリース済み |
 | `v0.70.0` | Agent Infrastructure | AI向けAPI・MCP・根拠管理 | 計画 |
 | `v0.80.0` | Performance & Quality | 性能・検索品質の実証 | 計画 |
 | `v0.90.0` | Production Ready | セキュリティ・耐障害性・運用・配布 | 計画 |
@@ -165,45 +165,45 @@ flowchart TD
 
 ### 6.1 Native Crawler
 
-v0.40.0 の `rustxng-index` は robots.txt と nofollow を扱い、サイトマップ探索とホストごとの取得間隔を設定できる。`localindex/schedule.rs` はサイトごとの実行状態と失敗時のバックオフを保存する。
+`src/crawler/`（`frontier.rs`、`politeness.rs`、`metadata.rs`、`adaptive.rs`）と `src/bin/rustxng-index.rs`、`src/crawl.rs`、`src/localindex/schedule.rs` により、永続優先度フロンティア・ホスト同時接続制限・自動 Sitemap 探索・変更検知・適応再クロール・容量制御を実装した。
 
-- [ ] 永続的なクローラーフロンティア
-- [ ] クロールキューの優先度管理
-- [ ] ドメイン単位の同時接続制限
-- [ ] robots.txt・nofollowの遵守
-- [ ] Sitemapの自動探索
-- [ ] クロール失敗時の再試行
-- [ ] ページ更新頻度の推定
-- [ ] 再クロール間隔の自動調整
-- [ ] コンテンツ変更検知
-- [ ] クロール中断・再開
-- [ ] ストレージ使用量の制御
+- [x] 永続的なクローラーフロンティア（`PriorityFrontier` と原子チェックポイント `crawl-frontier.json`）
+- [x] クロールキューの優先度管理（シード・Sitemap 優先度・再クロール超過率・深さ・リトライに基づくスコアとホスト公平配分）
+- [x] ドメイン単位の同時接続制限（`HostPoliteness` の RAII `HostPermit` と `--max-concurrent-per-host`）
+- [x] robots.txt・nofollowの遵守（`src/robots.rs`、リダイレクト各ホップ検証、`--prune-missing` の不完全クロール保護）
+- [x] Sitemapの自動探索（`--auto-sitemaps`、`robots.txt`・`<link rel="sitemap">`・`/sitemap.xml` フォールバック、`<priority>`・`<changefreq>`・`<lastmod>` 解析）
+- [x] クロール失敗時の再試行（`--max-retries` と `not_before` 指数バックオフ付き再投入）
+- [x] ページ更新頻度の推定（`UrlMetaStore` による変更履歴・連続不変回数の記録）
+- [x] 再クロール間隔の自動調整（`AdaptivePolicy` および `SiteState::record_adaptive_success`）
+- [x] コンテンツ変更検知（`If-None-Match`/`If-Modified-Since` 304 および `content_hash` 一致による不要な索引再書込み抑止）
+- [x] クロール中断・再開（Unix SIGINT/SIGTERM 捕捉による安全停止・コミット後チェックポイント保存と `--resume`）
+- [x] ストレージ使用量の制御（`StorageBudget`、`--max-index-bytes`、`--evict-on-budget` による上限停止・古い文書の退避と圧縮）
 
 ### 6.2 Native Search Index
 
-v0.40.0 の `localindex.rs` では Tantivy の索引に CJK の文字バイグラムを使う。スキーマはバージョン 3 で、古い形式の場合は再作成を案内する。
+`src/localindex.rs` と `src/localindex/{schema,tokenizer,query,maintenance,vector,files}.rs` により、スキーマ v4・多言語トークナイザ・保守コマンド・任意ベクトルサイドカー・大規模ベンチマークを実装した。
 
-- [ ] Tantivy索引の高度化
-- [ ] 日本語・韓国語のトークナイザー最適化
-- [ ] 全文検索品質の改善
-- [ ] ベクトル検索との統合
-- [ ] インデックス圧縮
-- [ ] インデックスの整合性検証
-- [ ] スキーママイグレーション
-- [ ] オンライン索引更新
-- [ ] バックアップ・復元
-- [ ] 大規模ドキュメント集合での検証
+- [x] Tantivy索引の高度化（スキーマ v4：`domains` 接尾辞フィールドによる O(1) ドメイン絞込み、`FAST` `indexed_at`/`content_hash`、`title_ja` の不要 `STORED` 削減、`index-meta.json`）
+- [x] 日本語・韓国語のトークナイザー最適化（`plain_v4` の全半角正規化・文字種境界分割と `cjk_v4` の CJK/ハングル連続範囲内バイグラム）
+- [x] 全文検索品質の改善（CJK バイグラム近接加点・鮮度加点・長語バイアス修正。50,000 文書ベンチで known-item Hit@1 100%、p50 5.9ms→0.44ms、ドメイン絞込み p50 7.9ms→0.77ms）
+- [x] ベクトル検索との統合（任意 `vectors.bin` サイドカー、`rustxng-index embed`、純 Rust コサイン類似度＋RRF 統合。未構成時はゼロコスト）
+- [x] インデックス圧縮（`LocalIndex::compact` / `rustxng-index compact` によるセグメント統合と GC）
+- [x] インデックスの整合性検証（`LocalIndex::verify_dir` / `rustxng-index verify` によるチェックサム・セグメント・スキーマ・サイドカー検証）
+- [x] スキーママイグレーション（`LocalIndex::migrate` / `rustxng-index migrate` による v3→v4 ステージング移行とバックアップ保全）
+- [x] オンライン索引更新（`LocalIndex::reload` / `upsert_page` / `delete_url`、`rustxng-index upsert-url`/`delete-url`、`Searcher::reload_local_indexes`）
+- [x] バックアップ・復元（`backup`/`restore` の SHA-256 マニフェスト検証、`.managed.json` 再生成によるパス逸脱防止、非索引ファイル保全）
+- [x] 大規模ドキュメント集合での検証（`examples/index_scale_bench.rs` により 100,000 文書で約 64,000 docs/s の索引構築・圧縮・検証・バックアップ/破損検知・復元を実証）
 
 ### 6.3 Hybrid Search
 
-v0.40.0 はローカル索引と外部検索の結果を統合する。`clean` プロファイルではクローラーや Wikipedia ダンプで作成した索引だけを検索する。
+`src/settings.rs`・`src/aggregator.rs`・`src/diagnostics.rs`・`src/web/handlers.rs`・`src/mcp/mod.rs` により、透過統合・ローカル優先・完全ローカル・外部フォールバック・出典追跡を実装した。
 
-- [ ] ローカル索引と外部検索の透過的統合
-- [ ] ローカル優先検索モード
-- [ ] 完全ローカル検索モード
-- [ ] 外部検索フォールバック
-- [ ] 外部検索とローカル検索の重複統合
-- [ ] 検索結果の出典追跡
+- [x] ローカル索引と外部検索の透過的統合（`SearchMode::Hybrid`、`local_index_weight`/`wikipedia_index_weight`、ローカル索引レイテンシの `timings` 記録）
+- [x] ローカル優先検索モード（`SearchMode::LocalFirst`、`local_first_min_results`（1〜40）・`local_first_min_score` 判定による外部呼び出し省略）
+- [x] 完全ローカル検索モード（`SearchMode::LocalOnly`、`--profile clean` やサーバー設定時の外部通信ゼロ保証および `/readyz` 連動）
+- [x] 外部検索フォールバック（`LocalFirst` 不足・低スコア・索引不在時の自動外部フォールバックとヒット統合）
+- [x] 外部検索とローカル検索の重複統合（正規化 URL・Wikipedia IRI・到着順非依存の重複統合とサイト限定再試行時の出典統合）
+- [x] 検索結果の出典追跡（`source_family`: `local` / `hybrid` / `external`、`search_mode`、`fallback_used` の HTTP JSON・MCP・OpenAPI 対応）
 
 **完了条件:** 外部検索エンジンなしで、対象ドキュメント集合の収集・索引・検索・更新・削除・復旧が成立する。技術文書や特定ドメインなどで検索品質と運用性を実証する。
 

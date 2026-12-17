@@ -3,6 +3,19 @@
 
 このファイルの形式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に従います。バージョニング方針は本文末尾の「セマンティックバージョニング」を参照してください。
 
+## [0.60.0](https://github.com/sahenjp/RustXNG/compare/v0.50.1...v0.60.0) (2026-12-18)
+
+### Features
+
+* **Native search index (Schema v4):** Added Tantivy Schema v4 with an O(1) suffix `domains` field, `FAST` `indexed_at` and `content_hash` fields, width-normalizing script-boundary `plain_v4` and CJK/Hangul-run `cjk_v4` tokenizers, CJK bigram proximity boost, and full read compatibility with Schema v3 indexes. Verified 100% known-item Hit@1 and 13x faster p50 latency (5.9 ms → 0.44 ms) on 50,000 generated multilingual documents, and ~64,000 docs/s indexing at 100,000 documents (`examples/index_scale_bench.rs`).
+* **Index maintenance & optional local vectors:** Added `verify`, `compact`, `backup`, `restore`, `migrate` (v3 → v4 staging swap with `.v3-backup`), online `upsert-url` / `delete-url` / `LocalIndex::reload()`, and optional offline vector sidecar (`vectors.bin`, `rustxng-index embed`, pure-Rust cosine + RRF hybrid local search when configured, zero overhead when absent).
+* **Native crawler upgrade:** Added persistent priority frontier (`PriorityFrontier`, atomic checkpoint/resume via `--resume`), per-host in-flight concurrency control (`HostPoliteness`, `--max-concurrent-per-host`), per-URL transient retry queue (`--max-retries`), automatic sitemap discovery (`--auto-sitemaps` with `<priority>`, `<changefreq>`, `<lastmod>`, and `<link rel="sitemap">`), conditional GET (`If-None-Match` / `If-Modified-Since`) and content-hash change detection (`UrlMetaStore`), adaptive recrawl interval estimation (`AdaptivePolicy` and `SiteState::record_adaptive_success`), graceful Unix SIGINT/SIGTERM checkpointing, and storage quota enforcement (`StorageBudget`, `--max-index-bytes`, `--evict-on-budget`).
+* **Hybrid search modes & provenance:** Added `SearchMode` (`hybrid`, `local_first`, `local_only`, `external_only`) configurable via `settings.toml`, HTTP `mode=`, and MCP `search.mode`, with `local_first` automatic external fallback, configurable `local_index_weight` / `wikipedia_index_weight`, zero-network `local_only` guardrails (including `/readyz` alignment), atomic snapshot `Searcher::reload_local_indexes()`, local index timings, canonical URL/Wikipedia deduplication, and `source_family` (`local` / `hybrid` / `external`) provenance.
+
+### Security & Reliability
+
+* **Index restore & crawler hardening:** Regenerated and validated Tantivy `.managed.json` entries on restore/verify/migrate/compact to prevent untrusted backups from referencing paths outside the index root. Replaced predictable temp files with `NamedTempFile` and directory syncs, preserved non-index directories on restore, enforced file/entry/URL/DNS-label bounds across sidecars and manifests, prevented `--prune-missing` from deleting documents during interrupted/resumed/304/backoff-incomplete crawls, moved frontier completion and metadata updates strictly after durable index commits, and enforced public-address validation and no-redirect policy on public embedding endpoints.
+
 ## [0.50.1](https://github.com/sahenjp/RustXNG/compare/v0.50.0...v0.50.1) (2026-12-18)
 
 ### Bug Fixes
