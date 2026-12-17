@@ -19,7 +19,7 @@ use super::extract_api::error;
 use super::limiter::ClientAddr;
 use crate::research::{
     CancelToken, EventSink, ResearchEvent, ResearchReport, ResearchRequest, ResearchStream,
-    StopReason, StreamFormat, execute,
+    StopReason, StreamFormat, execute_with_progress,
 };
 
 const NDJSON: &str = "application/x-ndjson";
@@ -76,14 +76,14 @@ pub(super) async fn respond(
             format,
         );
     }
-    let report = execute(
+    let (report, has_progress) = execute_with_progress(
         &state.searcher,
         &options,
         CancelToken::never(),
         EventSink::none(),
     )
     .await;
-    if timed_out_empty(&report) {
+    if timed_out_empty(&report, has_progress) {
         return message(
             StatusCode::GATEWAY_TIMEOUT,
             &format!(
@@ -95,10 +95,8 @@ pub(super) async fn respond(
     Json(report).into_response()
 }
 
-fn timed_out_empty(report: &ResearchReport) -> bool {
-    report.stop_reason.as_deref() == Some(StopReason::Timeout.as_str())
-        && report.stages_completed == 0
-        && report.sources.is_empty()
+fn timed_out_empty(report: &ResearchReport, has_progress: bool) -> bool {
+    !has_progress && report.stop_reason.as_deref() == Some(StopReason::Timeout.as_str())
 }
 
 fn message(status: StatusCode, message: &str) -> Response {
@@ -110,22 +108,76 @@ fn stream_format(request: &ResearchRequest, headers: &HeaderMap) -> Option<Strea
     if request.stream_format.is_some() {
         return request.stream_format;
     }
-    let accepts = |media_type: &str| {
-        headers
-            .get_all(header::ACCEPT)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(','))
-            .filter_map(|item| item.split(';').next())
-            .any(|item| item.trim().eq_ignore_ascii_case(media_type))
-    };
-    if accepts("text/event-stream") {
-        Some(StreamFormat::Sse)
-    } else if accepts(NDJSON) {
-        Some(StreamFormat::Ndjson)
-    } else {
-        request.stream.then_some(StreamFormat::Sse)
+    if request.stream {
+        return Some(StreamFormat::Sse);
     }
+    let formats = [
+        ("application/json", None),
+        ("text/event-stream", Some(StreamFormat::Sse)),
+        (NDJSON, Some(StreamFormat::Ndjson)),
+    ];
+    let mut matches = [None; 3];
+    for (order, item) in headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .enumerate()
+    {
+        let mut parts = item.split(';');
+        let (range, quality) = (
+            parts.next().unwrap_or_default().trim().to_ascii_lowercase(),
+            accept_quality(parts),
+        );
+        let Some((range_type, range_subtype)) = range.split_once('/') else {
+            continue;
+        };
+        for (index, (media_type, _)) in formats.iter().enumerate() {
+            let (media_type_top, _) = media_type.split_once('/').expect("supported media type");
+            let specificity = match (range_type, range_subtype) {
+                _ if range == *media_type => 2,
+                (top, "*") if top == media_type_top => 1,
+                ("*", "*") => 0,
+                _ => continue,
+            };
+            if matches[index].is_none_or(|(previous, previous_quality, _)| {
+                specificity > previous || (specificity == previous && quality > previous_quality)
+            }) {
+                matches[index] = Some((specificity, quality, order));
+            }
+        }
+    }
+    matches
+        .into_iter()
+        .zip(formats)
+        .filter_map(|(matched, (_, format))| {
+            let (_, quality, order) = matched?;
+            (quality > 0.0).then_some((quality, order, format))
+        })
+        .reduce(|best, next| {
+            if next.0 > best.0 || (next.0 == best.0 && next.1 < best.1) {
+                next
+            } else {
+                best
+            }
+        })
+        .and_then(|(_, _, format)| format)
+}
+
+fn accept_quality<'a>(parts: impl Iterator<Item = &'a str>) -> f32 {
+    for part in parts {
+        if let Some((key, value)) = part.split_once('=')
+            && key.trim().eq_ignore_ascii_case("q")
+        {
+            return value
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|quality| (0.0..=1.0).contains(quality))
+                .unwrap_or(0.0);
+        }
+    }
+    1.0
 }
 
 fn stream(events: ResearchStream, format: StreamFormat) -> Response {
@@ -157,4 +209,45 @@ fn ndjson_line(event: &ResearchEvent) -> String {
     let mut line = serde_json::to_string(event).unwrap_or_default();
     line.push('\n');
     line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accept_quality_selects_the_representation() {
+        let mut headers = HeaderMap::new();
+        let mut request = ResearchRequest::default();
+        for (accept, expected) in [
+            ("application/json, text/event-stream;q=0", None),
+            (
+                "application/x-ndjson;q=0.9, text/event-stream;q=0.5",
+                Some(StreamFormat::Ndjson),
+            ),
+            ("text/event-stream;q=0.5, application/json", None),
+            ("application/json;q=0, */*", Some(StreamFormat::Sse)),
+        ] {
+            headers.insert(header::ACCEPT, HeaderValue::from_static(accept));
+            assert_eq!(stream_format(&request, &headers), expected);
+        }
+        request.stream = true;
+        assert_eq!(stream_format(&request, &headers), Some(StreamFormat::Sse));
+        request.stream_format = Some(StreamFormat::Ndjson);
+        assert_eq!(
+            stream_format(&request, &headers),
+            Some(StreamFormat::Ndjson)
+        );
+    }
+
+    #[test]
+    fn a_timeout_uses_progress_before_trimming() {
+        let report = ResearchReport {
+            stop_reason: Some("timeout".into()),
+            stages_completed: 2,
+            ..ResearchReport::default()
+        };
+        assert!(timed_out_empty(&report, false));
+        assert!(!timed_out_empty(&report, true));
+    }
 }

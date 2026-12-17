@@ -9,7 +9,7 @@
 //! - Depth 3 adds site maps and a few same-origin pages of the top sites.
 //!
 //! A spent budget or a cancellation never discards work: the report carries
-//! everything gathered so far with its `status` and `stop_reason`.
+//! available results with its `status` and `stop_reason`.
 
 pub mod budget;
 pub mod executor;
@@ -23,12 +23,13 @@ use serde::{Deserialize, Serialize};
 
 pub use budget::{CancelHandle, CancelToken, ResearchBudget, StopReason};
 pub use executor::execute;
+pub(crate) use executor::execute_with_progress;
 pub use stream::{EventSink, ResearchEvent, ResearchStream, StageState};
 
 use crate::evidence::{CitationCheck, EvidenceBundle};
 use crate::mcp::PayloadTokenizer;
 use crate::query::MAX_QUERY_CHARS;
-use crate::settings::ResearchSettings;
+use crate::settings::{MAX_RESEARCH_DEADLINE, ResearchSettings};
 
 pub const MAX_QUERIES: usize = 10;
 pub const MAX_SOURCES: usize = 50;
@@ -55,7 +56,7 @@ pub enum ResearchStatus {
 pub struct ResearchSource {
     pub url: String,
     pub title: String,
-    /// Page text, or the search snippet when `fetched_at` is absent.
+    /// Page text or the search snippet if the page had no readable body.
     pub content: String,
     /// Which sub-query produced this source.
     pub query: String,
@@ -78,8 +79,8 @@ pub struct ResearchSource {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BudgetUsage {
     pub elapsed_ms: u64,
-    /// Searches, page reads and site maps started. Engine fan-out, redirects
-    /// and robots.txt or sitemap lookups inside one of them are not counted.
+    /// Searches, page reads, site maps and LLM calls started. Internal engine
+    /// fan-out, redirects and robots.txt or sitemap fetches share that charge.
     pub requests_used: usize,
     pub max_requests: usize,
     /// Tokens of this report serialised as compact JSON.
@@ -96,7 +97,7 @@ pub struct ResearchReport {
     pub queries: Vec<String>,
     /// Deduplicated sources, best first.
     pub sources: Vec<ResearchSource>,
-    /// Markdown report with [n] citations, `None` when no LLM is configured.
+    /// Markdown synthesis with [n] citations, when available.
     pub report: Option<String>,
     /// Whether an LLM was used for planning / synthesis.
     pub llm_used: bool,
@@ -226,7 +227,7 @@ impl ResearchRequest {
                 "max_tokens must be between {MIN_TOKENS} and {MAX_TOKENS}"
             ));
         }
-        let deadline = settings.deadline.max(1);
+        let deadline = settings.deadline.clamp(1, MAX_RESEARCH_DEADLINE);
         Ok(ResearchOptions {
             question: self.question.clone(),
             queries,

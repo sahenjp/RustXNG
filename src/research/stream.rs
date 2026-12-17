@@ -82,6 +82,12 @@ impl EventSink {
         Self(Some(sender))
     }
 
+    pub(crate) fn try_emit(&self, event: ResearchEvent) {
+        if let Some(sender) = &self.0 {
+            let _ = sender.try_send(event);
+        }
+    }
+
     /// Sends one event. A stalled reader slows the run down, but never past
     /// its deadline or cancellation.
     pub(crate) async fn emit(&self, budget: &ResearchBudget, event: ResearchEvent) {
@@ -113,16 +119,21 @@ impl ResearchStream {
         options: ResearchOptions,
         slot: S,
     ) -> Self {
-        let (sender, events) = mpsc::channel(EVENT_BUFFER);
+        let (sender, events) = mpsc::channel(EVENT_BUFFER + 1);
+        // Progress cannot occupy the terminal event's slot.
+        let terminal = sender
+            .clone()
+            .try_reserve_owned()
+            .expect("new event channel");
         let (cancel, token) = CancelHandle::new();
         tokio::spawn(async move {
-            let sink = EventSink::new(sender.clone());
+            let sink = EventSink::new(sender);
             let report = execute(&searcher, &options, token, sink).await;
             drop(slot);
             let done = ResearchEvent::Done {
                 report: Box::new(report),
             };
-            let _ = sender.send(done).await;
+            terminal.send(done);
         });
         Self { events, cancel }
     }

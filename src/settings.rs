@@ -114,6 +114,8 @@ pub struct Settings {
     pub doi_resolvers: Option<toml::Table>,
 }
 
+pub(crate) const MAX_RESEARCH_DEADLINE: u64 = 3600;
+
 /// Deep research configuration. `enabled` requires an OpenAI-compatible
 /// `base_url` and `api_key`; without them the /research endpoint still returns
 /// a thorough evidence bundle (no synthesised report).
@@ -1616,10 +1618,10 @@ impl Settings {
                 )));
             }
         }
-        if self.research.deadline == 0 {
-            return Err(SettingsError::Validation(
-                "research.deadline must be greater than 0".into(),
-            ));
+        if !(1..=MAX_RESEARCH_DEADLINE).contains(&self.research.deadline) {
+            return Err(SettingsError::Validation(format!(
+                "research.deadline must be between 1 and {MAX_RESEARCH_DEADLINE} seconds"
+            )));
         }
         Ok(())
     }
@@ -2890,6 +2892,15 @@ engines:
             "{:?}",
             Settings::defaults().warnings()
         );
+    }
+
+    #[test]
+    fn research_deadline_is_bounded() {
+        let mut settings = Settings::defaults();
+        settings.research.deadline = MAX_RESEARCH_DEADLINE;
+        assert!(settings.validate().is_ok());
+        settings.research.deadline = u64::MAX;
+        assert!(settings.validate().is_err());
     }
 
     #[test]

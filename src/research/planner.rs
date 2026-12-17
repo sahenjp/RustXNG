@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use super::ResearchSource;
-use crate::query::QueryUnderstanding;
+use crate::evidence::char_prefix;
+use crate::query::{MAX_QUERY_CHARS, QueryUnderstanding};
 
 /// Follow-up queries one run may add after its first stage.
 pub(crate) const MAX_FOLLOW_UPS: usize = 3;
@@ -181,7 +182,10 @@ pub(crate) fn fallback_queries(question: &str, max: usize) -> Vec<String> {
     } else {
         ["overview", "best practices", "examples"]
     };
-    queries.extend(suffixes.iter().map(|suffix| format!("{base} {suffix}")));
+    queries.extend(suffixes.iter().map(|suffix| {
+        let prefix = char_prefix(base, MAX_QUERY_CHARS - suffix.chars().count() - 1);
+        format!("{} {suffix}", prefix.trim_end())
+    }));
     distinct_queries(queries, max)
 }
 
@@ -190,7 +194,11 @@ pub(crate) fn distinct_queries(queries: Vec<String>, max: usize) -> Vec<String> 
     let mut seen = BTreeSet::new();
     queries
         .into_iter()
-        .map(|query| query.trim().to_string())
+        .map(|query| {
+            char_prefix(query.trim(), MAX_QUERY_CHARS)
+                .trim_end()
+                .to_string()
+        })
         .filter(|query| !query.is_empty() && seen.insert(query_key(query)))
         .take(max)
         .collect()
@@ -342,7 +350,7 @@ pub(crate) fn follow_up_queries(
     queries.extend(shared.iter().map(|(entity, _)| format!("{base} {entity}")));
 
     let searched: BTreeSet<String> = searched.iter().map(|query| query_key(query)).collect();
-    queries.retain(|query| !searched.contains(&query_key(query)));
+    queries.retain(|query| !searched.contains(&query_key(char_prefix(query, MAX_QUERY_CHARS))));
     distinct_queries(queries, max.min(MAX_FOLLOW_UPS))
 }
 

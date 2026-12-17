@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use scraper::Html;
+use tokio::sync::Semaphore;
+use tokio::time::Instant;
 use url::Url;
 
 use super::planner::{self, LLMClient};
@@ -20,8 +22,8 @@ use super::{
 use crate::aggregator::{SearchRequest, SearchResponse, Searcher};
 use crate::content::truncate;
 use crate::evidence::{
-    EvidenceBundle, SourceDocument, SourceTimestamps, build_evidence_bundle, now_rfc3339,
-    verify_inline_citations,
+    EvidenceBundle, MAX_DOCUMENT_CHARS, SourceDocument, SourceTimestamps, build_evidence_bundle,
+    char_prefix, now_rfc3339, verify_inline_citations,
 };
 use crate::fetch::{AcceptLanguage, ConditionalHeaders, PageReader, ServedBody};
 use crate::query::Query;
@@ -51,6 +53,7 @@ const MAX_CRAWLED_PAGES: usize = 3;
 /// Same-origin links remembered per read page as crawl candidates.
 const MAX_PAGE_LINKS: usize = 200;
 const MAX_QUOTES: usize = 20;
+static FINALIZATION_SLOTS: Semaphore = Semaphore::const_new(4);
 const EXCERPT_CHARS: usize = 240;
 
 /// Runs one research request and returns everything it gathered.
@@ -62,9 +65,21 @@ pub async fn execute(
     cancel: CancelToken,
     events: EventSink,
 ) -> ResearchReport {
+    execute_with_progress(searcher, options, cancel, events)
+        .await
+        .0
+}
+
+pub(crate) async fn execute_with_progress(
+    searcher: &Searcher,
+    options: &ResearchOptions,
+    cancel: CancelToken,
+    events: EventSink,
+) -> (ResearchReport, bool) {
     let budget = Arc::new(ResearchBudget::new(options, cancel));
+    let local_only = searcher.settings.search.default_mode() == SearchMode::LocalOnly;
     let settings = &searcher.settings.research;
-    let llm = (settings.enabled && !settings.api_key.is_empty())
+    let llm = (!local_only && settings.enabled && !settings.api_key.is_empty())
         .then(|| {
             LLMClient::new(
                 &settings.base_url,
@@ -81,7 +96,7 @@ pub async fn execute(
         options,
         budget: &budget,
         events: &events,
-        local_only: searcher.settings.search.default_mode() == SearchMode::LocalOnly,
+        local_only,
         queries: Vec::new(),
         candidates: Vec::new(),
         by_key: HashMap::new(),
@@ -168,7 +183,7 @@ impl<'a> Run<'a> {
             return (queries.clone(), false);
         }
         let (question, max) = (&self.options.question, self.options.max_queries);
-        if let Some(llm) = llm {
+        if let Some(llm) = llm.filter(|_| self.budget.try_consume_request()) {
             match self
                 .budget
                 .run(planner::plan_with_llm(llm, question, max))
@@ -250,7 +265,7 @@ impl<'a> Run<'a> {
         };
         let searcher = self.searcher;
         let mut pending = FuturesUnordered::new();
-        for query in queries {
+        for query in planner::distinct_queries(queries, usize::MAX) {
             if !self.budget.try_consume_request() {
                 break;
             }
@@ -428,7 +443,9 @@ impl<'a> Run<'a> {
         if let Some(title) = page.title.filter(|_| candidate.title.trim().is_empty()) {
             candidate.title = title;
         }
-        candidate.content = page.text;
+        if !page.text.trim().is_empty() {
+            candidate.content = page.text;
+        }
         candidate.canonical = page.canonical;
         candidate.published = page.published.or(candidate.published.take());
         candidate.modified = page.modified;
@@ -470,20 +487,27 @@ impl<'a> Run<'a> {
                 break;
             }
             let seed = seed.to_string();
+            let deadline = self.budget.deadline().min(Instant::now() + MAP_TIMEOUT);
+            let cancel = self.budget.cancel_token();
             pending.push(async move {
-                let map = crate::extract::map_site(reader, &seed, MAP_SCAN_URLS, true);
-                let outcome = tokio::time::timeout(MAP_TIMEOUT, map)
-                    .await
-                    .unwrap_or_else(|_| Err("the site map took too long".into()));
+                let outcome = crate::extract::map_site_with_deadline(
+                    reader,
+                    &seed,
+                    MAP_SCAN_URLS,
+                    false,
+                    deadline,
+                    cancel,
+                )
+                .await;
                 (order, outcome)
             });
         }
         let mut maps = Vec::new();
-        while let Some(Some((order, outcome))) = self.budget.run(pending.next()).await {
+        while let Some((order, outcome)) = pending.next().await {
             match outcome {
                 Ok(report) => {
-                    if report.urls.is_empty()
-                        && let Some(error) = report.errors.first()
+                    if let Some(error) = report.errors.first()
+                        && (report.urls.is_empty() || report.truncated)
                     {
                         self.warn(format!("map {}: {error}", report.origin)).await;
                     }
@@ -498,11 +522,28 @@ impl<'a> Run<'a> {
         let terms = planner::focus_terms(&self.options.question);
         let mut mapped: Vec<Vec<String>> = vec![Vec::new(); sites.len()];
         for (order, report) in maps {
-            let mut urls: Vec<String> = report.urls.into_iter().map(|entry| entry.url).collect();
-            urls.sort_by_key(|url| std::cmp::Reverse(url_relevance(url, &terms)));
-            let reported = urls.iter().take(MAX_MAPPED_URLS).cloned();
-            self.mapped_urls.extend(reported);
-            mapped[order] = urls;
+            let sitemap_urls: Vec<String> =
+                report.urls.into_iter().map(|entry| entry.url).collect();
+            let (seed, parent) = &sites[order];
+            let mut reported: Vec<&String> = if sitemap_urls.is_empty() {
+                self.candidates[*parent]
+                    .links
+                    .iter()
+                    .filter(|url| {
+                        Url::parse(url).is_ok_and(|url| crate::crawl::same_origin(seed, &url))
+                    })
+                    .collect()
+            } else {
+                sitemap_urls.iter().collect()
+            };
+            reported.sort_by_key(|url| std::cmp::Reverse(url_relevance(url, &terms)));
+            self.mapped_urls
+                .extend(reported.into_iter().take(MAX_MAPPED_URLS).cloned());
+            mapped[order] = sitemap_urls;
+        }
+
+        if self.budget.interrupted() {
+            return;
         }
 
         let mut discovered: Vec<(usize, Candidate)> = Vec::new();
@@ -590,7 +631,7 @@ impl<'a> Run<'a> {
         llm: Option<&LLMClient>,
         planned_with_llm: bool,
         stages_completed: u8,
-    ) -> ResearchReport {
+    ) -> (ResearchReport, bool) {
         // A crawled page without its text was never evidence of anything.
         let candidates = &self.candidates;
         self.selected.retain(|&index| {
@@ -610,7 +651,7 @@ impl<'a> Run<'a> {
                 url: candidate.url.clone(),
                 canonical_url: candidate.canonical,
                 title: candidate.title.clone(),
-                text: candidate.content.clone(),
+                text: String::new(),
                 timestamps: SourceTimestamps::new(
                     candidate.published.clone(),
                     candidate.modified.clone(),
@@ -632,27 +673,9 @@ impl<'a> Run<'a> {
             });
         }
         records.truncate(MAX_REPORT_RECORDS);
-        let documents = Arc::new(documents);
-
         let question = self.options.question.clone();
-        let evidence = if self.options.include_evidence {
-            let (question, documents) = (question.clone(), Arc::clone(&documents));
-            Some(off_thread(move || evidence_bundle(&question, &documents)).await)
-        } else {
-            None
-        };
-        if let Some(evidence) = &evidence {
-            self.emit(ResearchEvent::Evidence {
-                sources: evidence.sources.len(),
-                independent_sources: evidence.independence.independent_clusters,
-                quotes: evidence.quotes.len(),
-                conflicts: evidence.conflicts.len(),
-            })
-            .await;
-        }
-
         let mut report = None;
-        if let Some(llm) = llm.filter(|_| !self.budget.interrupted()) {
+        if let Some(llm) = llm.filter(|_| self.budget.try_consume_request()) {
             match self
                 .budget
                 .run(planner::synthesise(llm, &question, &sources))
@@ -674,12 +697,63 @@ impl<'a> Run<'a> {
             stages_completed,
             extracted_records: records,
             mapped_urls: self.mapped_urls,
-            evidence,
             ..ResearchReport::default()
         };
-        let budget = Arc::clone(self.budget);
+        let has_progress = !full.sources.is_empty()
+            || !full.extracted_records.is_empty()
+            || !full.mapped_urls.is_empty();
+        let report = finalize(
+            self.budget,
+            full,
+            documents,
+            self.options.include_evidence,
+            &FINALIZATION_SLOTS,
+        )
+        .await;
+        if let Some(evidence) = &report.evidence {
+            self.events.try_emit(ResearchEvent::Evidence {
+                sources: evidence.sources.len(),
+                independent_sources: evidence.independence.independent_clusters,
+                quotes: evidence.quotes.len(),
+                conflicts: evidence.conflicts.len(),
+            });
+        }
+        (report, has_progress)
+    }
+}
+
+async fn finalize(
+    budget: &Arc<ResearchBudget>,
+    full: ResearchReport,
+    mut documents: Vec<SourceDocument>,
+    include_evidence: bool,
+    slots: &'static Semaphore,
+) -> ResearchReport {
+    let full = Arc::new(full);
+    let task = async {
+        let permit = slots.acquire().await.expect("open semaphore");
+        let budget = Arc::clone(budget);
+        let full = Arc::clone(&full);
         off_thread(move || {
-            let mut full = full;
+            let _permit = permit;
+            if budget.interrupted() {
+                return None;
+            }
+            let mut full = (*full).clone();
+            if include_evidence || full.report.is_some() {
+                for (document, source) in documents.iter_mut().zip(&full.sources) {
+                    if budget.interrupted() {
+                        return None;
+                    }
+                    document.text = char_prefix(&source.content, MAX_DOCUMENT_CHARS).to_string();
+                }
+            }
+            if include_evidence {
+                full.evidence = Some(evidence_bundle(&full.question, &documents));
+            }
+            if budget.interrupted() {
+                return None;
+            }
             if let Some(text) = &full.report {
                 full.citation_checks = verify_inline_citations(text, &documents);
             }
@@ -689,6 +763,10 @@ impl<'a> Run<'a> {
             })
         })
         .await
+    };
+    match budget.run(task).await.flatten() {
+        Some(report) => report,
+        None => budget.finish_partial(&full),
     }
 }
 
@@ -826,7 +904,7 @@ async fn read_page(
             url = target;
             continue;
         }
-        if page.text.trim().is_empty() {
+        if page.text.trim().is_empty() && page.records.is_empty() {
             return Err("the page has no readable text".into());
         }
         return Ok(page);
@@ -884,6 +962,47 @@ fn dissect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn finalization_wait_respects_the_whole_run_deadline() {
+        use crate::mcp::PayloadTokenizer;
+        use crate::research::{ResearchRequest, ResearchStatus};
+
+        static SLOTS: Semaphore = Semaphore::const_new(0);
+        let mut options = ResearchRequest {
+            question: "rust".into(),
+            max_tokens: Some(super::super::MIN_TOKENS),
+            ..ResearchRequest::default()
+        }
+        .resolve(&crate::settings::ResearchSettings::default())
+        .unwrap();
+        options.timeout = Duration::from_millis(30);
+        let budget = Arc::new(ResearchBudget::new(&options, CancelToken::never()));
+        let full = ResearchReport {
+            question: options.question.clone(),
+            sources: vec![ResearchSource {
+                url: "https://example.test/ownership".into(),
+                content: "ownership ".repeat(100_000),
+                ..ResearchSource::default()
+            }],
+            ..ResearchReport::default()
+        };
+        let report = tokio::time::timeout(
+            Duration::from_secs(3),
+            finalize(&budget, full, Vec::new(), true, &SLOTS),
+        )
+        .await
+        .expect("finalization must stop at the deadline");
+        assert_eq!(report.status, ResearchStatus::Partial);
+        assert_eq!(report.stop_reason.as_deref(), Some("timeout"));
+        assert_eq!(report.sources.len(), 1);
+        assert!(report.evidence.is_none());
+        assert!(report.elapsed_ms >= 30);
+        assert_eq!(report.budget_usage.elapsed_ms, report.elapsed_ms);
+        let count = PayloadTokenizer::Cl100kBase.count(&serde_json::to_string(&report).unwrap());
+        assert_eq!(report.budget_usage.tokens_used, count);
+        assert!(count <= super::super::MIN_TOKENS);
+    }
 
     #[test]
     fn source_keys_join_spellings_of_one_page() {

@@ -2,16 +2,19 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::io;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::{ResearchOptions, ResearchReport, ResearchStatus};
+use super::{ResearchOptions, ResearchReport, ResearchSource, ResearchStatus};
 use crate::content::truncate;
-use crate::evidence::EvidenceBundle;
+use crate::evidence::{EvidenceBundle, char_prefix};
 use crate::mcp::PayloadTokenizer;
+use crate::query::MAX_QUERY_CHARS;
+use crate::settings::MAX_RESEARCH_DEADLINE;
 
 /// Content kept per source before whole sources are dropped.
 const CONTENT_FLOOR: usize = 200;
@@ -96,11 +99,17 @@ impl ResearchBudget {
         let started_at = Instant::now();
         Self {
             started_at,
-            deadline: started_at + options.timeout,
+            deadline: started_at
+                .checked_add(
+                    options
+                        .timeout
+                        .min(Duration::from_secs(MAX_RESEARCH_DEADLINE)),
+                )
+                .unwrap_or(started_at),
             requests_used: AtomicUsize::new(0),
             max_requests: options.max_requests,
             tokenizer: options.tokenizer,
-            max_tokens: options.max_tokens,
+            max_tokens: options.max_tokens.map(|max| max.max(super::MIN_TOKENS)),
             cancel,
             stopped: AtomicU8::new(0),
         }
@@ -114,12 +123,20 @@ impl ResearchBudget {
         self.deadline.saturating_duration_since(Instant::now())
     }
 
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
     pub fn requests_used(&self) -> usize {
         self.requests_used.load(Ordering::Relaxed)
     }
 
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
+    }
+
+    pub(crate) fn cancel_token(&self) -> &CancelToken {
+        &self.cancel
     }
 
     /// Claims one outbound request; a refusal becomes the stop reason.
@@ -201,25 +218,130 @@ impl ResearchBudget {
         self.stopped.fetch_max(reason as u8, Ordering::Relaxed);
     }
 
-    /// Writes status and usage into the report, trimming it to `max_tokens`.
-    ///
-    /// `evidence_for(n)` rebuilds the bundle for the first `n` sources, so a
-    /// trimmed report never carries evidence about a source it dropped.
-    pub(crate) fn finish(
-        &self,
-        mut report: ResearchReport,
-        evidence_for: impl Fn(usize) -> Option<EvidenceBundle>,
-    ) -> ResearchReport {
-        let elapsed_ms = self.elapsed().as_millis() as u64;
-        report.elapsed_ms = elapsed_ms;
-        report.budget_usage.elapsed_ms = elapsed_ms;
+    fn prepare(&self, report: &mut ResearchReport) {
+        report.elapsed_ms = self.elapsed().as_millis() as u64;
+        report.budget_usage.elapsed_ms = report.elapsed_ms;
         report.budget_usage.requests_used = self.requests_used();
         report.budget_usage.max_requests = self.max_requests;
         report.budget_usage.max_tokens = self.max_tokens;
         if let Some(reason) = self.stopped() {
-            mark_stopped(&mut report, reason);
+            mark_stopped(report, reason);
         }
-        fit_tokens(report, self.tokenizer, evidence_for)
+    }
+
+    pub(crate) fn finish(
+        &self,
+        mut report: ResearchReport,
+        evidence_for: impl Fn(usize) -> Option<EvidenceBundle>,
+    ) -> Option<ResearchReport> {
+        self.prepare(&mut report);
+        self.fit(report, evidence_for, || self.interrupted())
+    }
+
+    pub(crate) fn finish_partial(&self, full: &ResearchReport) -> ResearchReport {
+        let mut report = ResearchReport {
+            question: shorten(&full.question, MAX_QUERY_CHARS),
+            queries: full
+                .queries
+                .iter()
+                .take(2)
+                .map(|query| shorten(query, 256))
+                .collect(),
+            sources: full
+                .sources
+                .iter()
+                .take(8)
+                .filter(|source| source.url.len() <= 2048)
+                .map(|source| ResearchSource {
+                    url: source.url.clone(),
+                    title: shorten(&source.title, 256),
+                    content: shorten(&source.content, 512),
+                    query: shorten(&source.query, 256),
+                    source_id: source.source_id.clone(),
+                    stage: source.stage,
+                    published: source.published.as_deref().map(|date| shorten(date, 80)),
+                    modified: source.modified.as_deref().map(|date| shorten(date, 80)),
+                    fetched_at: source.fetched_at.clone(),
+                })
+                .collect(),
+            mapped_urls: full
+                .mapped_urls
+                .iter()
+                .filter(|url| url.len() <= 2048)
+                .take(20)
+                .cloned()
+                .collect(),
+            extracted_records: full
+                .extracted_records
+                .iter()
+                .take(8)
+                .filter(|record| serde_json::to_writer(SizeLimit(1024), record).is_ok())
+                .cloned()
+                .collect(),
+            llm_used: full.llm_used,
+            depth: full.depth,
+            stages_completed: full.stages_completed,
+            ..ResearchReport::default()
+        };
+        self.interrupted();
+        self.prepare(&mut report);
+        self.fit(report, |_| None, || false)
+            .expect("bounded fallback")
+    }
+
+    fn fit(
+        &self,
+        mut report: ResearchReport,
+        evidence_for: impl Fn(usize) -> Option<EvidenceBundle>,
+        interrupted: impl Fn() -> bool,
+    ) -> Option<ResearchReport> {
+        loop {
+            report = fit_tokens(report, self.tokenizer, &evidence_for, &interrupted)?;
+            self.update_elapsed(&mut report);
+            if interrupted() {
+                return None;
+            }
+            if self
+                .max_tokens
+                .is_none_or(|max| report.budget_usage.tokens_used <= max)
+            {
+                return Some(report);
+            }
+        }
+    }
+
+    fn update_elapsed(&self, report: &mut ResearchReport) {
+        let elapsed = self.elapsed().as_millis() as u64;
+        if elapsed == report.elapsed_ms {
+            return;
+        }
+        // JSON punctuation isolates decimal tokens in both supported encodings.
+        let count = |value: u64| self.tokenizer.count(&value.to_string());
+        let old = count(report.elapsed_ms);
+        let new = count(elapsed);
+        report.elapsed_ms = elapsed;
+        report.budget_usage.elapsed_ms = elapsed;
+        if old != new {
+            let previous = report.budget_usage.tokens_used;
+            let base = previous - self.tokenizer.count(&previous.to_string()) - 2 * old + 2 * new;
+            report.budget_usage.tokens_used = with_count(base, self.tokenizer);
+        }
+    }
+}
+
+struct SizeLimit(usize);
+
+impl io::Write for SizeLimit {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(buf.len())
+            .ok_or(io::ErrorKind::FileTooLarge)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -283,13 +405,17 @@ fn fit_tokens(
     mut full: ResearchReport,
     tokenizer: PayloadTokenizer,
     evidence_for: impl Fn(usize) -> Option<EvidenceBundle>,
-) -> ResearchReport {
+    interrupted: &impl Fn() -> bool,
+) -> Option<ResearchReport> {
+    if interrupted() {
+        return None;
+    }
     let tokens = measure(&mut full, tokenizer);
     let Some(max_tokens) = full.budget_usage.max_tokens else {
-        return full;
+        return Some(full);
     };
     if tokens <= max_tokens {
-        return full;
+        return Some(full);
     }
     if full.stop_reason.is_none() {
         mark_stopped(&mut full, StopReason::TokenBudget);
@@ -298,6 +424,9 @@ fn fit_tokens(
 
     let mut bundles: HashMap<usize, Option<EvidenceBundle>> = HashMap::new();
     let mut render = |keep: &Keep| -> Option<ResearchReport> {
+        if interrupted() {
+            return None;
+        }
         let evidence = if keep.evidence == 0 {
             None
         } else if keep.sources >= full.sources.len() {
@@ -308,6 +437,9 @@ fn fit_tokens(
                 .or_insert_with(|| evidence_for(keep.sources))
                 .clone()
         };
+        if interrupted() {
+            return None;
+        }
         let mut trimmed = trim(&full, keep, evidence);
         (measure(&mut trimmed, tokenizer) <= max_tokens).then_some(trimmed)
     };
@@ -339,6 +471,9 @@ fn fit_tokens(
         (|k| &mut k.question, 0),
     ];
     for (field, floor) in steps {
+        if interrupted() {
+            return None;
+        }
         if *field(&mut keep) <= floor {
             continue;
         }
@@ -346,16 +481,30 @@ fn fit_tokens(
             // Dropping a large part can leave room to give content back.
             let floor = keep.content;
             if floor >= full_content {
-                return best;
+                return Some(best);
             }
             keep.content = full_content + 1;
-            return largest_fit(&mut keep, |k| &mut k.content, floor, &mut render).unwrap_or(best);
+            return Some(
+                largest_fit(&mut keep, |k| &mut k.content, floor, &mut render).unwrap_or(best),
+            );
         }
         *field(&mut keep) = floor;
     }
+    if interrupted() {
+        return None;
+    }
     let mut minimal = trim(&full, &keep, None);
-    measure(&mut minimal, tokenizer);
-    minimal
+    if measure(&mut minimal, tokenizer) > max_tokens {
+        minimal.sources.clear();
+        minimal.queries.clear();
+        minimal.extracted_records.clear();
+        minimal.mapped_urls.clear();
+        minimal.report = None;
+        minimal.citation_checks.clear();
+        minimal.question.clear();
+        measure(&mut minimal, tokenizer);
+    }
+    Some(minimal)
 }
 
 /// Lowers `field` to the largest value from `floor` up that fits, given that
@@ -382,14 +531,18 @@ fn largest_fit(
     Some(best)
 }
 
+fn shorten(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    let mut prefix = char_prefix(text, max).to_owned();
+    if prefix.len() < text.len() {
+        prefix.push('…');
+    }
+    prefix
+}
+
 fn trim(full: &ResearchReport, keep: &Keep, evidence: Option<EvidenceBundle>) -> ResearchReport {
-    let shorten = |text: &str, max: usize| {
-        if max == 0 {
-            String::new()
-        } else {
-            truncate(text, max)
-        }
-    };
     ResearchReport {
         question: shorten(&full.question, keep.question),
         queries: full.queries.iter().take(keep.queries).cloned().collect(),
@@ -416,7 +569,22 @@ fn trim(full: &ResearchReport, keep: &Keep, evidence: Option<EvidenceBundle>) ->
         mapped_urls: full.mapped_urls.iter().take(keep.mapped).cloned().collect(),
         evidence: evidence.map(|mut evidence| {
             evidence.comparisons.truncate(keep.topics);
+            for topic in &mut evidence.comparisons {
+                topic
+                    .excerpts
+                    .retain(|claim| claim.char_end <= keep.content);
+            }
+            evidence
+                .comparisons
+                .retain(|topic| !topic.excerpts.is_empty());
+            evidence.conflicts.retain(|conflict| {
+                conflict.claim_a.char_end <= keep.content
+                    && conflict.claim_b.char_end <= keep.content
+            });
             evidence.conflicts.truncate(keep.conflicts);
+            evidence
+                .quotes
+                .retain(|quote| quote.char_end <= keep.content);
             evidence.quotes.truncate(keep.quotes);
             evidence
         }),
@@ -439,20 +607,22 @@ fn trim(full: &ResearchReport, keep: &Keep, evidence: Option<EvidenceBundle>) ->
 
 /// Counts the report's own JSON, including the count it is about to store.
 fn measure(report: &mut ResearchReport, tokenizer: PayloadTokenizer) -> usize {
-    // The stored number changes the JSON it describes; it settles once its
-    // digit grouping does. Keep the larger count if it ever alternates.
-    let mut highest = 0;
-    for _ in 0..4 {
-        let json = serde_json::to_string(report).unwrap_or_default();
-        let tokens = tokenizer.count(&json);
-        if tokens == report.budget_usage.tokens_used {
-            return tokens;
+    let json = serde_json::to_string(report).expect("serializable research report");
+    let digits = tokenizer.count(&report.budget_usage.tokens_used.to_string());
+    let count = with_count(tokenizer.count(&json) - digits, tokenizer);
+    report.budget_usage.tokens_used = count;
+    count
+}
+
+fn with_count(base: usize, tokenizer: PayloadTokenizer) -> usize {
+    let mut count = base;
+    loop {
+        let next = base + tokenizer.count(&count.to_string());
+        if next == count {
+            return count;
         }
-        highest = highest.max(tokens);
-        report.budget_usage.tokens_used = tokens;
+        count = next;
     }
-    report.budget_usage.tokens_used = highest;
-    highest
 }
 
 #[cfg(test)]
@@ -480,6 +650,22 @@ mod tests {
             },
             cancel,
         )
+    }
+
+    #[test]
+    fn unchecked_timeouts_still_have_a_safe_deadline() {
+        let mut options = ResearchRequest {
+            question: "q".into(),
+            ..Default::default()
+        }
+        .resolve(&ResearchSettings::default())
+        .unwrap();
+        options.timeout = Duration::MAX;
+        let budget = ResearchBudget::new(&options, CancelToken::never());
+        assert_eq!(
+            budget.deadline.duration_since(budget.started_at),
+            Duration::from_secs(MAX_RESEARCH_DEADLINE)
+        );
     }
 
     #[test]
@@ -528,6 +714,14 @@ mod tests {
         assert_eq!(budget.stop_reason(), Some("timeout"));
         assert!(budget.remaining_time().is_zero());
         assert_eq!(budget.run(async { 7 }).await, Some(7));
+    }
+
+    fn fit_tokens(
+        report: ResearchReport,
+        tokenizer: PayloadTokenizer,
+        evidence_for: impl Fn(usize) -> Option<EvidenceBundle>,
+    ) -> ResearchReport {
+        super::fit_tokens(report, tokenizer, evidence_for, &|| false).unwrap()
     }
 
     fn documents(count: usize) -> Vec<SourceDocument> {
@@ -590,6 +784,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn trimming_prunes_quotes_beyond_the_retained_text() {
+        let mut documents = documents(1);
+        let first = "Rust release notes discuss 所有権.";
+        documents[0].text = format!(
+            "{first}\n\n{}\n\nRust release history ends here.",
+            "Historical context. ".repeat(20)
+        );
+        let report = sample_report(&documents);
+        let evidence = report.evidence.clone().unwrap();
+        let mut keep = Keep::all(&report);
+        keep.content = first.chars().count();
+        assert!(
+            evidence
+                .quotes
+                .iter()
+                .any(|quote| quote.char_end > keep.content)
+        );
+
+        let trimmed = trim(&report, &keep, Some(evidence));
+        let quotes = &trimmed.evidence.unwrap().quotes;
+        assert!(!quotes.is_empty());
+        for quote in quotes {
+            let span: String = trimmed.sources[0]
+                .content
+                .chars()
+                .skip(quote.char_start)
+                .take(quote.char_end - quote.char_start)
+                .collect();
+            assert_eq!(span, quote.quote);
+        }
+    }
+
+    #[test]
+    fn elapsed_updates_keep_exact_counts_across_number_widths() {
+        let budget = requests(1, CancelToken::never());
+        let mut report = sample_report(&documents(1));
+        report.elapsed_ms = 1001;
+        report.budget_usage.elapsed_ms = report.elapsed_ms;
+        measure(&mut report, budget.tokenizer);
+        budget.update_elapsed(&mut report);
+        assert_eq!(
+            report.budget_usage.tokens_used,
+            budget
+                .tokenizer
+                .count(&serde_json::to_string(&report).unwrap()),
+        );
     }
 
     #[test]
