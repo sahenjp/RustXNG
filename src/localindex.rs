@@ -1,6 +1,7 @@
 //! Local BM25 retrieval over crawled pages and imported Wikipedia articles.
 //! Word tokens support space-separated text; character bigrams support CJK.
 
+pub(crate) mod files;
 pub mod maintenance;
 mod mixed_script;
 mod query;
@@ -9,6 +10,8 @@ pub mod schema;
 pub mod tokenizer;
 pub mod vector;
 
+use std::collections::HashSet;
+use std::fs::File;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -30,7 +33,9 @@ pub use maintenance::{BackupManifest, CompactReport, MigrateReport, RestoreRepor
 pub use schema::{IndexMeta, MIN_SCHEMA_VERSION, SCHEMA_VERSION};
 pub use vector::VectorStore;
 
-use schema::{Fields, FieldsV4, INDEXED_AT, build_schema, domain_suffixes, url_words};
+use schema::{
+    Fields, FieldsV4, INDEXED_AT, build_schema, canonical_domain_key, domain_suffixes, url_words,
+};
 
 /// One page ready to be indexed.
 #[derive(Debug, Clone, Copy)]
@@ -68,6 +73,8 @@ const PHRASE_BOOST: f32 = 2.0;
 const CJK_PROXIMITY_BOOST: f32 = 0.5;
 /// Longest stored snippet, in characters.
 const SNIPPET_CHARS: usize = 300;
+const MAX_INDEX_URL_BYTES: usize = 8192;
+const MAX_QUERY_BYTES: usize = 16_384;
 pub(crate) const MAX_SEARCH_WINDOW: usize = 10_000;
 /// Memory shared by the indexing threads.
 const WRITER_MEMORY_BYTES: usize = 256_000_000;
@@ -86,6 +93,7 @@ pub struct LocalIndex {
     /// the writer out while it waits for running merges.
     writer: Option<Mutex<Option<IndexWriter>>>,
     vectors: Mutex<Option<vector::CachedVectors>>,
+    _operation_lock: Option<File>,
 }
 
 /// Restrictions and preferences of one search.
@@ -119,18 +127,27 @@ impl LocalIndex {
     /// Open the index for reading. Safe to call from any number of processes,
     /// including while a crawl is writing.
     pub fn open(path: &Path) -> Result<Self, String> {
-        Self::open_inner(path, false)
+        Self::open_inner(path, false, false)
     }
 
     /// Open the index for writing. Only one process may hold this at a time.
     pub fn open_for_write(path: &Path) -> Result<Self, String> {
-        Self::open_inner(path, true)
+        Self::open_inner(path, true, true)
     }
 
-    fn open_inner(path: &Path, writable: bool) -> Result<Self, String> {
+    fn open_existing_writer(path: &Path) -> Result<Self, String> {
+        Self::open_inner(path, true, false)
+    }
+
+    fn open_inner(path: &Path, writable: bool, create: bool) -> Result<Self, String> {
+        let path = maintenance::resolve(path)?;
+        let path = path.as_path();
+        let operation_lock = writable
+            .then(|| maintenance::lock_operation(path))
+            .transpose()?;
         // Only the writer creates the directory: a reader that finds nothing
         // must not litter the working tree with an empty index.
-        if writable {
+        if create {
             std::fs::create_dir_all(path).map_err(|error| format!("create {path:?}: {error}"))?;
         } else if !path.exists() {
             return Err(format!("no index at {path:?}"));
@@ -139,12 +156,15 @@ impl LocalIndex {
             MmapDirectory::open(path).map_err(|error| format!("open {path:?}: {error}"))?;
         let exists = Index::exists(&directory)
             .map_err(|error| format!("inspect index at {path:?}: {error}"))?;
-        let index = if writable && !exists {
+        maintenance::validate_managed_file(path)?;
+        let index = if create && !exists {
             Index::create_in_dir(path, build_schema())
                 .map_err(|error| format!("create index: {error}"))?
         } else {
+            maintenance::read_commit_metadata(path)?;
             Index::open(directory).map_err(|error| format!("open index at {path:?}: {error}"))?
         };
+        maintenance::validate_managed_index(&index)?;
         tokenizer::register(index.tokenizers())?;
         let fields = Fields::resolve(&index.schema()).map_err(|error| {
             format!("the index at {path:?} was {error}; rebuild it with `rustxng-index crawl`")
@@ -171,6 +191,7 @@ impl LocalIndex {
             fields,
             writer: writer.map(|writer| Mutex::new(Some(writer))),
             vectors: Mutex::new(None),
+            _operation_lock: operation_lock,
         })
     }
 
@@ -244,6 +265,7 @@ impl LocalIndex {
 
     /// The stored document of one URL, if the index holds it.
     fn stored_document(&self, url: &str) -> Result<Option<TantivyDocument>, String> {
+        check_url_size(url)?;
         let searcher = self.reader.searcher();
         let query = TermQuery::new(
             Term::from_field_text(self.fields.url, url),
@@ -269,6 +291,7 @@ impl LocalIndex {
     /// Add a page with a given index time. Tests pin the stamp; production
     /// goes through [`add`](Self::add).
     fn add_at(&self, page: &Page<'_>, indexed_at: u64) -> Result<(), String> {
+        check_url_size(page.url)?;
         let snippet = if page.snippet.is_empty() {
             crate::crawl::snippet(page.body, SNIPPET_CHARS)
         } else {
@@ -321,6 +344,7 @@ impl LocalIndex {
 
     /// Remove a URL, for example after a recrawl discovers `noindex`.
     pub fn remove(&self, url: &str) -> Result<(), String> {
+        check_url_size(url)?;
         self.with_writer(|writer| {
             writer.delete_term(Term::from_field_text(self.fields.url, url));
             Ok(())
@@ -407,6 +431,7 @@ impl LocalIndex {
         exclude_domains: &[String],
         loose: bool,
     ) -> Result<Vec<Hit>, String> {
+        check_query_size(query)?;
         self.search_with_options(
             query,
             &SearchOptions {
@@ -426,15 +451,13 @@ impl LocalIndex {
         query: &str,
         options: &SearchOptions<'_>,
     ) -> Result<Vec<Hit>, String> {
+        check_query_size(query)?;
         let range = &options.range;
         let (include_domains, exclude_domains) = (options.include_domains, options.exclude_domains);
         let limit = range.end.saturating_sub(range.start);
         let trimmed = query.trim();
         if trimmed.is_empty() || limit == 0 {
             return Ok(Vec::new());
-        }
-        if trimmed.len() > 16_384 {
-            return Err("local search query exceeds 16384 bytes".to_string());
         }
         if range.end > MAX_SEARCH_WINDOW {
             return Err("local search window exceeds 10000 results".to_string());
@@ -448,14 +471,16 @@ impl LocalIndex {
             return Err("local search domain filters exceed their size limit".to_string());
         }
         let words = if self.fields.v4.is_some() {
-            query::query_terms(trimmed)
+            query::query_terms(trimmed)?
         } else {
             content_words(trimmed)
         };
         if words.is_empty() {
             return Ok(Vec::new());
         }
-        if words.len() > 128 || words.iter().any(|word| word.chars().count() > 256) {
+        if words.len() > query::MAX_QUERY_TERMS
+            || words.iter().any(|word| word.chars().count() > 256)
+        {
             return Err("local search query has too many terms".to_string());
         }
         let needed = if options.loose {
@@ -636,20 +661,22 @@ impl LocalIndex {
     fn domain_query(&self, domains: &[String]) -> Result<Box<dyn Query>, String> {
         let mut queries: Vec<Box<dyn Query>> = Vec::new();
         for domain in domains {
-            let domain = crate::results::normalize_domain(domain);
-            if domain.is_empty() {
+            let Some(domain) = canonical_domain_key(domain) else {
                 continue;
-            }
+            };
+            let is_dns = matches!(domain, url::Host::Domain(_));
+            let domain = domain.to_string();
             if let Some(FieldsV4 { domains, .. }) = self.fields.v4 {
-                let domain = domain.trim_end_matches('.');
                 queries.push(Box::new(TermQuery::new(
-                    Term::from_field_text(domains, domain),
+                    Term::from_field_text(domains, &domain),
                     IndexRecordOption::Basic,
                 )));
                 continue;
             }
+            let prefix = if is_dns { r"([^/@:]+\.)?" } else { "" };
+            let dot = if is_dns { r"\.?" } else { "" };
             let pattern = format!(
-                "https?://([^/@:]+\\.)?{}(:[0-9]+)?([/?#].*)?",
+                "https?://{prefix}{}{dot}(:[0-9]+)?([/?#].*)?",
                 regex::escape(&domain),
             );
             let query = RegexQuery::from_pattern(&pattern, self.fields.url)
@@ -658,6 +685,22 @@ impl LocalIndex {
         }
         Ok(Box::new(BooleanQuery::union(queries)))
     }
+}
+
+fn check_url_size(url: &str) -> Result<(), String> {
+    if url.len() > MAX_INDEX_URL_BYTES {
+        return Err(format!("index URL exceeds {MAX_INDEX_URL_BYTES} bytes"));
+    }
+    Ok(())
+}
+
+fn check_query_size(query: &str) -> Result<(), String> {
+    if query.len() > MAX_QUERY_BYTES {
+        return Err(format!(
+            "local search query exceeds {MAX_QUERY_BYTES} bytes"
+        ));
+    }
+    Ok(())
 }
 
 /// Scales scores by up to [`RECENCY_BOOST`], less the older a page is.
@@ -711,9 +754,13 @@ fn content_words(query: &str) -> Vec<String> {
         }
     }
     let mut words = Vec::new();
+    let mut seen = HashSet::new();
     for word in separated.split_whitespace() {
-        if !words.iter().any(|existing| existing == word) {
+        if seen.insert(word) {
             words.push(word.to_string());
+            if words.len() > query::MAX_QUERY_TERMS + STOP_WORDS.len() {
+                break;
+            }
         }
     }
     if words.len() > 1

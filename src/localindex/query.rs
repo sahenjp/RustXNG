@@ -1,6 +1,10 @@
 //! Turns query text into the terms searched on a schema 4 index.
 
+use std::collections::HashSet;
+
 use super::STOP_WORDS;
+
+pub(super) const MAX_QUERY_TERMS: usize = 128;
 use super::tokenizer::{Runs, Script};
 
 /// Hiragana runs that only connect or end the words around them.
@@ -122,7 +126,7 @@ const RECENT_CJK: &[&str] = &["最新", "新着", "最近", "최신", "최근"];
 /// Particles only leave the query, never the index, so cutting one by mistake
 /// loosens a match but cannot lose it. A query of nothing but stop words keeps
 /// all of them.
-pub(super) fn query_terms(query: &str) -> Vec<String> {
+pub(super) fn query_terms(query: &str) -> Result<Vec<String>, String> {
     let mut terms = Terms::default();
     let mut runs = Runs::new(query);
     let mut text = String::new();
@@ -135,16 +139,19 @@ pub(super) fn query_terms(query: &str) -> Vec<String> {
             terms.add_cjk(run.script, &text);
         } else {
             if !STOP_WORDS.contains(&text.as_str()) {
-                push_unique(&mut terms.content, &text);
+                terms.content.push(&text);
             }
-            push_unique(&mut terms.every, &text);
+            terms.every.push(&text);
+        }
+        if terms.content.overflowed {
+            break;
         }
     }
     terms.end_chunk();
-    if terms.content.is_empty() {
-        terms.every
+    if terms.content.words.is_empty() {
+        terms.every.finish()
     } else {
-        terms.content
+        terms.content.finish()
     }
 }
 
@@ -189,8 +196,8 @@ pub(super) fn word_count(term: &str) -> usize {
 
 #[derive(Default)]
 struct Terms {
-    content: Vec<String>,
-    every: Vec<String>,
+    content: OrderedTerms,
+    every: OrderedTerms,
     /// CJK text since the last separator.
     chunk: String,
     /// CJK text since the last separator or particle.
@@ -230,7 +237,7 @@ impl Terms {
 
     fn end_piece(&mut self) {
         if !self.piece.is_empty() && !CJK_STOP_TERMS.contains(&self.piece.as_str()) {
-            push_unique(&mut self.content, &self.piece);
+            self.content.push(&self.piece);
         }
         self.piece.clear();
     }
@@ -238,15 +245,36 @@ impl Terms {
     fn end_chunk(&mut self) {
         self.end_piece();
         if !self.chunk.is_empty() {
-            push_unique(&mut self.every, &self.chunk);
+            self.every.push(&self.chunk);
             self.chunk.clear();
         }
     }
 }
 
-fn push_unique(terms: &mut Vec<String>, term: &str) {
-    if !terms.iter().any(|existing| existing == term) {
-        terms.push(term.to_string());
+#[derive(Default)]
+struct OrderedTerms {
+    words: Vec<String>,
+    seen: HashSet<String>,
+    overflowed: bool,
+}
+
+impl OrderedTerms {
+    fn push(&mut self, term: &str) {
+        if !self.overflowed && !self.seen.contains(term) {
+            if self.words.len() == MAX_QUERY_TERMS {
+                self.overflowed = true;
+                return;
+            }
+            self.seen.insert(term.to_owned());
+            self.words.push(term.to_owned());
+        }
+    }
+
+    fn finish(self) -> Result<Vec<String>, String> {
+        if self.overflowed {
+            return Err("local search query has too many terms".to_string());
+        }
+        Ok(self.words)
     }
 }
 
@@ -264,24 +292,24 @@ mod tests {
             ("ひらがな", &["ひらがな"]),
             ("ﾒﾓﾘ管理", &["メモリ管理"]),
         ] {
-            assert_eq!(query_terms(query), expected, "{query}");
+            assert_eq!(query_terms(query).unwrap(), expected, "{query}");
         }
     }
 
     #[test]
     fn korean_words_lose_their_particles() {
         assert_eq!(
-            query_terms("러스트의 소유권은 무엇인가"),
+            query_terms("러스트의 소유권은 무엇인가").unwrap(),
             ["러스트", "소유권"]
         );
-        assert_eq!(query_terms("Rust의 속도"), ["rust", "속도"]);
+        assert_eq!(query_terms("Rust의 속도").unwrap(), ["rust", "속도"]);
     }
 
     #[test]
     fn queries_of_only_stop_words_keep_them() {
-        assert_eq!(query_terms("The Who"), ["the", "who"]);
-        assert_eq!(query_terms("とは"), ["とは"]);
-        assert_eq!(query_terms("왜"), ["왜"]);
+        assert_eq!(query_terms("The Who").unwrap(), ["the", "who"]);
+        assert_eq!(query_terms("とは").unwrap(), ["とは"]);
+        assert_eq!(query_terms("왜").unwrap(), ["왜"]);
     }
 
     #[test]

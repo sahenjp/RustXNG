@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use rustxng::crawler::frontier::{FRONTIER_FILE, PriorityFrontier};
 use rustxng::localindex::maintenance::{
     BACKUP_MANIFEST_FILE, BODY_REINDEXED_FROM_SNIPPET, URL_META_FILE,
 };
@@ -278,6 +279,69 @@ mod schema {
     }
 
     #[test]
+    fn domain_filters_share_the_canonical_indexed_host() {
+        let dir = TempDir::new().unwrap();
+        let index = index_with(
+            dir.path(),
+            &[
+                page("https://[2001:db8::1]:443/a", "entry", "test"),
+                page("https://bücher.example/b", "entry", "test"),
+                page("https://WWW.EXAMPLE.COM./c", "entry", "test"),
+            ],
+        );
+        for (filter, expected) in [
+            ("[2001:db8::1]", "https://[2001:db8::1]:443/a"),
+            ("bücher.example", "https://bücher.example/b"),
+            ("HTTPS://EXAMPLE.COM", "https://WWW.EXAMPLE.COM./c"),
+            ("WWW.EXAMPLE.COM", "https://WWW.EXAMPLE.COM./c"),
+        ] {
+            let hits = index
+                .search_filtered("entry", 3, &[filter.to_string()], &[], false)
+                .unwrap();
+            assert_eq!(hits.len(), 1, "{filter}");
+            assert_eq!(hits[0].url, expected);
+        }
+    }
+
+    #[test]
+    fn oversized_url_identities_are_rejected_before_mutation() {
+        let dir = TempDir::new().unwrap();
+        let index = LocalIndex::open_for_write(dir.path()).unwrap();
+        let url = format!("https://example.com/{}", "a".repeat(8192));
+        let page = page(&url, "entry", "test");
+        for error in [
+            index.add(&page).unwrap_err(),
+            index.upsert_page(&page).unwrap_err(),
+            index.remove(&url).unwrap_err(),
+            index.delete_url(&url).unwrap_err(),
+        ] {
+            assert!(error.contains("URL exceeds"), "{error}");
+        }
+        assert!(!index.has_url(&url));
+        index.commit().unwrap();
+        assert_eq!(index.document_count(), 0);
+    }
+
+    #[test]
+    fn raw_query_size_and_distinct_terms_are_bounded() {
+        let dir = TempDir::new().unwrap();
+        let index = LocalIndex::open_for_write(dir.path()).unwrap();
+        let query = format!("{}recent", " ".repeat(16_384));
+        assert!(index.search(&query, 0).unwrap_err().contains("16384 bytes"));
+        let query = (0..129)
+            .map(|i| format!("term{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            index
+                .search(&query, 10)
+                .unwrap_err()
+                .contains("too many terms")
+        );
+        assert!(index.search(&"same ".repeat(129), 10).is_ok());
+    }
+
+    #[test]
     fn index_time_filters_before_the_window() {
         let dir = TempDir::new().unwrap();
         let start = now();
@@ -535,6 +599,9 @@ mod schema_3 {
         std::fs::create_dir(&dir).unwrap();
         write_v3_index(&dir);
         std::fs::write(dir.join(SCHEDULE_FILE), "{}").unwrap();
+        PriorityFrontier::new(8)
+            .save_checkpoint(&dir.join(FRONTIER_FILE))
+            .unwrap();
 
         let report = LocalIndex::migrate(&dir).unwrap();
         assert!(report.migrated);
@@ -570,13 +637,21 @@ mod schema_3 {
                 .is_some()
         );
         assert!(dir.join(SCHEDULE_FILE).exists());
+        assert!(
+            PriorityFrontier::load_checkpoint(&dir.join(FRONTIER_FILE))
+                .unwrap()
+                .is_empty()
+        );
 
         let original = report.backup_dir.unwrap();
         assert!(original.ends_with("index.v3-backup"));
         let original = LocalIndex::open(&original).unwrap();
         assert_eq!(original.schema_version(), 3);
         assert_eq!(urls(&original, "internals"), [OLD_PAGES[1].url]);
-        assert_eq!(file_names(root.path()), ["index", "index.v3-backup"]);
+        assert_eq!(
+            file_names(root.path()),
+            ["index", "index.rxng-op.lock", "index.v3-backup"]
+        );
 
         let again = LocalIndex::migrate(&dir).unwrap();
         assert!(!again.migrated && again.backup_dir.is_none());
@@ -592,7 +667,7 @@ mod schema_3 {
         let writer = LocalIndex::open_for_write(&dir).unwrap();
         assert!(LocalIndex::migrate(&dir).is_err());
         drop(writer);
-        assert_eq!(file_names(root.path()), ["index"]);
+        assert_eq!(file_names(root.path()), ["index", "index.rxng-op.lock"]);
         assert!(LocalIndex::migrate(&dir).unwrap().migrated);
     }
 
@@ -605,7 +680,7 @@ mod schema_3 {
         damage(&dir, "store");
         let error = LocalIndex::migrate(&dir).unwrap_err();
         assert!(error.contains("damaged"), "{error}");
-        assert_eq!(file_names(root.path()), ["index"]);
+        assert_eq!(file_names(root.path()), ["index", "index.rxng-op.lock"]);
     }
 
     // Windows cannot rename a directory while a reader maps its files.
@@ -737,6 +812,9 @@ mod maintenance {
         index.delete_url(SAMPLE[1].url).unwrap();
         std::fs::write(source.join(SCHEDULE_FILE), "{\"schedule\":1}").unwrap();
         std::fs::write(source.join(URL_META_FILE), "{\"meta\":1}").unwrap();
+        PriorityFrontier::new(8)
+            .save_checkpoint(&source.join(FRONTIER_FILE))
+            .unwrap();
         let vectors = [(SAMPLE[0].url.to_string(), vec![1.0, 0.0])];
         VectorStore::save_atomic(&source, &vectors).unwrap();
         let manifest = index.backup(&backup).unwrap();
@@ -754,6 +832,7 @@ mod maintenance {
             SCHEDULE_FILE,
             URL_META_FILE,
             VECTORS_FILE,
+            FRONTIER_FILE,
         ] {
             assert!(names.contains(&name), "{name}");
         }
@@ -786,6 +865,11 @@ mod maintenance {
         assert!(restored.verify().unwrap().warnings.is_empty());
         restored.upsert_page(&SAMPLE[1]).unwrap();
         assert_eq!(restored.compact().unwrap().segments_after, 1);
+        assert!(
+            PriorityFrontier::load_checkpoint(&fresh.join(FRONTIER_FILE))
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             std::fs::read(fresh.join(SCHEDULE_FILE)).unwrap(),
             b"{\"schedule\":1}"
@@ -794,33 +878,45 @@ mod maintenance {
         LocalIndex::restore(&backup, &source).unwrap();
         let replaced = LocalIndex::open(&source).unwrap();
         assert!(!replaced.has_url("https://later.example/"));
-        assert_eq!(file_names(root.path()), ["backup", "index", "nested"]);
+        assert_eq!(
+            file_names(root.path()),
+            [
+                "backup",
+                "backup.rxng-op.lock",
+                "index",
+                "index.rxng-op.lock",
+                "nested"
+            ]
+        );
     }
 
     #[test]
-    fn restore_repairs_an_index_that_no_longer_opens() {
+    fn restore_refuses_a_directory_without_commit_metadata() {
         let root = TempDir::new().unwrap();
         let (source, backup, _) = backed_up(root.path());
         std::fs::remove_file(source.join("meta.json")).unwrap();
         assert!(LocalIndex::open(&source).is_err());
-        LocalIndex::restore(&backup, &source).unwrap();
-        assert_eq!(LocalIndex::open(&source).unwrap().document_count(), 2);
+        let files = file_names(&source);
+        assert!(LocalIndex::restore(&backup, &source).is_err());
+        assert_eq!(file_names(&source), files);
     }
 
     #[test]
     fn restore_keeps_files_it_does_not_know() {
         let root = TempDir::new().unwrap();
         let (source, backup, _) = backed_up(root.path());
-        std::fs::write(source.join("notes.txt"), "keep me").unwrap();
+        let document = "0123456789abcdef0123456789abcdef.pdf";
+        std::fs::write(source.join(document), "keep me").unwrap();
         let report = LocalIndex::restore(&backup, &source).unwrap();
-        let kept = report.previous_dir.unwrap().join("notes.txt");
+        let kept = report.previous_dir.unwrap().join(document);
         assert_eq!(std::fs::read_to_string(kept).unwrap(), "keep me");
 
         let unrelated = root.path().join("documents");
         std::fs::create_dir(&unrelated).unwrap();
-        std::fs::write(unrelated.join("notes.txt"), "keep me").unwrap();
+        std::fs::write(unrelated.join(document), "keep me").unwrap();
+        std::fs::write(unrelated.join("meta.json"), "{}").unwrap();
         assert!(LocalIndex::restore(&backup, &unrelated).is_err());
-        assert_eq!(file_names(&unrelated), ["notes.txt"]);
+        assert_eq!(file_names(&unrelated), [document, "meta.json"]);
     }
 
     /// Restoring must fail and leave the target and its surroundings alone.
@@ -832,6 +928,198 @@ mod maintenance {
         assert_eq!(file_names(source), before);
         assert_eq!(file_names(root), around);
         assert_eq!(LocalIndex::open(source).unwrap().document_count(), 2);
+    }
+
+    #[test]
+    fn live_operations_reject_invalid_managed_metadata() {
+        let dir = TempDir::new().unwrap();
+        let index = index_with(dir.path(), &SAMPLE);
+        let managed = dir.path().join(".managed.json");
+        std::fs::write(managed, br#"["unknown.txt"]"#).unwrap();
+
+        assert!(index.compact().unwrap_err().contains(".managed.json"));
+        assert!(!LocalIndex::verify_dir(dir.path()).unwrap().ok);
+        drop(index);
+        assert!(
+            LocalIndex::open_for_write(dir.path())
+                .err()
+                .unwrap()
+                .contains(".managed.json")
+        );
+        assert!(
+            LocalIndex::migrate(dir.path())
+                .unwrap_err()
+                .contains(".managed.json")
+        );
+    }
+
+    #[test]
+    fn verify_checks_the_crawler_checkpoint() {
+        let dir = TempDir::new().unwrap();
+        let index = index_with(dir.path(), &SAMPLE);
+        std::fs::write(dir.path().join(FRONTIER_FILE), "{").unwrap();
+        let report = index.verify().unwrap();
+        assert!(!report.ok);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains(FRONTIER_FILE))
+        );
+    }
+
+    #[test]
+    fn restore_rejects_non_index_managed_files_with_valid_checksums() {
+        use sha2::{Digest, Sha256};
+
+        let root = TempDir::new().unwrap();
+        let (source, backup, _) = backed_up(root.path());
+        let sentinel = root.path().join("sentinel.txt");
+        std::fs::write(&sentinel, "keep me").unwrap();
+        let managed = ".managed.json";
+        let invalid = br#"["sentinel.txt"]"#;
+        std::fs::write(backup.join(managed), invalid).unwrap();
+        edit_manifest(&backup, |manifest| {
+            let entry = manifest
+                .files
+                .iter_mut()
+                .find(|file| file.name == managed)
+                .unwrap();
+            manifest.total_bytes -= entry.bytes;
+            entry.bytes = invalid.len() as u64;
+            manifest.total_bytes += entry.bytes;
+            entry.sha256 = Sha256::digest(invalid)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+        });
+        assert_rejected(root.path(), &source, &backup, "unsafe file name");
+        let writer = LocalIndex::open_for_write(&source).unwrap();
+        writer.upsert_page(&SAMPLE[1]).unwrap();
+        writer.compact().unwrap();
+        assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "keep me");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_loaders_reject_symlinks_and_atomic_schedule_save_ignores_old_temp_name() {
+        let root = TempDir::new().unwrap();
+        let sentinel = root.path().join("sentinel");
+        std::fs::write(&sentinel, "keep me").unwrap();
+        let schedule_tmp = root.path().join(format!("{SCHEDULE_FILE}.tmp"));
+        std::os::unix::fs::symlink(&sentinel, schedule_tmp).unwrap();
+        rustxng::localindex::schedule::Schedule::default()
+            .save(root.path())
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "keep me");
+
+        for name in [INDEX_META_FILE, VECTORS_FILE] {
+            let path = root.path().join(name);
+            std::os::unix::fs::symlink(&sentinel, path).unwrap();
+        }
+        assert!(
+            IndexMeta::load(root.path())
+                .unwrap_err()
+                .contains("not a regular file")
+        );
+        assert!(
+            VectorStore::open(root.path())
+                .unwrap_err()
+                .contains("not a regular file")
+        );
+    }
+
+    #[test]
+    fn sidecar_byte_limits_are_checked_before_decoding() {
+        let root = TempDir::new().unwrap();
+        for (name, bytes) in [
+            (INDEX_META_FILE, 64 * 1024),
+            (VECTORS_FILE, 256 * 1024 * 1024),
+        ] {
+            std::fs::File::create(root.path().join(name))
+                .unwrap()
+                .set_len(bytes + 1)
+                .unwrap();
+        }
+        assert!(
+            IndexMeta::load(root.path())
+                .unwrap_err()
+                .contains("byte limit")
+        );
+        assert!(
+            VectorStore::open(root.path())
+                .unwrap_err()
+                .contains("byte limit")
+        );
+    }
+
+    #[test]
+    fn operation_lock_blocks_reinitializing_an_interrupted_replacement() {
+        let root = TempDir::new().unwrap();
+        let (source, backup, _) = backed_up(root.path());
+        let recovery = root.path().join("index.rxng-recovery");
+        std::fs::rename(&source, &recovery).unwrap();
+
+        assert!(
+            LocalIndex::open_for_write(&source)
+                .err()
+                .unwrap()
+                .contains("rxng-recovery")
+        );
+        assert!(LocalIndex::restore(&backup, &source).is_err());
+        assert!(!source.exists());
+        assert_eq!(LocalIndex::open(&recovery).unwrap().document_count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_and_restore_reject_overlap_through_existing_symlink_ancestors() {
+        let root = TempDir::new().unwrap();
+        let (source, backup, _) = backed_up(root.path());
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&source, &alias).unwrap();
+        let reader = LocalIndex::open(&source).unwrap();
+        for dest in [
+            alias.clone(),
+            alias.join("missing/subdir"),
+            root.path().to_path_buf(),
+        ] {
+            assert!(reader.backup(&dest).unwrap_err().contains("overlap"));
+        }
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&backup, &alias).unwrap();
+        for dest in [
+            alias.clone(),
+            alias.join("missing/subdir"),
+            root.path().to_path_buf(),
+        ] {
+            assert!(
+                LocalIndex::restore(&backup, &dest)
+                    .unwrap_err()
+                    .contains("overlap")
+            );
+        }
+        assert!(!alias.join("missing").exists());
+    }
+
+    #[test]
+    fn restore_bounds_manifest_and_declared_file_sizes() {
+        let root = TempDir::new().unwrap();
+        let (source, backup, original) = backed_up(root.path());
+        edit_manifest(&backup, |manifest| {
+            manifest.files[0].bytes = 4 * 1024 * 1024 * 1024 + 1;
+        });
+        assert_rejected(root.path(), &source, &backup, "byte budget");
+
+        edit_manifest(&backup, |manifest| *manifest = original);
+        let path = backup.join(BACKUP_MANIFEST_FILE);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(8 * 1024 * 1024 + 1)
+            .unwrap();
+        assert_rejected(root.path(), &source, &backup, "byte limit");
     }
 
     #[test]
@@ -910,7 +1198,10 @@ mod maintenance {
         damage(&source, "store");
         let index = LocalIndex::open(&source).unwrap();
         assert!(index.backup(&root.path().join("backup")).is_err());
-        assert_eq!(file_names(root.path()), ["index"]);
+        assert_eq!(
+            file_names(root.path()),
+            ["backup.rxng-op.lock", "index", "index.rxng-op.lock"]
+        );
     }
 
     #[test]
@@ -920,7 +1211,15 @@ mod maintenance {
         let writer = LocalIndex::open_for_write(&source).unwrap();
         assert!(LocalIndex::restore(&backup, &source).is_err());
         writer.upsert_page(&SAMPLE[1]).unwrap();
-        assert_eq!(file_names(root.path()), ["backup", "index"]);
+        assert_eq!(
+            file_names(root.path()),
+            [
+                "backup",
+                "backup.rxng-op.lock",
+                "index",
+                "index.rxng-op.lock"
+            ]
+        );
     }
 }
 

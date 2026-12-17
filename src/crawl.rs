@@ -310,48 +310,68 @@ pub fn sitemap_locations(xml: &[u8], limit: usize) -> Result<(bool, Vec<SitemapU
     use quick_xml::Reader;
     use quick_xml::events::Event;
 
+    const MAX_SITEMAP_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_SITEMAP_DEPTH: usize = 64;
+    const MAX_FIELD_BYTES: usize = 8192;
+
+    if xml.len() > MAX_SITEMAP_BYTES {
+        return Err("sitemap exceeds the 16 MiB limit".to_string());
+    }
     let mut reader = Reader::from_reader(xml);
     let mut index = None;
     let mut urls = Vec::new();
     let mut entry = None::<SitemapUrl>;
+    let mut field_start = None;
     let mut depth = 0usize;
     loop {
+        let start = reader.buffer_position() as usize;
         match reader.read_event().map_err(|error| error.to_string())? {
             Event::Start(element) => {
                 depth += 1;
+                if depth > MAX_SITEMAP_DEPTH {
+                    return Err("sitemap exceeds the nesting limit".to_string());
+                }
                 let name = element.local_name();
                 if index.is_none() {
-                    index = match name.as_ref() {
-                        "urlset" => Some(false),
-                        "sitemapindex" => Some(true),
-                        _ => return Err("not a sitemap document".into()),
-                    };
-                    continue;
-                }
-                if depth == 2
+                    index = Some(sitemap_root(name.as_ref())?);
+                } else if depth == 2
                     && matches!(
                         (index, name.as_ref()),
                         (Some(false), "url") | (Some(true), "sitemap")
                     )
                 {
                     entry = Some(SitemapUrl::default());
-                }
-                if let Some(entry) = entry.as_mut()
-                    && depth == 3
+                } else if depth == 3
+                    && entry.is_some()
                     && matches!(name.as_ref(), "loc" | "lastmod" | "priority" | "changefreq")
                 {
-                    let text = reader
-                        .read_text(element.name())
+                    field_start = Some(reader.buffer_position() as usize);
+                } else if depth > 3 {
+                    field_start = None;
+                }
+            }
+            Event::Empty(element) => {
+                if depth == MAX_SITEMAP_DEPTH {
+                    return Err("sitemap exceeds the nesting limit".to_string());
+                }
+                if index.is_none() {
+                    index = Some(sitemap_root(element.local_name().as_ref())?);
+                } else if depth >= 3 {
+                    field_start = None;
+                }
+            }
+            Event::End(element) => {
+                if depth == 3
+                    && let Some(entry) = entry.as_mut()
+                    && let Some(field_start) = field_start.take()
+                    && start - field_start <= MAX_FIELD_BYTES
+                {
+                    let text = std::str::from_utf8(&xml[field_start..start])
                         .map_err(|error| error.to_string())?;
-                    // read_text consumes the closing tag.
-                    depth -= 1;
                     let text =
-                        quick_xml::escape::unescape(&text).map_err(|error| error.to_string())?;
-                    if text.len() > 8192 {
-                        continue;
-                    }
+                        quick_xml::escape::unescape(text).map_err(|error| error.to_string())?;
                     let text = text.trim();
-                    match name.as_ref() {
+                    match element.local_name().as_ref() {
                         "loc" => {
                             if let Some(url) = normalize_url(text) {
                                 entry.url = url;
@@ -368,10 +388,7 @@ pub fn sitemap_locations(xml: &[u8], limit: usize) -> Result<(bool, Vec<SitemapU
                         "changefreq" => entry.changefreq = ChangeFreq::parse(text),
                         _ => {}
                     }
-                }
-            }
-            Event::End(_) => {
-                if depth == 2
+                } else if depth == 2
                     && let Some(entry) = entry.take()
                     && !entry.url.is_empty()
                 {
@@ -389,6 +406,14 @@ pub fn sitemap_locations(xml: &[u8], limit: usize) -> Result<(bool, Vec<SitemapU
     index
         .map(|index| (index, urls))
         .ok_or_else(|| "empty sitemap document".into())
+}
+
+fn sitemap_root(name: &str) -> Result<bool, String> {
+    match name {
+        "urlset" => Ok(false),
+        "sitemapindex" => Ok(true),
+        _ => Err("not a sitemap document".to_string()),
+    }
 }
 
 /// Resolves sitemap links against the page URL.

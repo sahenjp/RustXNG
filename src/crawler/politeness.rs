@@ -45,14 +45,14 @@ impl HostPoliteness {
 
     pub fn set_crawl_delay(&self, host: &str, delay_ms: u64) {
         self.hosts()
-            .entry(host.to_owned())
+            .entry(host_key(host))
             .or_default()
             .crawl_delay_ms = delay_ms.min(MAX_CRAWL_DELAY_MS);
     }
 
     /// Acquires a request slot and advances the host's start time atomically.
     pub fn try_acquire(&self, host: &str, now: u64) -> Option<HostPermit<'_>> {
-        let host = host.to_owned();
+        let host = host_key(host);
         let mut hosts = self.hosts();
         let state = hosts.entry(host.clone()).or_default();
         if state.in_flight >= self.max_concurrent_per_host
@@ -71,7 +71,7 @@ impl HostPoliteness {
 
     /// Returns the timed wait for a host, or None while its slots are full.
     pub fn wait_for_host_ms(&self, host: &str, now: u64) -> Option<u64> {
-        self.hosts().get(host).map_or(Some(0), |state| {
+        self.hosts().get(&host_key(host)).map_or(Some(0), |state| {
             (state.in_flight < self.max_concurrent_per_host)
                 .then(|| state.next_start_at(self.delay_ms).saturating_sub(now))
         })
@@ -89,7 +89,7 @@ impl HostPoliteness {
     /// Backs off after a 429 or 503, using Retry-After in seconds if present.
     pub fn back_off(&self, host: &str, now: u64, retry_after: Option<u64>) {
         let mut hosts = self.hosts();
-        let state = hosts.entry(host.to_owned()).or_default();
+        let state = hosts.entry(host_key(host)).or_default();
         let exponential = 1_000u64 << state.backoff_count.min(12);
         let advised = retry_after.unwrap_or(0).saturating_mul(1_000);
         let delay = exponential.max(advised).min(MAX_BACKOFF_MS);
@@ -99,7 +99,7 @@ impl HostPoliteness {
 
     /// Resets the failure streak after a success outside an active backoff.
     pub fn record_success(&self, host: &str, now: u64) {
-        if let Some(state) = self.hosts().get_mut(host)
+        if let Some(state) = self.hosts().get_mut(&host_key(host))
             && now >= state.backoff_until
         {
             state.backoff_count = 0;
@@ -123,4 +123,8 @@ impl Drop for HostPermit<'_> {
             state.in_flight -= 1;
         }
     }
+}
+
+fn host_key(host: &str) -> String {
+    host.trim_end_matches('.').to_ascii_lowercase()
 }

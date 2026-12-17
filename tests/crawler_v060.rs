@@ -426,3 +426,125 @@ fn adaptive_schedule_loads_legacy_state_and_persists_new_intervals() {
     schedule.save(dir.path()).unwrap();
     assert_eq!(Schedule::load(dir.path()).unwrap(), schedule);
 }
+
+#[test]
+fn restored_ready_entries_wait_through_clock_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frontier.json");
+    let mut frontier = PriorityFrontier::new(2);
+    let mut retry = entry("https://a.test/retry", CrawlSource::Seed);
+    retry.not_before = 50;
+    assert!(frontier.push(retry.clone(), 50));
+    assert!(frontier.push(entry("https://a.test/due", CrawlSource::Seed), 0));
+    frontier.save_checkpoint(&path).unwrap();
+
+    let mut restored = PriorityFrontier::load_checkpoint(&path).unwrap();
+    assert_eq!(restored.pop_ready(49).unwrap().url, "https://a.test/due");
+    assert!(restored.pop_ready(49).is_none());
+    assert_eq!(restored.next_ready_at(), Some(50));
+    assert_eq!(restored.pop_ready(50).unwrap(), retry);
+}
+
+#[test]
+fn politeness_canonicalizes_every_host_state_lookup() {
+    let gate = HostPoliteness::new(1, 0);
+    gate.set_crawl_delay("EXAMPLE.COM.", 10);
+    let permit = gate.try_acquire("example.com", 0).unwrap();
+    assert!(!gate.is_host_available("EXAMPLE.COM", 10));
+    assert_eq!(gate.wait_for_host_ms("example.com.", 10), None);
+    drop(permit);
+    assert_eq!(gate.wait_for_host_ms("EXAMPLE.COM", 0), Some(10));
+
+    gate.back_off("EXAMPLE.COM", 10, None);
+    assert!(!gate.is_host_available("example.com.", 1009));
+    gate.record_success("example.com.", 1010);
+    gate.back_off("example.com", 1010, None);
+    assert_eq!(gate.wait_for_host_ms("EXAMPLE.COM.", 1010), Some(1000));
+}
+
+#[test]
+fn sitemaps_bound_bytes_depth_and_fields() {
+    let too_large = vec![b' '; 16 * 1024 * 1024 + 1];
+    assert!(
+        sitemap_locations(&too_large, 10)
+            .unwrap_err()
+            .contains("16 MiB")
+    );
+    let deep = format!(
+        "<urlset><url><loc>{}x{}</loc></url></urlset>",
+        "<x>".repeat(64),
+        "</x>".repeat(64)
+    );
+    assert!(
+        sitemap_locations(deep.as_bytes(), 10)
+            .unwrap_err()
+            .contains("nesting")
+    );
+    let field = format!(
+        "<urlset><url><loc>https://example.test/</loc><lastmod>{}</lastmod></url></urlset>",
+        "x".repeat(8193)
+    );
+    let (_, entries) = sitemap_locations(field.as_bytes(), 10).unwrap();
+    assert_eq!(entries[0].lastmod, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn crawler_state_loaders_refuse_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    fs::write(&state, "{}").unwrap();
+    for name in ["url-meta.json", "frontier.json"] {
+        std::os::unix::fs::symlink(&state, dir.path().join(name)).unwrap();
+    }
+    assert!(
+        UrlMetaStore::load(dir.path())
+            .unwrap_err()
+            .to_string()
+            .contains("not a regular file")
+    );
+    assert!(
+        PriorityFrontier::load_checkpoint(&dir.path().join("frontier.json"))
+            .unwrap_err()
+            .to_string()
+            .contains("not a regular file")
+    );
+}
+
+#[test]
+fn url_metadata_caps_bytes_and_strings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("url-meta.json");
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(64 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(
+        UrlMetaStore::load(dir.path())
+            .unwrap_err()
+            .to_string()
+            .contains("byte limit")
+    );
+
+    let url = "https://example.test/";
+    let mut store = UrlMetaStore::default();
+    store.record_check(
+        url,
+        0,
+        1,
+        None,
+        None,
+        false,
+        None,
+        &AdaptivePolicy::default(),
+    );
+    let mut json = serde_json::to_value(&store).unwrap();
+    json["entries"][url]["etag"] = "a".repeat(8193).into();
+    fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    assert!(
+        UrlMetaStore::load(dir.path())
+            .unwrap_err()
+            .to_string()
+            .contains("string exceeds")
+    );
+}
