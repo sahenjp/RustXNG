@@ -33,7 +33,7 @@ pub const MAX_PAGENO: u32 = 1000;
 pub const MAX_RESULTS_PER_DOMAIN: usize = 200;
 
 /// Largest `search.local_first_min_results`.
-pub const MAX_LOCAL_FIRST_RESULTS: usize = 100;
+pub const MAX_LOCAL_FIRST_RESULTS: usize = 40;
 
 /// The built-in defaults, embedded at compile time.
 pub const DEFAULT_SETTINGS: &str = include_str!("../settings.toml");
@@ -602,7 +602,7 @@ pub struct Search {
     /// `local_index_merge`. `local_only` is binding: no request can widen it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<SearchMode>,
-    /// Distinct local results that let `local_first` skip external engines.
+    /// Distinct local results required to skip external engines, from 1 to 40.
     pub local_first_min_results: usize,
     /// BM25 score the best local hit needs for the same decision.
     pub local_first_min_score: f64,
@@ -2709,7 +2709,7 @@ engines:
     fn the_local_first_result_threshold_is_bounded() {
         let mut settings = Settings::defaults();
         assert_eq!(settings.search.local_first_min_results, 5);
-        for (value, valid) in [(0, false), (1, true), (100, true), (101, false)] {
+        for (value, valid) in [(0, false), (1, true), (40, true), (41, false)] {
             settings.search.local_first_min_results = value;
             assert_eq!(settings.validate().is_ok(), valid, "{value}");
         }

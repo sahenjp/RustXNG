@@ -83,7 +83,10 @@ class OpenApiContractTests(unittest.TestCase):
         modes = [re.sub(r"(?<!^)(?=[A-Z])", "_", variant).lower() for variant in variants]
         self.assertEqual(SPEC["components"]["schemas"]["SearchMode"]["enum"], modes)
         reference = {"$ref": "#/components/schemas/SearchMode"}
-        self.assertEqual(documented_params("/search")["mode"]["schema"], reference)
+        mode = documented_params("/search")["mode"]
+        self.assertTrue(mode["allowEmptyValue"])
+        self.assertEqual(mode["schema"]["anyOf"], [reference, {"type": "string", "enum": [""]}])
+        self.assertIn("`mode=`", mode["description"])
         response = SPEC["components"]["schemas"]["SearchResponse"]["properties"]
         self.assertEqual(response["search_mode"]["$ref"], reference["$ref"])
         self.assertEqual(response["fallback_used"]["type"], "boolean")

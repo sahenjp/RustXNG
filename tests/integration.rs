@@ -1958,6 +1958,41 @@ async fn readyz_is_not_ready_when_the_local_index_cannot_open() {
     );
 }
 
+#[test]
+fn check_config_requires_an_open_index_in_local_only_mode() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("settings.toml");
+    std::fs::write(
+        &config,
+        r#"
+use_default_settings = false
+
+[search]
+mode = "local_only"
+local_index_path = ""
+wikipedia_index_path = ""
+
+[[engines]]
+name = "mwmbl"
+engine = "mwmbl"
+shortcut = "mwm"
+categories = ["general"]
+"#,
+    )
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rustxng"))
+        .args(["--check-config", "--config"])
+        .arg(config)
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["engines"], 1);
+    assert_eq!(report["local_index"], false);
+    assert_eq!(report["ready"], false);
+}
+
 /// MCP over Streamable HTTP is opt-in, and once enabled it answers the
 /// protocol's initialize request on the shared listener.
 #[tokio::test]

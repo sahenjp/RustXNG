@@ -33,22 +33,41 @@ struct External {
 
 impl External {
     async fn start(results: &[(&str, &str)]) -> Self {
-        let results: Vec<Value> = results
-            .iter()
-            .map(|(url, title)| {
-                json!({
-                    "url": url,
-                    "title": [{"value": title}],
-                    "extract": [{"value": "The needle as the web sees it."}],
-                })
-            })
-            .collect();
+        Self::start_with_scoped(results, results).await
+    }
+
+    async fn start_with_scoped(results: &[(&str, &str)], scoped: &[(&str, &str)]) -> Self {
+        fn payload(results: &[(&str, &str)]) -> Value {
+            Value::Array(
+                results
+                    .iter()
+                    .map(|(url, title)| {
+                        json!({
+                            "url": url,
+                            "title": [{"value": title}],
+                            "extract": [{"value": "The needle as the web sees it."}],
+                        })
+                    })
+                    .collect(),
+            )
+        }
+        let results = payload(results);
+        let scoped = payload(scoped);
         let requests = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&requests);
         let app = Router::new().fallback(move |uri: Uri| {
             counter.fetch_add(1, Ordering::SeqCst);
             let body = match uri.path() {
-                "/api/v1/search/" => json!(results),
+                "/api/v1/search/" => {
+                    let is_scoped =
+                        url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+                            .any(|(_, value)| value.starts_with("site:"));
+                    if is_scoped {
+                        scoped.clone()
+                    } else {
+                        results.clone()
+                    }
+                }
                 _ => json!({"data": []}),
             };
             async move { Json(body).into_response() }
@@ -176,6 +195,77 @@ async fn local_only_sends_no_request_on_an_instance_with_engines() {
 }
 
 #[tokio::test]
+async fn local_only_skips_wikidata_and_network_answerers() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let attempted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = Arc::clone(&attempted);
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = proxy.accept().await {
+            let mut line = String::new();
+            if BufReader::new(socket).read_line(&mut line).await.is_ok() {
+                observed.lock().unwrap().push(line);
+            }
+        }
+    });
+
+    let article = "https://en.wikipedia.org/wiki/Python_(programming_language)";
+    let external = External::start(&[(article, "Needle chapter 0")]).await;
+    let directory = tempfile::tempdir().unwrap();
+    build_index(directory.path(), &[article]);
+
+    for mode in [Some(SearchMode::LocalOnly), None] {
+        let mut configured = settings(&external, directory.path());
+        configured.search.mode = mode;
+        configured.search.official_sites = true;
+        configured.search.official_sites_wait_ms = 1_000;
+        configured.engines[0].name = "wikipedia".into();
+        configured
+            .outgoing
+            .proxies
+            .insert("https".into(), proxy_url.clone());
+        let searcher = Searcher::new(configured).unwrap();
+        let request_mode = if mode.is_some() {
+            SearchMode::Hybrid
+        } else {
+            SearchMode::LocalOnly
+        };
+        for query in ["needle", "python needle", "weather needle"] {
+            let mut request = SearchRequest::new(Query::parse(query, &searcher.registry, &[]));
+            request.mode = Some(request_mode);
+            request.include_raw_content = true;
+            let response = searcher.search(request).await;
+            assert_eq!(response.engines, ["local_index"], "{query}");
+            assert!(response.answers.is_empty(), "{query}");
+            assert!(response.results.iter().all(|result| {
+                result.raw_content.is_none()
+                    && result.raw_content_status.as_deref() == Some("not_requested")
+            }));
+        }
+        assert_eq!(external.requests(), 0);
+        assert!(attempted.lock().unwrap().is_empty());
+        if mode.is_none() {
+            search(&searcher, "weather needle", Some(SearchMode::Hybrid)).await;
+        }
+    }
+    let attempted = attempted.lock().unwrap();
+    assert!(
+        attempted
+            .iter()
+            .any(|line| line.contains("query.wikidata.org:443")),
+        "{attempted:?}"
+    );
+    assert!(
+        attempted
+            .iter()
+            .any(|line| line.contains("geocoding-api.open-meteo.com:443")),
+        "{attempted:?}"
+    );
+}
+
+#[tokio::test]
 async fn strict_engine_names_stay_strict_in_local_only() {
     let external = External::start(&[]).await;
     let directory = tempfile::tempdir().unwrap();
@@ -212,7 +302,10 @@ async fn local_first_with_strong_hits_sends_no_request() {
 #[tokio::test]
 async fn local_first_falls_back_and_merges_the_hits_it_already_has() {
     let external = External::start(&[
-        ("https://www.docs.example/one/?utm_source=web", "Needle one"),
+        (
+            "https://www.docs.example/one/?utm_source=web",
+            "Needle chapter 0",
+        ),
         ("https://web.example/needle", "Web needle"),
     ])
     .await;
@@ -240,6 +333,105 @@ async fn local_first_falls_back_and_merges_the_hits_it_already_has() {
 }
 
 #[tokio::test]
+async fn local_first_falls_back_when_cross_host_reprints_distill_to_one_result() {
+    let external = External::start(&[("https://web.example/needle", "Independent evidence")]).await;
+    let directory = tempfile::tempdir().unwrap();
+    let index = LocalIndex::open_for_write(directory.path()).unwrap();
+    for number in 0..5 {
+        index
+            .add(&Page {
+                url: &format!("https://publisher{number}.example/needle"),
+                title: "Needle reference",
+                body: "All five publishers reprinted the same needle reference.",
+                lang: "en",
+                snippet: "",
+            })
+            .unwrap();
+    }
+    index.commit().unwrap();
+    let mut configured = settings(&external, directory.path());
+    configured.search.local_first_min_score = 0.0;
+    configured.search.embedding_url.clear();
+    for fuzzy in [false, true] {
+        configured.search.dedup_fuzzy = fuzzy;
+        let searcher = Searcher::new(configured.clone()).unwrap();
+        let before = external.requests();
+        let local = search(&searcher, "needle", Some(SearchMode::LocalOnly)).await;
+        assert_eq!(local.results.len(), 1);
+        assert_eq!(local.results[0].merged_sources.len(), 4);
+        let response = search(&searcher, "needle", Some(SearchMode::LocalFirst)).await;
+        assert_eq!(response.fallback_used, Some(true));
+        assert_eq!(response.results.len(), 2);
+        assert!(external.requests() > before);
+    }
+}
+
+#[tokio::test]
+async fn the_maximum_local_first_threshold_works_with_one_index() {
+    let external = External::start(&[]).await;
+    let directory = tempfile::tempdir().unwrap();
+    let urls: Vec<_> = (0..45)
+        .map(|number| format!("https://publisher{number}.example/needle"))
+        .collect();
+    build_index(
+        directory.path(),
+        &urls.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    let mut configured = settings(&external, directory.path());
+    configured.search.local_first_min_results = 40;
+    configured.search.local_first_min_score = 0.0;
+    configured.search.embedding_url.clear();
+    let searcher = Searcher::new(configured).unwrap();
+    let first = search(&searcher, "needle", Some(SearchMode::LocalFirst)).await;
+    assert_eq!(first.fallback_used, Some(false));
+    assert_eq!(first.results.len(), 40);
+    assert!(first.paging);
+    assert_eq!(external.requests(), 0);
+
+    let mut request = SearchRequest::new(Query::parse("needle", &searcher.registry, &[]));
+    request.mode = Some(SearchMode::LocalFirst);
+    request.pageno = 2;
+    let next = searcher.search(request).await;
+    assert_eq!(next.results.len(), 5);
+    assert!(!next.paging);
+    assert!(next.results.iter().all(|result| {
+        first
+            .results
+            .iter()
+            .all(|previous| previous.url != result.url)
+    }));
+}
+
+#[tokio::test]
+async fn site_scoped_retry_adds_external_provenance_to_a_local_result() {
+    let url = "https://docs.python.org/3/needle";
+    let external = External::start_with_scoped(&[], &[(url, "Needle chapter 0")]).await;
+    let directory = tempfile::tempdir().unwrap();
+    let index = LocalIndex::open_for_write(directory.path()).unwrap();
+    index
+        .add(&Page {
+            url,
+            title: "Needle chapter 0",
+            body: "Python needle reference documentation.",
+            lang: "en",
+            snippet: "",
+        })
+        .unwrap();
+    index.commit().unwrap();
+    let mut configured = settings(&external, directory.path());
+    configured.search.embedding_url.clear();
+    let searcher = Searcher::new(configured).unwrap();
+
+    let response = search(&searcher, "python needle", Some(SearchMode::Hybrid)).await;
+    let found = find(&response, "docs.python.org/3/needle");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].engines, ["local_index", "mwmbl"]);
+    assert_eq!(found[0].positions.len(), found[0].engines.len());
+    assert_eq!(found[0].source_family.as_deref(), Some("hybrid"));
+    assert_eq!(external.requests(), 2);
+}
+
+#[tokio::test]
 async fn local_first_falls_back_when_hits_are_many_but_weak() {
     let external = External::start(&[("https://web.example/needle", "Web needle")]).await;
     let directory = tempfile::tempdir().unwrap();
@@ -256,7 +448,10 @@ async fn local_first_falls_back_when_hits_are_many_but_weak() {
 #[tokio::test]
 async fn hybrid_merges_duplicates_times_the_index_and_applies_its_weight() {
     let external = External::start(&[
-        ("http://www.docs.example/one/?utm_source=web", "Needle one"),
+        (
+            "http://www.docs.example/one/?utm_source=web",
+            "Needle chapter 0",
+        ),
         ("https://web.example/needle", "Web needle"),
     ])
     .await;
@@ -398,6 +593,35 @@ async fn html_paging_links_keep_the_mode() {
 }
 
 #[tokio::test]
+async fn local_only_readiness_changes_when_the_last_index_is_removed() {
+    let external = External::start(&[]).await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("wiki");
+    build_index(&path, &["https://en.wikipedia.org/wiki/Needle"]);
+    let mut configured = settings(&external, &directory.path().join("missing"));
+    configured.search.mode = Some(SearchMode::LocalOnly);
+    configured.search.wikipedia_index_path = path.display().to_string();
+    let state = AppState::new(Searcher::new(configured).unwrap());
+    let searcher = Arc::clone(&state.searcher);
+    let app = router(state);
+
+    let (status, body) = get_json(&app, "/readyz").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ready"], true);
+    assert_eq!(body["local_index"], true);
+    assert!(body["engines"].as_u64().unwrap() > 0);
+
+    std::fs::rename(&path, directory.path().join("removed-wiki")).unwrap();
+    searcher.reload_local_indexes();
+    let (status, body) = get_json(&app, "/readyz").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["ready"], false);
+    assert_eq!(body["local_index"], false);
+    assert!(body["engines"].as_u64().unwrap() > 0);
+    assert_eq!(body["reasons"], json!(["no local index is available"]));
+}
+
+#[tokio::test]
 async fn a_reload_picks_up_new_replaced_and_removed_indexes() {
     let external = External::start(&[]).await;
     let directory = tempfile::tempdir().unwrap();
@@ -487,5 +711,39 @@ async fn mcp_search_runs_the_requested_mode() {
     let output = result.structured_content.expect("structured content");
     assert!(output.get("search_mode").is_none());
     assert!(output["results"][0].get("source_family").is_none());
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn mcp_drops_mode_metadata_at_a_320_character_budget() {
+    let external = External::start(&[("https://x.test/a", "X")]).await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut configured = settings(&external, &directory.path().join("missing"));
+    configured.search.embedding_url.clear();
+    configured.plugins.disabled.push("hostnames".into());
+    let searcher = Searcher::new(configured).unwrap();
+    let client = connect(searcher).await;
+    let full = client
+        .call_tool(search_call(
+            json!({"query": "needle", "mode": "external_only", "limit": 1}),
+        ))
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(full["search_mode"], "external_only");
+    let mut args = json!({"query": "needle", "limit": 1, "max_payload_chars": 320});
+    let plain = client.call_tool(search_call(args.clone())).await.unwrap();
+    assert_ne!(plain.is_error, Some(true), "{plain:?}, full: {full}");
+
+    args["mode"] = "external_only".into();
+    let with_mode = client.call_tool(search_call(args)).await.unwrap();
+    assert_ne!(with_mode.is_error, Some(true), "{with_mode:?}");
+    let plain = plain.structured_content.unwrap();
+    let output = with_mode.structured_content.unwrap();
+    assert_eq!(output, plain);
+    assert_eq!(output["results"][0]["url"], "https://x.test/a");
+    assert!(!output["results"][0]["snippet"].as_str().unwrap().is_empty());
+    assert!(serde_json::to_string(&output).unwrap().chars().count() <= 320);
     client.cancel().await.unwrap();
 }

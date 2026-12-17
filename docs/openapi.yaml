@@ -74,7 +74,8 @@ components:
       enum: [hybrid, local_first, local_only, external_only]
       description: |
         検索元の使い分け。`hybrid` は自前の索引と外部エンジンを並行して引く。`local_first` は
-        索引を先に引き、件数かスコアが足りないときだけ外部エンジンへ問い合わせる。`local_only` は
+        索引を先に引き、重複を統合した後の件数かスコアが足りないときだけ外部エンジンへ問い合わせる。
+        件数のしきい値 `search.local_first_min_results` は 1〜40。`local_only` は
         索引だけを使い、外部へ問い合わせない。`external_only` は外部エンジンだけを使う
         （`engines` で索引を明示した場合を除く）。
     ScoreBreakdown:
@@ -443,9 +444,14 @@ paths:
         - { name: strategy, in: query, schema: { type: string, enum: [parallel, staged] } }
         - name: mode
           in: query
-          schema: { $ref: '#/components/schemas/SearchMode' }
+          allowEmptyValue: true
+          schema:
+            anyOf:
+              - $ref: '#/components/schemas/SearchMode'
+              - { type: string, enum: [''] }
           description: |
-            省略時は設定の search.mode。未知の値は 400。設定が local_only のとき、または外部エンジンが
+            空文字 (`mode=`) は省略と同じ扱い。省略時は設定の search.mode。未知の値は 400。
+            設定が local_only のとき、または外部エンジンが
             1 つもないときは、どの値を指定しても local_only として扱う。local_only では
             include_raw_content=1 でも本文を取得しない。
       responses:
@@ -678,7 +684,9 @@ paths:
   /readyz:
     get:
       summary: 検索可能性の確認
-      description: 構成された検索元（engines 数）またはローカル索引の有無を返す。どちらも無ければ 503。外部への問い合わせはしない。
+      description: |
+        有効な外部エンジンか開いているローカル索引があれば 200。
+        `local_only` では開いているローカル索引が必須で、無ければ 503。外部への問い合わせはしない。
       responses:
         '200':
           description: 検索できる構成

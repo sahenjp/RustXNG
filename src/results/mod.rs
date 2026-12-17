@@ -486,8 +486,22 @@ impl ResultContainer {
                     deep_page,
                 };
                 let key = dedup_key_with(&result.url, self.dedup.url_variants);
-                match self.index.get(&key).copied() {
+                // Hosts that differ by www can serve independent pages at the same path.
+                let existing = self.index.get(&key).copied().or_else(|| {
+                    if !self.dedup.url_variants {
+                        return None;
+                    }
+                    let title = normalize_title_for_dedup(&result.title);
+                    if title.is_empty() {
+                        return None;
+                    }
+                    let alternate = www_variant_key(&result.url)?;
+                    let index = *self.index.get(&alternate)?;
+                    (normalize_title_for_dedup(&self.main[index].title) == title).then_some(index)
+                });
+                match existing {
                     Some(existing) => {
+                        self.index.insert(key, existing);
                         let merged = &mut self.main[existing];
                         let ranks = &mut self.source_ranks[existing];
                         match merged
@@ -698,6 +712,18 @@ impl ResultContainer {
 /// Whether an engine name is one of this instance's own indexes.
 pub(crate) fn is_local_source(name: &str) -> bool {
     name.eq_ignore_ascii_case("local_index") || name.eq_ignore_ascii_case("wikipedia_index")
+}
+
+impl SearchResult {
+    pub(crate) fn merge_provenance(&mut self, other: Self) {
+        for (engine, position) in other.engines.into_iter().zip(other.positions) {
+            if !self.engines.contains(&engine) {
+                self.engines.push(engine);
+                self.positions.push(position);
+            }
+        }
+        self.source_family = Some(source_family(&self.engines).to_string());
+    }
 }
 
 /// The [SearchResult::source_family] of a result these engines returned.
@@ -1157,8 +1183,7 @@ pub fn filter_results(
 ///   `&c=d`) never collapses into `?a=b&c=d` (two parameters);
 /// - query order is preserved, since servers may treat it as significant.
 ///
-/// A leading `www.` is ignored, and a Wikipedia article has one key whatever
-/// its title's percent-encoding, so an index and an engine agree on a page.
+/// A Wikipedia article has one key across equivalent title encodings.
 ///
 /// Copy markers are stripped only when they are unmistakable: a dedicated AMP
 /// or print query flag, a trailing `/amp` or `/print` segment that follows a
@@ -1177,15 +1202,10 @@ fn dedup_key_with(url: &str, strip_variants: bool) -> String {
     };
     parsed.set_fragment(None);
     let _ = parsed.set_scheme("https");
+    let host = parsed.host_str().unwrap_or_default().to_lowercase();
+    let wiki_title = host.ends_with(".wikipedia.org") && parsed.path().starts_with("/wiki/");
     if strip_variants {
-        strip_copy_markers(&mut parsed);
-    }
-    let mut host = parsed.host_str().unwrap_or_default().to_lowercase();
-    if strip_variants
-        && let Some(bare) = host.strip_prefix("www.")
-        && bare.contains('.')
-    {
-        host = bare.to_string();
+        strip_copy_markers(&mut parsed, !wiki_title);
     }
     // `port()` keeps an explicit port unless it is the default for the current
     // scheme, and `set_scheme` does not renormalise, so compare explicitly.
@@ -1204,7 +1224,7 @@ fn dedup_key_with(url: &str, strip_variants: bool) -> String {
     let query = serializer.finish();
     if strip_variants
         && query.is_empty()
-        && authority.ends_with(".wikipedia.org")
+        && wiki_title
         && let Some(article) = crate::official::article_of(&format!("https://{authority}{path}"))
     {
         return crate::official::article_iri(&article).replacen("https://", "", 1);
@@ -1219,11 +1239,24 @@ fn dedup_key_with(url: &str, strip_variants: bool) -> String {
     )
 }
 
+fn www_variant_key(url: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(url).ok()?;
+    let host = parsed.domain()?;
+    let alias = match host.strip_prefix("www.") {
+        Some(bare) if bare.contains('.') => bare.to_string(),
+        Some(_) => return None,
+        None if host.contains('.') => format!("www.{host}"),
+        None => return None,
+    };
+    parsed.set_host(Some(&alias)).ok()?;
+    Some(dedup_key(parsed.as_str()))
+}
+
 /// Remove the copy markers a site adds to the same page.
 ///
 /// Every rule needs a positive marker, so a genuine page whose path contains
 /// the word amp or print (for example /amp/settings) is left alone.
-fn strip_copy_markers(parsed: &mut url::Url) {
+fn strip_copy_markers(parsed: &mut url::Url, strip_path: bool) {
     // Query flags first: ?amp=1, ?print=1, ?output=amp.
     let pairs: Vec<(String, String)> = parsed
         .query_pairs()
@@ -1241,6 +1274,9 @@ fn strip_copy_markers(parsed: &mut url::Url) {
         }
         let query = serializer.finish();
         parsed.set_query(if query.is_empty() { None } else { Some(&query) });
+    }
+    if !strip_path {
+        return;
     }
     // Path suffixes: /a/amp, /a/amp/, /a/amp.html, /a.print.html.
     let mut segments: Vec<String> = parsed
@@ -1398,6 +1434,41 @@ mod tests {
             assert_eq!(scores[0], scores[1], "{local} / {external}");
         }
         assert_ne!(dedup_key("https://www.com/a"), dedup_key("https://com/a"));
+    }
+
+    #[test]
+    fn unrelated_www_and_bare_host_pages_stay_distinct() {
+        let mut container = ResultContainer::new();
+        for (url, title, body) in [
+            (
+                "https://www.docs.example/a",
+                "Install",
+                long_body("installation"),
+            ),
+            ("https://docs.example/a", "Security", long_body("security")),
+        ] {
+            let mut page = SearchResult::new(url, title);
+            page.content = body;
+            container.extend("web", 1.0, vec![EngineItem::Result(page)]);
+        }
+        container.close(|_| 1.0, &[], 0.0, "", 0.0);
+        assert_eq!(container.ordered().len(), 2);
+    }
+
+    #[test]
+    fn wikipedia_article_titles_keep_copy_marker_words() {
+        for title in ["AMP", "Print"] {
+            let url = format!("https://en.wikipedia.org/wiki/{title}");
+            assert_eq!(dedup_key(&url), format!("en.wikipedia.org/wiki/{title}"));
+            assert_eq!(
+                dedup_key(&format!("{url}?utm_source=feed")),
+                dedup_key(&url)
+            );
+        }
+        assert_eq!(
+            dedup_key("https://en.wikipedia.org/wiki/%41MP"),
+            dedup_key("https://en.wikipedia.org/wiki/AMP")
+        );
     }
 
     #[test]
