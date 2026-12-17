@@ -108,7 +108,7 @@ jobs:
         working-directory: tools/page-renderer
       - run: npm test
         working-directory: tools/page-renderer
-      - run: cargo test --locked --test rendered_pages -- --include-ignored
+      - run: cargo test --locked --test rendered_pages -- --include-ignored --test-threads=1
 
   mysql-integration:
     runs-on: ubuntu-latest
