@@ -1,0 +1,628 @@
+//! Time, request and token budgets plus cooperative cancellation.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use super::{ResearchOptions, ResearchReport, ResearchStatus};
+use crate::content::truncate;
+use crate::evidence::EvidenceBundle;
+use crate::mcp::PayloadTokenizer;
+
+/// Content kept per source before whole sources are dropped.
+const CONTENT_FLOOR: usize = 200;
+const SOURCES_FLOOR: usize = 3;
+const QUOTES_FLOOR: usize = 3;
+
+/// Why a run stopped early. Later variants win when several apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum StopReason {
+    TokenBudget = 1,
+    RequestBudget = 2,
+    Timeout = 3,
+    Cancelled = 4,
+}
+
+impl StopReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TokenBudget => "token_budget",
+            Self::RequestBudget => "request_budget",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Cancels the run that holds the matching [`CancelToken`].
+#[derive(Debug)]
+pub struct CancelHandle(watch::Sender<bool>);
+
+impl CancelHandle {
+    pub fn new() -> (Self, CancelToken) {
+        let (sender, receiver) = watch::channel(false);
+        (Self(sender), CancelToken(receiver))
+    }
+
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+}
+
+/// Observes a [`CancelHandle`]. Dropping the handle alone does not cancel.
+#[derive(Debug, Clone)]
+pub struct CancelToken(watch::Receiver<bool>);
+
+impl CancelToken {
+    /// A token that never fires.
+    pub fn never() -> Self {
+        CancelHandle::new().1
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Resolves once the run is cancelled.
+    pub async fn cancelled(&self) {
+        let mut receiver = self.0.clone();
+        if receiver.wait_for(|cancelled| *cancelled).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// The limits one research run shares across its stages.
+#[derive(Debug)]
+pub struct ResearchBudget {
+    started_at: Instant,
+    deadline: Instant,
+    requests_used: AtomicUsize,
+    max_requests: usize,
+    tokenizer: PayloadTokenizer,
+    max_tokens: Option<usize>,
+    cancel: CancelToken,
+    /// Highest-priority limit that refused work; 0 while none has.
+    stopped: AtomicU8,
+}
+
+impl ResearchBudget {
+    pub fn new(options: &ResearchOptions, cancel: CancelToken) -> Self {
+        let started_at = Instant::now();
+        Self {
+            started_at,
+            deadline: started_at + options.timeout,
+            requests_used: AtomicUsize::new(0),
+            max_requests: options.max_requests,
+            tokenizer: options.tokenizer,
+            max_tokens: options.max_tokens,
+            cancel,
+            stopped: AtomicU8::new(0),
+        }
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.started_at.elapsed()
+    }
+
+    pub fn remaining_time(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    pub fn requests_used(&self) -> usize {
+        self.requests_used.load(Ordering::Relaxed)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// Claims one outbound request; a refusal becomes the stop reason.
+    pub fn try_consume_request(&self) -> bool {
+        if self.interrupted() {
+            return false;
+        }
+        let mut used = self.requests_used();
+        let claimed = loop {
+            if used >= self.max_requests {
+                break false;
+            }
+            match self.requests_used.compare_exchange_weak(
+                used,
+                used + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break true,
+                Err(current) => used = current,
+            }
+        };
+        if !claimed {
+            self.stop(StopReason::RequestBudget);
+        }
+        claimed
+    }
+
+    /// Whether the run was cancelled or ran out of time.
+    pub fn interrupted(&self) -> bool {
+        if self.is_cancelled() {
+            self.stop(StopReason::Cancelled);
+            return true;
+        }
+        let expired = self.remaining_time().is_zero();
+        if expired {
+            self.stop(StopReason::Timeout);
+        }
+        expired
+    }
+
+    /// Runs `work` until it finishes, the deadline passes or the run is
+    /// cancelled; `None` means it was cut off. Finished work wins over an
+    /// expired deadline, so results that already arrived are never lost.
+    pub async fn run<F: Future>(&self, work: F) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => {
+                self.stop(StopReason::Cancelled);
+                None
+            }
+            output = work => Some(output),
+            () = tokio::time::sleep_until(self.deadline) => {
+                self.stop(StopReason::Timeout);
+                None
+            }
+        }
+    }
+
+    /// The limit that cut the run short, if any did.
+    pub fn stop_reason(&self) -> Option<&'static str> {
+        self.stopped().map(StopReason::as_str)
+    }
+
+    pub(crate) fn stopped(&self) -> Option<StopReason> {
+        if self.is_cancelled() {
+            return Some(StopReason::Cancelled);
+        }
+        match self.stopped.load(Ordering::Relaxed) {
+            1 => Some(StopReason::TokenBudget),
+            2 => Some(StopReason::RequestBudget),
+            3 => Some(StopReason::Timeout),
+            4 => Some(StopReason::Cancelled),
+            _ => None,
+        }
+    }
+
+    fn stop(&self, reason: StopReason) {
+        self.stopped.fetch_max(reason as u8, Ordering::Relaxed);
+    }
+
+    /// Writes status and usage into the report, trimming it to `max_tokens`.
+    ///
+    /// `evidence_for(n)` rebuilds the bundle for the first `n` sources, so a
+    /// trimmed report never carries evidence about a source it dropped.
+    pub(crate) fn finish(
+        &self,
+        mut report: ResearchReport,
+        evidence_for: impl Fn(usize) -> Option<EvidenceBundle>,
+    ) -> ResearchReport {
+        let elapsed_ms = self.elapsed().as_millis() as u64;
+        report.elapsed_ms = elapsed_ms;
+        report.budget_usage.elapsed_ms = elapsed_ms;
+        report.budget_usage.requests_used = self.requests_used();
+        report.budget_usage.max_requests = self.max_requests;
+        report.budget_usage.max_tokens = self.max_tokens;
+        if let Some(reason) = self.stopped() {
+            mark_stopped(&mut report, reason);
+        }
+        fit_tokens(report, self.tokenizer, evidence_for)
+    }
+}
+
+fn mark_stopped(report: &mut ResearchReport, reason: StopReason) {
+    report.truncated = true;
+    report.stop_reason = Some(reason.as_str().to_string());
+    if reason == StopReason::Cancelled {
+        report.status = ResearchStatus::Cancelled;
+    } else {
+        report.status = ResearchStatus::Partial;
+        report.budget_usage.budget_exhausted = true;
+    }
+}
+
+/// How much of each report part survives trimming.
+#[derive(Debug, Clone, Copy)]
+struct Keep {
+    content: usize,
+    records: usize,
+    mapped: usize,
+    topics: usize,
+    conflicts: usize,
+    quotes: usize,
+    sources: usize,
+    evidence: usize,
+    citations: usize,
+    report: usize,
+    queries: usize,
+    question: usize,
+}
+
+type Field = fn(&mut Keep) -> &mut usize;
+
+impl Keep {
+    fn all(report: &ResearchReport) -> Self {
+        let evidence = report.evidence.as_ref();
+        Self {
+            content: report
+                .sources
+                .iter()
+                .map(|source| source.content.chars().count())
+                .max()
+                .unwrap_or(0),
+            records: report.extracted_records.len(),
+            mapped: report.mapped_urls.len(),
+            topics: evidence.map_or(0, |e| e.comparisons.len()),
+            conflicts: evidence.map_or(0, |e| e.conflicts.len()),
+            quotes: evidence.map_or(0, |e| e.quotes.len()),
+            sources: report.sources.len(),
+            evidence: usize::from(evidence.is_some()),
+            citations: report.citation_checks.len(),
+            report: report.report.as_ref().map_or(0, |r| r.chars().count()),
+            queries: report.queries.len(),
+            question: report.question.chars().count(),
+        }
+    }
+}
+
+/// Trims the report to its token budget and records the exact token count.
+fn fit_tokens(
+    mut full: ResearchReport,
+    tokenizer: PayloadTokenizer,
+    evidence_for: impl Fn(usize) -> Option<EvidenceBundle>,
+) -> ResearchReport {
+    let tokens = measure(&mut full, tokenizer);
+    let Some(max_tokens) = full.budget_usage.max_tokens else {
+        return full;
+    };
+    if tokens <= max_tokens {
+        return full;
+    }
+    if full.stop_reason.is_none() {
+        mark_stopped(&mut full, StopReason::TokenBudget);
+    }
+    full.budget_usage.budget_exhausted = true;
+
+    let mut bundles: HashMap<usize, Option<EvidenceBundle>> = HashMap::new();
+    let mut render = |keep: &Keep| -> Option<ResearchReport> {
+        let evidence = if keep.evidence == 0 {
+            None
+        } else if keep.sources >= full.sources.len() {
+            full.evidence.clone()
+        } else {
+            bundles
+                .entry(keep.sources)
+                .or_insert_with(|| evidence_for(keep.sources))
+                .clone()
+        };
+        let mut trimmed = trim(&full, keep, evidence);
+        (measure(&mut trimmed, tokenizer) <= max_tokens).then_some(trimmed)
+    };
+
+    let mut keep = Keep::all(&full);
+    let full_content = keep.content;
+    let cited = full
+        .citation_checks
+        .iter()
+        .filter(|check| check.in_range)
+        .map(|check| check.source_index)
+        .max()
+        .unwrap_or(0);
+    // Cheapest losses first. Sources a report cites outlive the report itself.
+    let steps: [(Field, usize); 14] = [
+        (|k| &mut k.content, CONTENT_FLOOR),
+        (|k| &mut k.records, 0),
+        (|k| &mut k.mapped, 0),
+        (|k| &mut k.topics, 0),
+        (|k| &mut k.conflicts, 0),
+        (|k| &mut k.sources, SOURCES_FLOOR.max(cited)),
+        (|k| &mut k.quotes, QUOTES_FLOOR),
+        (|k| &mut k.content, 0),
+        (|k| &mut k.evidence, 0),
+        (|k| &mut k.citations, 0),
+        (|k| &mut k.report, 0),
+        (|k| &mut k.sources, 0),
+        (|k| &mut k.queries, 0),
+        (|k| &mut k.question, 0),
+    ];
+    for (field, floor) in steps {
+        if *field(&mut keep) <= floor {
+            continue;
+        }
+        if let Some(best) = largest_fit(&mut keep, field, floor, &mut render) {
+            // Dropping a large part can leave room to give content back.
+            let floor = keep.content;
+            if floor >= full_content {
+                return best;
+            }
+            keep.content = full_content + 1;
+            return largest_fit(&mut keep, |k| &mut k.content, floor, &mut render).unwrap_or(best);
+        }
+        *field(&mut keep) = floor;
+    }
+    let mut minimal = trim(&full, &keep, None);
+    measure(&mut minimal, tokenizer);
+    minimal
+}
+
+/// Lowers `field` to the largest value from `floor` up that fits, given that
+/// its current value does not.
+fn largest_fit(
+    keep: &mut Keep,
+    field: Field,
+    floor: usize,
+    render: &mut impl FnMut(&Keep) -> Option<ResearchReport>,
+) -> Option<ResearchReport> {
+    let mut high = *field(keep);
+    *field(keep) = floor;
+    let mut best = render(keep)?;
+    let mut low = floor;
+    while low + 1 < high {
+        let middle = low + (high - low) / 2;
+        *field(keep) = middle;
+        match render(keep) {
+            Some(report) => (low, best) = (middle, report),
+            None => high = middle,
+        }
+    }
+    *field(keep) = low;
+    Some(best)
+}
+
+fn trim(full: &ResearchReport, keep: &Keep, evidence: Option<EvidenceBundle>) -> ResearchReport {
+    let shorten = |text: &str, max: usize| {
+        if max == 0 {
+            String::new()
+        } else {
+            truncate(text, max)
+        }
+    };
+    ResearchReport {
+        question: shorten(&full.question, keep.question),
+        queries: full.queries.iter().take(keep.queries).cloned().collect(),
+        sources: full
+            .sources
+            .iter()
+            .take(keep.sources)
+            .map(|source| super::ResearchSource {
+                content: shorten(&source.content, keep.content),
+                ..source.clone()
+            })
+            .collect(),
+        report: full
+            .report
+            .as_ref()
+            .filter(|_| keep.report > 0)
+            .map(|report| truncate(report, keep.report)),
+        extracted_records: full
+            .extracted_records
+            .iter()
+            .take(keep.records)
+            .cloned()
+            .collect(),
+        mapped_urls: full.mapped_urls.iter().take(keep.mapped).cloned().collect(),
+        evidence: evidence.map(|mut evidence| {
+            evidence.comparisons.truncate(keep.topics);
+            evidence.conflicts.truncate(keep.conflicts);
+            evidence.quotes.truncate(keep.quotes);
+            evidence
+        }),
+        citation_checks: full
+            .citation_checks
+            .iter()
+            .take(keep.citations)
+            .cloned()
+            .collect(),
+        llm_used: full.llm_used,
+        elapsed_ms: full.elapsed_ms,
+        status: full.status,
+        truncated: full.truncated,
+        stop_reason: full.stop_reason.clone(),
+        depth: full.depth,
+        stages_completed: full.stages_completed,
+        budget_usage: full.budget_usage.clone(),
+    }
+}
+
+/// Counts the report's own JSON, including the count it is about to store.
+fn measure(report: &mut ResearchReport, tokenizer: PayloadTokenizer) -> usize {
+    // The stored number changes the JSON it describes; it settles once its
+    // digit grouping does. Keep the larger count if it ever alternates.
+    let mut highest = 0;
+    for _ in 0..4 {
+        let json = serde_json::to_string(report).unwrap_or_default();
+        let tokens = tokenizer.count(&json);
+        if tokens == report.budget_usage.tokens_used {
+            return tokens;
+        }
+        highest = highest.max(tokens);
+        report.budget_usage.tokens_used = tokens;
+    }
+    report.budget_usage.tokens_used = highest;
+    highest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evidence::{SourceDocument, SourceTimestamps, build_evidence_bundle};
+    use crate::research::{MIN_TOKENS, ResearchRequest, ResearchSource};
+    use crate::settings::ResearchSettings;
+
+    fn budget(request: ResearchRequest, cancel: CancelToken) -> ResearchBudget {
+        let options = ResearchRequest {
+            question: "q".into(),
+            ..request
+        }
+        .resolve(&ResearchSettings::default())
+        .unwrap();
+        ResearchBudget::new(&options, cancel)
+    }
+
+    fn requests(max_requests: usize, cancel: CancelToken) -> ResearchBudget {
+        budget(
+            ResearchRequest {
+                max_requests: Some(max_requests),
+                ..Default::default()
+            },
+            cancel,
+        )
+    }
+
+    #[test]
+    fn requests_stop_at_the_limit_and_explain_why() {
+        let budget = requests(2, CancelToken::never());
+        assert!(budget.try_consume_request());
+        assert!(budget.try_consume_request());
+        assert_eq!(budget.stop_reason(), None, "a fully used budget is fine");
+        assert!(!budget.try_consume_request());
+        assert_eq!(budget.requests_used(), 2);
+        assert_eq!(budget.stop_reason(), Some("request_budget"));
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_running_work_and_outranks_other_reasons() {
+        let (handle, token) = CancelHandle::new();
+        let budget = requests(1, token);
+        budget.try_consume_request();
+        assert!(!budget.try_consume_request());
+        let work = budget.run(std::future::pending::<()>());
+        let (output, ()) = tokio::join!(work, async { handle.cancel() });
+        assert!(output.is_none());
+        assert!(budget.is_cancelled());
+        assert_eq!(budget.stop_reason(), Some("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_handle_does_not_cancel() {
+        let (handle, token) = CancelHandle::new();
+        drop(handle);
+        let budget = requests(1, token);
+        assert_eq!(budget.run(async { 7 }).await, Some(7));
+        assert!(!budget.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn the_deadline_keeps_finished_work() {
+        let budget = budget(
+            ResearchRequest {
+                timeout_secs: Some(1),
+                ..Default::default()
+            },
+            CancelToken::never(),
+        );
+        assert!(budget.run(std::future::pending::<()>()).await.is_none());
+        assert_eq!(budget.stop_reason(), Some("timeout"));
+        assert!(budget.remaining_time().is_zero());
+        assert_eq!(budget.run(async { 7 }).await, Some(7));
+    }
+
+    fn documents(count: usize) -> Vec<SourceDocument> {
+        (1..=count)
+            .map(|n| SourceDocument {
+                id: format!("s{n}"),
+                url: format!("https://site{n}.example/page"),
+                canonical_url: None,
+                title: format!("Page {n}"),
+                text: format!("Rust release {n} shipped with 所有権 notes. ").repeat(60),
+                timestamps: SourceTimestamps::new(None, None, "2026-01-01".into()),
+                merged_sources: Vec::new(),
+            })
+            .collect()
+    }
+
+    fn sample_report(documents: &[SourceDocument]) -> ResearchReport {
+        ResearchReport {
+            question: "rust release".into(),
+            queries: vec!["rust release".into()],
+            sources: documents
+                .iter()
+                .map(|document| ResearchSource {
+                    url: document.url.clone(),
+                    title: document.title.clone(),
+                    content: document.text.clone(),
+                    source_id: document.id.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            extracted_records: vec![serde_json::json!({"name": "record"}); 20],
+            evidence: Some(build_evidence_bundle("rust release", documents, 8)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reports_fit_every_token_budget_exactly() {
+        let documents = documents(8);
+        for tokenizer in [PayloadTokenizer::Cl100kBase, PayloadTokenizer::O200kBase] {
+            for max_tokens in [MIN_TOKENS, 600, 1_500, 4_000, 6_000] {
+                let mut report = sample_report(&documents);
+                report.budget_usage.max_tokens = Some(max_tokens);
+                let fitted = fit_tokens(report, tokenizer, |n| {
+                    Some(build_evidence_bundle("rust release", &documents[..n], 8))
+                });
+                let json = serde_json::to_string(&fitted).unwrap();
+                let tokens = tokenizer.count(&json);
+                assert!(tokens <= max_tokens, "{tokens} > {max_tokens}");
+                assert_eq!(fitted.budget_usage.tokens_used, tokens);
+                assert!(fitted.truncated);
+                assert_eq!(fitted.status, ResearchStatus::Partial);
+                assert_eq!(fitted.stop_reason.as_deref(), Some("token_budget"));
+                if let Some(evidence) = &fitted.evidence {
+                    assert_eq!(evidence.sources.len(), fitted.sources.len());
+                    assert!(evidence.quotes.iter().all(|quote| quote.verified));
+                }
+                if let Some(first) = fitted.sources.first() {
+                    assert_eq!(first.source_id, "s1", "the best source goes last");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn room_left_by_a_dropped_part_goes_back_to_content() {
+        let documents = documents(8);
+        let mut report = sample_report(&documents);
+        report.budget_usage.max_tokens = Some(400);
+        let fitted = fit_tokens(report, PayloadTokenizer::Cl100kBase, |n| {
+            Some(build_evidence_bundle("rust release", &documents[..n], 8))
+        });
+        assert!(fitted.evidence.is_none());
+        assert!(!fitted.sources[0].content.is_empty());
+        assert!(fitted.budget_usage.tokens_used > 360, "{fitted:?}");
+    }
+
+    #[test]
+    fn the_longest_question_still_fits_the_smallest_budget() {
+        let mut report = sample_report(&documents(2));
+        report.question = "所有権😀".repeat(500);
+        report.queries = vec![report.question.clone(); 10];
+        report.budget_usage.max_tokens = Some(MIN_TOKENS);
+        let fitted = fit_tokens(report, PayloadTokenizer::Cl100kBase, |_| None);
+        assert!(fitted.budget_usage.tokens_used <= MIN_TOKENS);
+        assert!(!fitted.question.is_empty());
+    }
+
+    #[test]
+    fn a_fitting_report_is_left_alone() {
+        let mut report = sample_report(&documents(1));
+        report.budget_usage.max_tokens = Some(60_000);
+        let fitted = fit_tokens(report, PayloadTokenizer::Cl100kBase, |_| None);
+        assert!(!fitted.truncated);
+        assert_eq!(fitted.status, ResearchStatus::Complete);
+        assert_eq!(fitted.extracted_records.len(), 20);
+    }
+}

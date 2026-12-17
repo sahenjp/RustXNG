@@ -1205,34 +1205,38 @@ fn render_prometheus(
     out
 }
 
-/// `GET /healthz`.
 /// Query parameters of `/research`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ResearchParams {
     pub q: Option<String>,
     pub max_queries: Option<usize>,
     pub max_sources: Option<usize>,
+    /// Stages to run: 1 (default) to 3.
+    pub depth: Option<u8>,
+    /// Clamped to `research.deadline`.
+    pub timeout_secs: Option<u64>,
+    pub max_requests: Option<usize>,
+    pub max_tokens: Option<usize>,
+    pub tokenizer: Option<String>,
+    /// On by default from depth 2; `0`, `false`, `no` or `off` disables it.
+    pub include_evidence: Option<String>,
+    /// Stream progress events instead of one JSON answer.
+    pub stream: Option<String>,
+    /// `sse` or `ndjson`; also turns streaming on.
+    pub stream_format: Option<String>,
 }
 
-/// `GET /research` — deep research: plan sub-queries, search, fetch pages and
-/// (when an LLM is configured) synthesise a cited markdown report.
+/// `GET /research`: plan sub-queries, search, read pages and (when an LLM is
+/// configured) synthesise a cited markdown report.
 pub async fn research(
     State(state): State<AppState>,
     Query(params): Query<ResearchParams>,
     peer: ClientAddr,
     headers: HeaderMap,
 ) -> Response {
-    let question = params.q.clone().unwrap_or_default();
-    if question.trim().is_empty() {
-        return format_error(&state, "json", StatusCode::BAD_REQUEST, "missing question");
-    }
-    if let Some(response) = limiter_response(
-        &state,
-        "json",
-        state.limiter.check(peer.0, &headers, "json"),
-    ) {
-        return response;
-    }
+    use super::extract_api::{error, flag_enabled};
+    use crate::research::{ResearchRequest, StreamFormat};
+
     let settings = state.settings();
     let max_queries = params
         .max_queries
@@ -1242,40 +1246,32 @@ pub async fn research(
         .max_sources
         .unwrap_or(settings.research.max_sources)
         .clamp(1, 50);
-    // Sub-queries and page fetches run one after another, so the endpoint needs
-    // its own deadline and a bound on concurrent work: without them one caller
-    // can hold the worker and amplify outbound requests.
-    let Ok(_slot) = state.research_slots.clone().try_acquire_owned() else {
-        return format_error(
-            &state,
-            "json",
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many concurrent research requests; retry later",
-        );
+    let stream_format = match params.stream_format.as_deref().map(StreamFormat::parse) {
+        None => None,
+        Some(Ok(format)) => Some(format),
+        Some(Err(message)) => return error(StatusCode::BAD_REQUEST, &message),
     };
-    let deadline = std::time::Duration::from_secs(settings.research.deadline.max(1));
-    let report = match tokio::time::timeout(
-        deadline,
-        state.searcher.research(&question, max_queries, max_sources),
-    )
-    .await
-    {
-        Ok(report) => report,
-        Err(_) => {
-            return format_error(
-                &state,
-                "json",
-                StatusCode::GATEWAY_TIMEOUT,
-                &format!(
-                    "research did not finish within {}s; reduce max_queries or max_sources",
-                    deadline.as_secs()
-                ),
-            );
-        }
+    let request = ResearchRequest {
+        question: params.q.unwrap_or_default(),
+        queries: None,
+        max_queries: Some(max_queries),
+        max_sources: Some(max_sources),
+        depth: params.depth,
+        timeout_secs: params.timeout_secs,
+        max_requests: params.max_requests,
+        max_tokens: params.max_tokens,
+        tokenizer: params.tokenizer,
+        include_evidence: params
+            .include_evidence
+            .is_some()
+            .then(|| flag_enabled(&params.include_evidence)),
+        stream: flag_enabled(&params.stream),
+        stream_format,
     };
-    axum::Json(report).into_response()
+    super::research_api::respond(&state, request, &peer, &headers).await
 }
 
+/// `GET /healthz`.
 pub async fn healthz() -> Response {
     (StatusCode::OK, "OK").into_response()
 }
