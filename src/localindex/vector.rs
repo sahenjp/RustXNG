@@ -5,15 +5,18 @@
 //! finally the SHA-256 of everything before it.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
+use super::files::{check_size, open_regular};
 use super::maintenance::write_atomic;
-use super::{Hit, LocalIndex, MAX_SEARCH_WINDOW};
+use super::{Hit, LocalIndex, MAX_INDEX_URL_BYTES, MAX_SEARCH_WINDOW};
 
 /// Vector file kept inside the index directory.
 pub const VECTORS_FILE: &str = "vectors.bin";
@@ -23,6 +26,8 @@ const VERSION: u32 = 1;
 const HEADER_BYTES: usize = 16;
 const CHECKSUM_BYTES: usize = 32;
 const MAX_DIMENSION: usize = 65_536;
+const MAX_VECTOR_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_VECTORS: usize = 1_000_000;
 /// Rank constant of reciprocal rank fusion.
 const RRF_K: f32 = 60.0;
 /// Fewest candidates taken from each ranking before fusion.
@@ -40,14 +45,31 @@ impl VectorStore {
     /// Loads and verifies the vectors of an index; none when it has none.
     pub fn open(index_dir: &Path) -> Result<Option<Self>, String> {
         let path = index_dir.join(VECTORS_FILE);
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        let file = match open_regular(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("read {path:?}: {error}")),
         };
-        Self::decode(&bytes)
+        Self::read(file)
             .map(Some)
             .map_err(|error| format!("{path:?}: {error}"))
+    }
+
+    fn read(mut file: File) -> Result<Self, String> {
+        let size = check_size(&file, MAX_VECTOR_BYTES).map_err(|error| error.to_string())? as usize;
+        let mut header = [0; HEADER_BYTES];
+        file.read_exact(&mut header)
+            .map_err(|error| format!("read vector header: {error}"))?;
+        Self::header(&header, size)?;
+        let mut bytes = Vec::with_capacity(size);
+        bytes.extend_from_slice(&header);
+        file.take((size - HEADER_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("read vector data: {error}"))?;
+        if bytes.len() != size {
+            return Err("vector file changed size while being read".to_string());
+        }
+        Self::decode(&bytes)
     }
 
     /// Replaces the vectors of an index atomically.
@@ -64,10 +86,25 @@ impl VectorStore {
         if !entries.is_empty() && !(1..=MAX_DIMENSION).contains(&dimension) {
             return Err(format!("unsupported vector dimension {dimension}"));
         }
-        let count = u32::try_from(entries.len()).map_err(|_| "too many vectors")?;
-        let mut bytes = Vec::with_capacity(
-            HEADER_BYTES + CHECKSUM_BYTES + entries.len() * (64 + 4 * dimension),
-        );
+        if entries.len() > MAX_VECTORS {
+            return Err("too many vectors".to_string());
+        }
+        let count = entries.len() as u32;
+        let mut size = (HEADER_BYTES + CHECKSUM_BYTES) as u64;
+        for (url, vector) in entries {
+            super::check_url_size(url)?;
+            if vector.len() != dimension {
+                return Err(format!(
+                    "vector for {url} has dimension {}, expected {dimension}",
+                    vector.len()
+                ));
+            }
+            size += (4 + url.len() + 4 * dimension) as u64;
+            if size > MAX_VECTOR_BYTES {
+                return Err("vector file exceeds its size limit".to_string());
+            }
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
         bytes.extend_from_slice(MAGIC);
         for value in [VERSION, dimension as u32, count] {
             bytes.extend_from_slice(&value.to_le_bytes());
@@ -77,15 +114,9 @@ impl VectorStore {
             if !seen.insert(url.as_str()) {
                 return Err(format!("duplicate vector for {url}"));
             }
-            if vector.len() != dimension {
-                return Err(format!(
-                    "vector for {url} has dimension {}, expected {dimension}",
-                    vector.len()
-                ));
-            }
             let vector = normalized(vector)
                 .ok_or_else(|| format!("vector for {url} is zero or not finite"))?;
-            let length = u32::try_from(url.len()).map_err(|_| "URL is too long")?;
+            let length = url.len() as u32;
             bytes.extend_from_slice(&length.to_le_bytes());
             bytes.extend_from_slice(url.as_bytes());
             for value in vector {
@@ -97,15 +128,11 @@ impl VectorStore {
         Ok(bytes)
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < HEADER_BYTES + CHECKSUM_BYTES || !bytes.starts_with(MAGIC) {
+    fn header(header: &[u8], size: usize) -> Result<(usize, usize), String> {
+        if size < HEADER_BYTES + CHECKSUM_BYTES || !header.starts_with(MAGIC) {
             return Err("not a vector file".to_string());
         }
-        let (content, checksum) = bytes.split_at(bytes.len() - CHECKSUM_BYTES);
-        if Sha256::digest(content)[..] != *checksum {
-            return Err("checksum mismatch".to_string());
-        }
-        let mut rest = &content[MAGIC.len()..];
+        let mut rest = &header[MAGIC.len()..];
         let version = take_u32(&mut rest)?;
         if version != VERSION {
             return Err(format!("unsupported vector file version {version}"));
@@ -115,25 +142,45 @@ impl VectorStore {
         if dimension > MAX_DIMENSION || (dimension == 0 && count > 0) {
             return Err(format!("unsupported vector dimension {dimension}"));
         }
-        // A forged count must not size an allocation the file cannot fill.
-        if count > rest.len() / (4 + 4 * dimension) {
+        if count > MAX_VECTORS {
+            return Err("too many vectors".to_string());
+        }
+        if count > (size - HEADER_BYTES - CHECKSUM_BYTES) / (4 + 4 * dimension) {
             return Err("truncated vector file".to_string());
         }
+        Ok((dimension, count))
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let (dimension, count) = Self::header(bytes, bytes.len())?;
+        let (content, checksum) = bytes.split_at(bytes.len() - CHECKSUM_BYTES);
+        if Sha256::digest(content)[..] != *checksum {
+            return Err("checksum mismatch".to_string());
+        }
+        let mut rest = &content[HEADER_BYTES..];
+        let mut seen = HashSet::with_capacity(count);
         let mut urls = Vec::with_capacity(count);
         let mut values = Vec::with_capacity(count * dimension);
         for _ in 0..count {
             let length = take_u32(&mut rest)? as usize;
+            if length > MAX_INDEX_URL_BYTES {
+                return Err("vector URL exceeds its size limit".to_string());
+            }
             let url = std::str::from_utf8(take(&mut rest, length)?)
                 .map_err(|_| "URL is not UTF-8".to_string())?;
+            if !seen.insert(url) {
+                return Err(format!("duplicate vector for {url}"));
+            }
             urls.push(url.to_string());
+            let start = values.len();
             let (components, _) = take(&mut rest, 4 * dimension)?.as_chunks();
             values.extend(components.iter().copied().map(f32::from_le_bytes));
+            if !(0.99..=1.01).contains(&norm(&values[start..])) {
+                return Err("vector must have unit L2 norm".to_string());
+            }
         }
         if !rest.is_empty() {
             return Err("trailing data in vector file".to_string());
-        }
-        if values.iter().any(|value| !value.is_finite()) {
-            return Err("vector is not finite".to_string());
         }
         Ok(Self {
             dimension,
@@ -174,6 +221,7 @@ impl VectorStore {
             .chunks_exact(self.dimension)
             .map(|vector| dot(vector, &query))
             .enumerate()
+            .filter(|(_, score)| score.is_finite())
             .collect();
         let order = |left: &(usize, f32), right: &(usize, f32)| -> Ordering {
             right
@@ -206,14 +254,17 @@ fn take_u32(rest: &mut &[u8]) -> Result<u32, String> {
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-/// The vector at unit length; none when it has no direction.
-fn normalized(vector: &[f32]) -> Option<Vec<f32>> {
-    // f64 keeps the squares of large components finite.
-    let norm = vector
+fn norm(vector: &[f32]) -> f64 {
+    vector
         .iter()
         .map(|&value| f64::from(value).powi(2))
         .sum::<f64>()
-        .sqrt();
+        .sqrt()
+}
+
+/// The vector at unit length; none when it has no direction.
+fn normalized(vector: &[f32]) -> Option<Vec<f32>> {
+    let norm = norm(vector);
     (norm.is_finite() && norm > 0.0).then(|| {
         vector
             .iter()
@@ -249,14 +300,17 @@ impl LocalIndex {
     fn vectors(&self) -> Result<Option<Arc<VectorStore>>, String> {
         let mut cached = self.vectors.lock().map_err(|_| "vector cache poisoned")?;
         let path = self.path.join(VECTORS_FILE);
-        let metadata = match std::fs::metadata(&path) {
-            Ok(metadata) => metadata,
+        let file = match open_regular(&path) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 *cached = None;
                 return Ok(None);
             }
             Err(error) => return Err(format!("read {path:?}: {error}")),
         };
+        let metadata = file
+            .metadata()
+            .map_err(|error| format!("stat {path:?}: {error}"))?;
         let modified = metadata.modified().ok();
         let bytes = metadata.len();
         if let Some(current) = cached.as_ref()
@@ -265,9 +319,8 @@ impl LocalIndex {
         {
             return Ok(Some(Arc::clone(&current.store)));
         }
-        let Some(store) = VectorStore::open(&self.path)?.map(Arc::new) else {
-            return Ok(None);
-        };
+        let store =
+            Arc::new(VectorStore::read(file).map_err(|error| format!("{path:?}: {error}"))?);
         *cached = Some(CachedVectors {
             modified,
             bytes,
@@ -318,23 +371,29 @@ impl LocalIndex {
             .clamp(MIN_CANDIDATES, MAX_SEARCH_WINDOW);
         let contribution = |weight: f32, rank: usize| weight / (RRF_K + rank as f32 + 1.0);
 
-        let mut hits = self.search(query, candidates)?;
-        let mut positions = HashMap::with_capacity(hits.len());
-        for (rank, hit) in hits.iter_mut().enumerate() {
-            hit.score = contribution(1.0 - alpha, rank);
-            positions.insert(hit.url.clone(), rank);
+        let lexical_hits = self.search(query, candidates)?;
+        let mut hits = Vec::with_capacity(lexical_hits.len());
+        let mut positions = HashMap::with_capacity(lexical_hits.len());
+        for (rank, mut hit) in lexical_hits.into_iter().enumerate() {
+            if let Entry::Vacant(position) = positions.entry(hit.url.clone()) {
+                position.insert(hits.len());
+                hit.score = contribution(1.0 - alpha, rank);
+                hits.push(hit);
+            }
         }
         for (rank, (url, similarity)) in store.search(query_vec, candidates).into_iter().enumerate()
         {
-            let position = match positions.get(&url) {
-                Some(&position) => position,
-                None => {
+            let position = match positions.entry(url) {
+                Entry::Occupied(position) => *position.get(),
+                Entry::Vacant(position) => {
                     // Vectors can outlive the page they were made for.
-                    let Some(document) = self.stored_document(&url)? else {
+                    let Some(document) = self.stored_document(position.key())? else {
                         continue;
                     };
+                    let index = hits.len();
                     hits.push(self.hit(&document, 0.0));
-                    hits.len() - 1
+                    position.insert(index);
+                    index
                 }
             };
             hits[position].score += contribution(alpha, rank);
@@ -350,6 +409,25 @@ impl LocalIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_rejects_duplicate_urls_and_invalid_unit_norms() {
+        let valid =
+            VectorStore::encode(&[("a".into(), vec![1.0]), ("b".into(), vec![1.0])]).unwrap();
+        for (offset, replacement) in [
+            (HEADER_BYTES + 9 + 4, vec![b'a']),
+            (HEADER_BYTES + 5, 0.0_f32.to_le_bytes().to_vec()),
+            (HEADER_BYTES + 5, f32::MAX.to_le_bytes().to_vec()),
+            (HEADER_BYTES + 5, f32::NAN.to_le_bytes().to_vec()),
+        ] {
+            let mut bytes = valid.clone();
+            bytes[offset..offset + replacement.len()].copy_from_slice(&replacement);
+            let checksum_start = bytes.len() - CHECKSUM_BYTES;
+            let checksum = Sha256::digest(&bytes[..checksum_start]);
+            bytes[checksum_start..].copy_from_slice(&checksum);
+            assert!(VectorStore::decode(&bytes).is_err());
+        }
+    }
 
     fn entries() -> Vec<(String, Vec<f32>)> {
         vec![

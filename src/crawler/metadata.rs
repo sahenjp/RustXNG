@@ -1,21 +1,27 @@
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{self, BufReader};
+use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::crawl::ChangeFreq;
+use crate::localindex::files::{LimitedString, limited_string, read_bounded};
 
 use super::adaptive::AdaptivePolicy;
 use super::save_json;
 
 pub const URL_META_FILE: &str = "url-meta.json";
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ENTRIES: usize = 250_000;
+const MAX_STRING_BYTES: usize = 8192;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UrlMeta {
+    #[serde(deserialize_with = "limited_string::<_, MAX_STRING_BYTES>")]
     pub url: String,
+    #[serde(default, deserialize_with = "limited_optional_string")]
     pub etag: Option<String>,
+    #[serde(default, deserialize_with = "limited_optional_string")]
     pub last_modified: Option<String>,
     pub content_hash: u64,
     pub last_checked: u64,
@@ -37,6 +43,7 @@ pub enum ChangeOutcome {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UrlMetaStore {
+    #[serde(deserialize_with = "bounded_entries")]
     entries: BTreeMap<String, UrlMeta>,
 }
 
@@ -44,28 +51,32 @@ impl UrlMetaStore {
     /// Loads metadata for an index, which may have no metadata file yet.
     pub fn load(index_dir: &Path) -> io::Result<Self> {
         let path = index_dir.join(URL_META_FILE);
-        let file = match File::open(&path) {
-            Ok(file) => file,
+        let bytes = match read_bounded(&path, MAX_BYTES) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error),
         };
-        let store: Self = serde_json::from_reader(BufReader::new(file)).map_err(|error| {
+        serde_json::from_slice(&bytes).map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("parse {path:?}: {error}"),
             )
-        })?;
-        if store.entries.iter().any(|(url, meta)| url != &meta.url) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("mismatched URL in {path:?}"),
-            ));
-        }
-        Ok(store)
+        })
     }
 
     pub fn save(&self, index_dir: &Path) -> io::Result<()> {
-        save_json(&index_dir.join(URL_META_FILE), self, None)
+        if self.entries.len() > MAX_ENTRIES
+            || self
+                .entries
+                .iter()
+                .any(|(url, meta)| validate_entry(url, meta).is_err())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "URL metadata exceeds its limits",
+            ));
+        }
+        save_json(&index_dir.join(URL_META_FILE), self, MAX_BYTES)
     }
 
     pub fn get(&self, url: &str) -> Option<&UrlMeta> {
@@ -167,4 +178,65 @@ impl UrlMetaStore {
                 / meta.estimated_interval_secs.max(1) as f64
         })
     }
+}
+
+fn limited_optional_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Option::<LimitedString<MAX_STRING_BYTES>>::deserialize(deserializer)
+        .map(|value| value.map(|value| value.0))
+}
+
+fn validate_entry(url: &str, meta: &UrlMeta) -> Result<(), &'static str> {
+    if url != meta.url {
+        return Err("mismatched URL");
+    }
+    if [
+        Some(url),
+        meta.etag.as_deref(),
+        meta.last_modified.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|value| value.len() > MAX_STRING_BYTES)
+    {
+        return Err("URL metadata string exceeds its size limit");
+    }
+    Ok(())
+}
+
+fn bounded_entries<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, UrlMeta>, D::Error> {
+    struct Visitor;
+
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = BTreeMap<String, UrlMeta>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "at most {MAX_ENTRIES} URL metadata entries")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut entries = BTreeMap::new();
+            while let Some(LimitedString(url)) =
+                map.next_key::<LimitedString<MAX_STRING_BYTES>>()?
+            {
+                if entries.len() >= MAX_ENTRIES {
+                    return Err(serde::de::Error::custom("too many URL metadata entries"));
+                }
+                let meta = map.next_value()?;
+                validate_entry(&url, &meta).map_err(serde::de::Error::custom)?;
+                if entries.insert(url, meta).is_some() {
+                    return Err(serde::de::Error::custom("duplicate URL metadata entry"));
+                }
+            }
+            Ok(entries)
+        }
+    }
+
+    deserializer.deserialize_map(Visitor)
 }

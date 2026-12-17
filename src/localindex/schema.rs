@@ -6,11 +6,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tantivy::Index;
 use tantivy::schema::{
-    FAST, Field, INDEXED, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions,
+    FAST, Field, FieldType, INDEXED, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing,
+    TextOptions,
 };
 
+use super::files::read_bounded;
 use super::maintenance::write_atomic;
-use super::tokenizer::{CJK_V4, PLAIN_V4};
+use super::tokenizer::{BIGRAM_V3, CJK_V4, PLAIN_V4};
 
 /// Schema version of newly created indexes.
 ///
@@ -58,7 +60,7 @@ impl IndexMeta {
     /// Reads the metadata file; none when the index has no such file.
     pub fn load(index_dir: &Path) -> Result<Option<Self>, String> {
         let path = index_dir.join(INDEX_META_FILE);
-        let text = match std::fs::read(&path) {
+        let text = match read_bounded(&path, 64 * 1024) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("read {path:?}: {error}")),
@@ -122,23 +124,74 @@ impl Fields {
                 format!("built by an older version (schema < {MIN_SCHEMA_VERSION}, no `{name}`)")
             })
         };
+        let v4 = match (
+            schema.get_field("domains"),
+            schema.get_field("content_hash"),
+        ) {
+            (Ok(domains), Ok(content_hash)) => Some(FieldsV4 {
+                domains,
+                content_hash,
+            }),
+            (Err(_), Err(_)) => None,
+            _ => return Err("built with an incomplete schema 4".to_string()),
+        };
+        let (plain, cjk) = if v4.is_some() {
+            (PLAIN_V4, CJK_V4)
+        } else {
+            ("default", BIGRAM_V3)
+        };
+        let text = |name, stored, indexing: Option<(&str, IndexRecordOption)>| {
+            let field = field(name)?;
+            let entry = schema.get_field_entry(field);
+            let matches = match entry.field_type() {
+                FieldType::Str(options) => match (options.get_indexing_options(), indexing) {
+                    (Some(actual), Some((tokenizer, record))) => {
+                        actual.tokenizer() == tokenizer && actual.index_option() >= record
+                    }
+                    (None, None) => true,
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !matches || (stored && !entry.is_stored()) {
+                return Err(format!("built with incompatible field `{name}`"));
+            }
+            Ok(field)
+        };
+        let numeric = |name, indexed, fast| {
+            let field = field(name)?;
+            let entry = schema.get_field_entry(field);
+            if !matches!(entry.field_type(), FieldType::U64(_))
+                || !entry.is_stored()
+                || (indexed && !entry.is_indexed())
+                || (fast && !entry.is_fast())
+            {
+                return Err(format!("built with incompatible field `{name}`"));
+            }
+            Ok(field)
+        };
+        let raw = Some(("raw", IndexRecordOption::Basic));
+        let plain_positions = Some((plain, IndexRecordOption::WithFreqsAndPositions));
+        let cjk_positions = Some((cjk, IndexRecordOption::WithFreqsAndPositions));
+        if v4.is_some() {
+            text("domains", false, raw)?;
+            numeric("content_hash", false, true)?;
+        }
         Ok(Self {
-            url: field("url")?,
-            title: field("title")?,
-            body: field("body")?,
-            title_ja: field("title_ja")?,
-            body_ja: field("body_ja")?,
-            lang: field("lang")?,
-            url_text: field("url_text")?,
-            snippet: field("snippet")?,
-            indexed_at: field(INDEXED_AT)?,
-            v4: match (field("domains"), field("content_hash")) {
-                (Ok(domains), Ok(content_hash)) => Some(FieldsV4 {
-                    domains,
-                    content_hash,
-                }),
-                _ => None,
-            },
+            url: text("url", true, raw)?,
+            title: text("title", true, plain_positions)?,
+            body: text("body", false, plain_positions)?,
+            title_ja: text("title_ja", false, cjk_positions)?,
+            body_ja: text("body_ja", false, cjk_positions)?,
+            lang: text("lang", true, raw)?,
+            url_text: text(
+                "url_text",
+                false,
+                Some((plain, IndexRecordOption::WithFreqs)),
+            )?,
+            snippet: text("snippet", true, None)?,
+            indexed_at: numeric(INDEXED_AT, v4.is_some(), v4.is_some())?,
+            v4,
         })
     }
 
@@ -195,22 +248,50 @@ pub(super) fn url_words(url: &str) -> String {
     }
 }
 
-/// Every domain suffix of a URL's host, shortest first.
-pub(super) fn domain_suffixes(url: &str) -> Vec<String> {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return Vec::new();
+pub(super) fn canonical_domain_key(input: &str) -> Option<url::Host<String>> {
+    let input = input.trim();
+    let parsed = if input.contains("://") {
+        url::Url::parse(input).ok()?
+    } else {
+        url::Url::parse(&format!("https://{input}")).ok()?
     };
-    match parsed.host() {
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    match parsed.host()? {
+        url::Host::Domain(host) => {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            if host.len() > 253
+                || host
+                    .split('.')
+                    .any(|label| label.is_empty() || label.len() > 63)
+                || host.split('.').count() > 16
+            {
+                return None;
+            }
+            Some(url::Host::Domain(
+                host.strip_prefix("www.").unwrap_or(&host).to_owned(),
+            ))
+        }
+        url::Host::Ipv4(address) => Some(url::Host::Ipv4(address)),
+        url::Host::Ipv6(address) => Some(url::Host::Ipv6(address)),
+    }
+}
+
+/// Returns domain suffixes shortest first.
+pub(super) fn domain_suffixes(url: &str) -> Vec<String> {
+    if !url.contains("://") {
+        return Vec::new();
+    }
+    match canonical_domain_key(url) {
         Some(url::Host::Domain(host)) => {
-            let host = host.trim_end_matches('.');
             let mut suffixes: Vec<String> = host
                 .rmatch_indices('.')
                 .map(|(dot, _)| host[dot + 1..].to_string())
                 .collect();
-            suffixes.push(host.to_string());
+            suffixes.push(host);
             suffixes
         }
-        // The parts of an address are not domains.
         Some(address) => vec![address.to_string()],
         None => Vec::new(),
     }
@@ -246,6 +327,58 @@ mod tests {
             ["com", "example.com"]
         );
         assert!(domain_suffixes("not a url").is_empty());
+    }
+
+    #[test]
+    fn dns_suffixes_reject_hosts_beyond_the_label_and_length_limits() {
+        let many = format!("https://{}test/", "a.".repeat(5000));
+        let too_many = format!("https://{}test/", "a.".repeat(16));
+        let long_label = format!("https://{}.example/", "a".repeat(64));
+        let long_host = format!("https://{}a/", format!("{}.", "a".repeat(63)).repeat(4));
+        for url in [many, too_many, long_label, long_host] {
+            assert!(domain_suffixes(&url).is_empty());
+        }
+    }
+
+    #[test]
+    fn schema_resolution_rejects_missing_and_incompatible_v4_fields() {
+        let current = build_schema();
+        let fields = serde_json::to_value(current)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone();
+        for (name, remove) in [
+            ("domains", true),
+            ("content_hash", true),
+            ("url", false),
+            ("indexed_at", false),
+            ("domains", false),
+            ("content_hash", false),
+        ] {
+            let mut changed = fields.clone();
+            let position = changed
+                .iter()
+                .position(|field| field["name"] == name)
+                .unwrap();
+            if remove {
+                changed.remove(position);
+            } else {
+                let wrong_type = if changed[position]["type"] == "text" {
+                    "indexed_at"
+                } else {
+                    "url"
+                };
+                let wrong = fields
+                    .iter()
+                    .find(|field| field["name"] == wrong_type)
+                    .unwrap();
+                changed[position] = wrong.clone();
+                changed[position]["name"] = name.into();
+            }
+            let schema: Schema = serde_json::from_value(changed.into()).unwrap();
+            assert!(Fields::resolve(&schema).is_err(), "{name}");
+        }
     }
 
     #[test]

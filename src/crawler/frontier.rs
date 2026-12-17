@@ -1,16 +1,17 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
-use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::crawl::normalize_url;
+use crate::localindex::files::read_bounded;
 
 use super::save_json;
 
+pub const FRONTIER_FILE: &str = "crawl-frontier.json";
 const CHECKPOINT_VERSION: u32 = 1;
 pub const MAX_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 const RETRY_PENALTY: u32 = 100;
@@ -187,18 +188,24 @@ impl PriorityFrontier {
         mut host_available: impl FnMut(&str) -> bool,
     ) -> Option<FrontierEntry> {
         self.promote_due(now);
-        let index = self.rotation.iter().position(|host| host_available(host))?;
-        let host = self.rotation.remove(index)?;
-        let queue = self.ready.get_mut(&host)?;
-        let ReadyEntry(entry) = queue.pop()?;
-        if queue.is_empty() {
-            self.ready.remove(&host);
-        } else {
-            self.rotation.push_back(host);
+        loop {
+            let index = self.rotation.iter().position(|host| host_available(host))?;
+            let host = self.rotation.remove(index)?;
+            let queue = self.ready.get_mut(&host)?;
+            let ReadyEntry(entry) = queue.pop()?;
+            if queue.is_empty() {
+                self.ready.remove(&host);
+            } else {
+                self.rotation.push_back(host);
+            }
+            if entry.not_before > now {
+                self.delay(entry);
+                continue;
+            }
+            self.in_flight.insert(entry.url.clone(), entry.clone());
+            self.stats.dispatched = self.stats.dispatched.saturating_add(1);
+            return Some(entry);
         }
-        self.in_flight.insert(entry.url.clone(), entry.clone());
-        self.stats.dispatched = self.stats.dispatched.saturating_add(1);
-        Some(entry)
     }
 
     /// Finishes a dispatched entry and prevents rediscovery in this crawl.
@@ -251,20 +258,30 @@ impl PriorityFrontier {
 
     /// Saves unfinished work, including requests interrupted in flight.
     pub fn save_checkpoint(&self, path: &Path) -> io::Result<()> {
-        let checkpoint = Checkpoint {
+        #[derive(Serialize)]
+        struct CheckpointRef<'a, R: Serialize, D: Serialize> {
+            version: u32,
+            max_queue: usize,
+            ready: R,
+            delayed: D,
+            visited: &'a BTreeSet<String>,
+            stats: FrontierStats,
+        }
+
+        let checkpoint = CheckpointRef {
             version: CHECKPOINT_VERSION,
             max_queue: self.max_queue,
-            ready: self
-                .rotation
-                .iter()
-                .flat_map(|host| self.ready[host].iter().map(|entry| entry.0.clone()))
-                .chain(self.in_flight.values().cloned())
-                .collect(),
-            delayed: self.delayed.values().flatten().cloned().collect(),
-            visited: self.visited.clone(),
+            ready: Entries(
+                self.rotation
+                    .iter()
+                    .flat_map(|host| self.ready[host].iter().map(|entry| &entry.0))
+                    .chain(self.in_flight.values()),
+            ),
+            delayed: Entries(self.delayed.values().flatten()),
+            visited: &self.visited,
             stats: self.stats,
         };
-        save_json(path, &checkpoint, Some(MAX_CHECKPOINT_BYTES)).map_err(|error| {
+        save_json(path, &checkpoint, MAX_CHECKPOINT_BYTES).map_err(|error| {
             io::Error::new(error.kind(), format!("save checkpoint {path:?}: {error}"))
         })
     }
@@ -276,18 +293,7 @@ impl PriorityFrontier {
     }
 
     fn read_checkpoint(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
-        let oversized =
-            || invalid_checkpoint(format!("exceeds the {MAX_CHECKPOINT_BYTES}-byte limit"));
-        if file.metadata()?.len() > MAX_CHECKPOINT_BYTES {
-            return Err(oversized());
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_CHECKPOINT_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_CHECKPOINT_BYTES {
-            return Err(oversized());
-        }
+        let bytes = read_bounded(path, MAX_CHECKPOINT_BYTES)?;
         let checkpoint: Checkpoint = serde_json::from_slice(&bytes)
             .map_err(|error| invalid_checkpoint(format!("invalid JSON: {error}")))?;
         if checkpoint.version != CHECKPOINT_VERSION {
@@ -374,7 +380,18 @@ impl PriorityFrontier {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+struct Entries<I>(I);
+
+impl<I: Iterator + Clone> Serialize for Entries<I>
+where
+    I::Item: Serialize,
+{
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.clone())
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Checkpoint {
     version: u32,

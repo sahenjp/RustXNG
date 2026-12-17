@@ -330,16 +330,10 @@ impl Schedule {
         std::fs::create_dir_all(index_dir)
             .map_err(|error| format!("create {index_dir:?}: {error}"))?;
         let path = index_dir.join(SCHEDULE_FILE);
-        let temporary = index_dir.join(format!("{SCHEDULE_FILE}.tmp"));
         let mut text = serde_json::to_string_pretty(self)
             .map_err(|error| format!("serialise schedule: {error}"))?;
         text.push('\n');
-        std::fs::write(&temporary, text)
-            .map_err(|error| format!("write {temporary:?}: {error}"))?;
-        std::fs::rename(&temporary, &path).map_err(|error| {
-            let _ = std::fs::remove_file(&temporary);
-            format!("replace {path:?}: {error}")
-        })
+        super::maintenance::write_atomic(&path, text.as_bytes())
     }
 
     /// Every site the schedule knows, by name.
